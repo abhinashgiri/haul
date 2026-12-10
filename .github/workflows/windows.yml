@@ -1,0 +1,100 @@
+# Haul for Windows: build and test on GitHub's Windows computers.
+# Runs only when Windows code, the shared test server or the extension changes (Mac-only changes cost no minutes).
+name: Windows
+
+on:
+  push:
+    paths: ["windows/**", "Tests/rangeserver.py", "BrowserExtension/**", ".github/workflows/windows.yml"]
+  pull_request:
+    paths: ["windows/**", "Tests/rangeserver.py", "BrowserExtension/**", ".github/workflows/windows.yml"]
+  workflow_dispatch:
+    inputs:
+      arm64:
+        description: "Also test on a Windows 11 ARM computer (windows-11-arm; may not be available to private repos)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  DOTNET_NOLOGO: "1"
+  DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+  HAUL_PYTHON: python
+
+jobs:
+  test-x64:
+    name: Engine tests + haul.exe (x64 and 32-bit)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: windows
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          global-json-file: windows/global.json
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Unit and engine tests
+        env:
+          HAUL_BIG_TEST: "1"   # also download a 2 GB file over 8 connections (sparse-file check)
+        run: dotnet test tests/Haul.Core.Tests -c Release --logger "console;verbosity=normal"
+
+      - name: Publish self-contained haul.exe (x64, ARM64, x86)
+        shell: pwsh
+        run: |
+          foreach ($rid in "win-x64", "win-arm64", "win-x86") {
+            dotnet publish src/Haul.Cli -c Release -r $rid -o "artifacts/$rid"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            Get-Item "artifacts/$rid/haul.exe" | Select-Object FullName, Length
+          }
+
+      - name: haul.exe end to end, x64 (no .NET used from the machine)
+        shell: pwsh
+        run: |
+          $env:DOTNET_ROOT = "C:\does-not-exist"
+          python -I tests/cli_e2e.py "$PWD/artifacts/win-x64/haul.exe" "$PWD/../Tests/rangeserver.py"
+
+      - name: haul.exe end to end, 32-bit build
+        shell: pwsh
+        run: |
+          $env:DOTNET_ROOT = "C:\does-not-exist"
+          python -I tests/cli_e2e.py "$PWD/artifacts/win-x86/haul.exe" "$PWD/../Tests/rangeserver.py"
+
+      - name: Keep the builds for testing in a VM
+        uses: actions/upload-artifact@v7
+        with:
+          name: haul-cli-windows
+          path: windows/artifacts/*/haul.exe
+          retention-days: 14
+
+  test-arm64:
+    name: Engine tests + haul.exe (Windows on ARM)
+    if: github.event_name == 'workflow_dispatch' && inputs.arm64
+    runs-on: windows-11-arm
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: windows
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          global-json-file: windows/global.json
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: dotnet test tests/Haul.Core.Tests -c Release --logger "console;verbosity=normal"
+      - shell: pwsh
+        run: |
+          dotnet publish src/Haul.Cli -c Release -r win-arm64 -o artifacts/win-arm64
+          $env:DOTNET_ROOT = "C:\does-not-exist"
+          python -I tests/cli_e2e.py "$PWD/artifacts/win-arm64/haul.exe" "$PWD/../Tests/rangeserver.py"

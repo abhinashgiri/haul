@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Engine and media logic, no UI. Shared by haul.exe and the Windows app.
+       Plain net10.0 so the engine tests also run on macOS/Linux; Windows-only bits check OperatingSystem.IsWindows(). -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <RootNamespace>Haul.Core</RootNamespace>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Haul.Core.Tests" />
+  </ItemGroup>
+</Project>

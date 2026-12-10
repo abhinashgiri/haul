@@ -1,0 +1,9 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Haul.Cli/Haul.Cli.csproj" />
+    <Project Path="src/Haul.Core/Haul.Core.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Haul.Core.Tests/Haul.Core.Tests.csproj" />
+  </Folder>
+</Solution>
