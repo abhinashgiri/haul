@@ -2,7 +2,7 @@
 
 Read this whole file before changing anything. It records what the project is, every decision the
 owner made and why, how the code works, how to build, test and release it, what went wrong before,
-and what is left to do. Last updated 2026-12-10 (v0.1.0, first complete Mac build).
+and what is left to do. Last updated 2026-12-10 (v0.1.0 + IDM-style connection/speed settings, unreleased).
 
 ---
 
@@ -48,6 +48,7 @@ Done and tested on the owner's Mac (Mac Studio, Apple M4 Max, macOS 26.5.1, ~400
 Package.swift                 SwiftPM: HaulCore (library), haul (CLI), HaulApp (app). macOS 13+, tools 5.10.
 Sources/HaulCore/             Engine + media logic, no UI. Shared by CLI and app.
   SegmentedDownload.swift     THE engine (see §5).
+  Limits.swift                SpeedLimiter (shared token bucket) and ConnectionGate (max connections per server).
   Prober.swift                First request: size, range support, validators, file name.
   Models.swift                RemoteInfo, Segment, PersistedState, DownloadProgress, HaulError.
   Media.swift                 yt-dlp JSON models + QualityPicker (which formats make each quality).
@@ -98,7 +99,26 @@ How it beats single-connection downloaders, and matches aria2/IDM:
   otherwise revert and hold (10 s, doubling up to 120 s). On server errors with >1 worker, retire that
   worker and lower the ceiling. Never fails while one connection still works. Reason: some servers
   (OVH, many CDNs) throttle or ban IPs that open many connections — both aria2 and the first Haul crawled there.
-- **Speed limit**: token bucket (burst = rate/4) using task suspend/resume.
+- **Speed limits** (`Limits.swift`): `SpeedLimiter` is a token bucket (burst = rate/4) that several engines can
+  share; its rate can change while downloads run. An engine pauses its tasks (suspend/resume) for the longest wait
+  any of its limiters asks for: `Options.speedLimit` (own) plus `Options.limiters` (shared). The app gives every
+  download two: its own per-download limiter (one video's video+audio streams share it, so together they stay at
+  the limit and the survivor gets all of it) and one total limiter shared by all running downloads.
+  While a limiter holds the download back, the adaptive ramp adds no connections (`limitedSinceProbe`);
+  in 0.1.0 any per-download limit froze the ramp at its start count.
+- **Paced requests under a limit** (`pacedRequestSize`): suspending a URLSession task does not stop the server —
+  the kernel keeps buffering (≈13 MB on one localhost connection), which then arrives at once and stalls the
+  download for seconds (0.1.0: "20 B/s, 355 h left" between bursts; average right, display awful). So while any
+  limiter has a rate, each range request asks for about half a second of data per connection
+  (rate / (2 × connections), 128 KB–16 MB) and new tasks stay suspended while throttled. Result: 1 MB/s holds
+  0.87–1.12 MB/s in every 3 s window. With several downloads sharing a total limit, short windows can still run
+  ~10% over at the start; long runs match.
+- **Max connections per server** (`ConnectionGate`, `Options.connectionGate`): counts open connections per host
+  (the download's URL host) across all engines sharing the gate. A download's first connection is always allowed
+  (forced), extra ones only while under the cap. Fixed-count engines re-try every second to pick up freed slots;
+  adaptive ones simply ramp into the room available. 0 = no cap.
+- **Adaptive off** (`Options.adaptive = false`, CLI `--fixed`, app toggle): opens all connections at once; still
+  backs off when the server errors. HostMemory is only updated by adaptive downloads.
 - `maxRequestSize`: caps each HTTP request (YouTube needs ~10 MB chunks or it throttles).
 - Retries with backoff (maxRetries 8), timeout 30 s. Options default: up to 8 connections.
 
@@ -114,6 +134,10 @@ How it beats single-connection downloaders, and matches aria2/IDM:
 4. `ffmpeg -c copy -movflags +faststart -tag:v avc1` joins video+audio (no re-encode). M4A: `-vn -c copy`.
    MP3: libmp3lame `-q:a 0`. Title/artist metadata added.
 5. Fallback: if formats are HLS or refuse direct download, run yt-dlp itself (`--progress-template` parsed).
+   With a speed limit it passes `--limit-rate` (strictest limit at start) and `-N 1`: yt-dlp applies
+   `--limit-rate` to each parallel fragment download separately, so `-N 8` would allow 8× the limit.
+- `MediaDownload.limiters`, `.adaptive`, `.connectionGate` are passed to both stream engines. In 0.1.0 video
+  downloads ignored the speed limit entirely.
 - Output names: `Title [1080p60].mp4`, `Title.mp3`. Temp work dir `<dir>/.haul-media/<id>-<option>`, removed after.
 - **JavaScript runtime**: YouTube requires yt-dlp to solve JS challenges. yt-dlp prefers Deno. Haul bundles
   **QuickJS 0.18.0**; `ytdlpBaseArguments` passes `--no-js-runtimes --js-runtimes quickjs:<path>` when Deno
@@ -130,7 +154,15 @@ How it beats single-connection downloaders, and matches aria2/IDM:
 - Keeps the Mac awake while downloading (`ProcessInfo.beginActivity`); optional sleep when all done (`pmset sleepnow`).
 - Clipboard watcher (1 s poll) offers copied links. `haul://add?url=...` URL scheme (handy for testing:
   `open "haul://add?url=..."`).
+- **Connections and speed (IDM-style)**: Settings › General › *Connections*: files at a time, connections per
+  download ("Up to N" when adaptive), *Adapt connections automatically* (on), *Max connections per server*
+  (No limit). *Speed limits*: per download and total (None by default; changes apply to running downloads via
+  `UserDefaults.didChangeNotification` → `DownloadStore.applyLimitSettings`). The Add dialog has per-download
+  *Connections* and *Speed limit* pickers ("Default" = Settings), saved on the item as `connectionLimit` /
+  `speedLimitKB` (nil = Settings, 0 = no limit), also applied to every video of a playlist. The queue (`pump`)
+  doesn't start another file download from a server whose cap is used up; it starts when one from there ends.
 - Prefs keys (`Settings.swift`): downloadFolder (~/Downloads), maxSimultaneous 3, connections 8, speedLimitKB 0,
+  totalSpeedLimitKB 0, adaptiveConnections true, maxConnectionsPerServer 0,
   watchClipboard true, browserIntegration true, askBeforeBrowserDownloads true, defaultQuality "1080",
   sortIntoFolders false, whenDone "nothing", scheduleEnabled false, scheduleTime 7200, autoUpdateTools true,
   notifyOnComplete true. Also: extensionSetupShown, extensionLastSeen, hostConnections, toolsLastUpdateCheck.
@@ -223,6 +255,10 @@ Test video: Big Buck Bunny 60fps 4K (`aqz-KE-bpKQ`, public, Blender Foundation).
 | YouTube vs yt-dlp | 4K AV1: Haul 18 s vs yt-dlp 27.9 s; 1080p60: 9.4 s vs 9.1 s (yt-dlp -N 8) |
 | Extension | link download caught (byte-identical), video button, web pages refused by bridge |
 | Bridge security (curl) | Origin https://evil.example → 403; no Origin → 403; extension Origin → 200 |
+| Limits (after 0.1.0, local server 4 MB/s per conn) | `-l 1M` 20 MB: 1.00 MB/s, 3 s windows 0.87–1.12. `-l 10M` 100 MB: ramps to 3 conns, 9.6 MB/s. Unlimited 100 MB unchanged (adaptive 6 s, `--fixed` 3.3 s) |
+| Video limit (after 0.1.0) | DASH page (video+audio streams, our engine) `-l 1M`: 0.98 MB/s, windows 0.79–1.17 (0.1.0 ignored it: full speed). HLS (yt-dlp fallback) `-l 1M`: 0.99 MB/s, steady |
+| App end to end (test build, local server, measured from `.haul-state`) | Settings and Add dialog render; per-download 1 MB/s → 1.00 MB/s; changed live to 5 MB/s → 5 MB/s within 2 s; None → ~7 MB/s; total 2 MB/s over 3 downloads → 1.91 MB/s, split evenly; adaptive off + cap 4 → server saw exactly 4 connections for 3 downloads (16 MB/s), refilled when one ended; Add dialog 2 conns + 500 KB/s → 0.52 MB/s, saved on the item; DASH video page at 1 MB/s → ~1 MB/s, merged h264 720p + aac. All files byte-identical |
+| Total limit / per-server cap (after 0.1.0, scratch harness on HaulCore) | 3 downloads share 3 MB/s ≈3.3 MB/s; raised live to 9 MB/s → 9.8 MB/s at once. Cap 3 + adaptive up to 16: never >3 open. Cap 4 + fixed 8, two downloads: 4+1 (first connection is guaranteed), second grows to 4 when first ends; slots all released |
 
 There are **no XCTest unit tests yet** (the dev Mac has only Command Line Tools). Adding a `swift test` target
 for Prober/QualityPicker/segment splitting would be worthwhile.
@@ -241,6 +277,19 @@ for Prober/QualityPicker/segment splitting would be worthwhile.
 - In this setup, AI agents may be blocked from running build scripts on downloaded sources or running downloaded
   binaries; ask the owner to run `scripts/build-vendor.sh` and paste the output.
 - `SegmentedDownload` and the CLI still produce some Swift 6 concurrency warnings (builds fine in Swift 5 mode).
+- Test pages for video limits: `Tests/rangeserver.py` always sends `application/octet-stream`, so yt-dlp's generic
+  extractor treats an .html page as a file. Serve a `.mpd` (two `<BaseURL>` representations → two direct http
+  streams) or an HLS master `.m3u8` with `RESOLUTION`/`CODECS` instead; a bare `<video src>` page or media
+  playlist has no height/codec, so `QualityPicker` finds no options ("no downloadable formats").
+- Don't run `.build/release/HaulApp` for quick UI checks on the owner's Mac: it shares
+  `~/Library/Application Support/Haul/downloads.json` and the bridge port with the installed app.
+  For an app test: quit the installed Haul, back up the prefs (`defaults export app.haul.Haul …`) and
+  downloads.json, copy dist/Haul.app to dist/test/ with the new binaries, then restore. `defaults import`
+  MERGES — `defaults delete` keys the test added. Plain `open "haul://…"` goes to whichever Haul.app
+  LaunchServices registered (it started dist/Haul.app); use `open -a <test app> "haul://add?url=…"`.
+- Prefs written from outside (`defaults write`) are read by new downloads but don't trigger live changes
+  (`UserDefaults.didChangeNotification` is in-process only); the Settings window does.
+- The Settings/Add pickers can't be operated by background computer-use tools (menus); it needs full-screen control.
 
 ## 11. What's next (prioritized)
 1. **Real-world checks**: run the DMG on an Intel Mac and on macOS 13/14/15; test Gatekeeper "Open Anyway" flow

@@ -20,6 +20,9 @@ struct GeneralSettings: View {
     @AppStorage(Prefs.maxSimultaneous) private var maxSimultaneous = 3
     @AppStorage(Prefs.connections) private var connections = 8
     @AppStorage(Prefs.speedLimitKB) private var speedLimitKB = 0
+    @AppStorage(Prefs.totalSpeedLimitKB) private var totalSpeedLimitKB = 0
+    @AppStorage(Prefs.adaptiveConnections) private var adaptive = true
+    @AppStorage(Prefs.maxConnectionsPerServer) private var perServer = 0
     @AppStorage(Prefs.sortIntoFolders) private var sortIntoFolders = false
     @AppStorage(Prefs.watchClipboard) private var watchClipboard = true
     @AppStorage(Prefs.notifyOnComplete) private var notify = true
@@ -33,20 +36,33 @@ struct GeneralSettings: View {
                 }
             }
             Toggle("Sort into folders by type (Video, Music, Documents…)", isOn: $sortIntoFolders)
-            Stepper("Download \(maxSimultaneous) file\(maxSimultaneous == 1 ? "" : "s") at a time", value: $maxSimultaneous, in: 1...10)
-            Picker("Connections per download", selection: $connections) {
-                ForEach([1, 2, 4, 8, 12, 16, 24, 32], id: \.self) { Text("Up to \($0)").tag($0) }
-            }
-            Text("Haul starts with one connection and adds more only while they make the download faster, so servers that limit connections are not hit hard.")
-                .font(.caption).foregroundStyle(.secondary)
-            Picker("Speed limit per download", selection: $speedLimitKB) {
-                Text("None").tag(0)
-                ForEach([250, 500, 1000, 2000, 5000, 10000, 20000], id: \.self) { kb in
-                    Text(Format.speed(Double(kb) * 1000)).tag(kb)
-                }
-            }
             Toggle("Offer to download links I copy", isOn: $watchClipboard)
             Toggle("Notify when downloads finish", isOn: $notify)
+
+            Section("Connections") {
+                Stepper("Download \(maxSimultaneous) file\(maxSimultaneous == 1 ? "" : "s") at a time", value: $maxSimultaneous, in: 1...10)
+                Picker("Connections per download", selection: $connections) {
+                    ForEach([1, 2, 4, 8, 12, 16, 24, 32], id: \.self) { Text(adaptive ? "Up to \($0)" : "\($0)").tag($0) }
+                }
+                Toggle("Adapt connections automatically", isOn: $adaptive)
+                Text(adaptive
+                     ? "Haul starts with one connection and adds more only while they make the download faster, so servers that limit connections are not hit hard."
+                     : "Haul opens all \(connections) connections at once. Fastest on servers that allow it; some servers slow down or block you for this.")
+                    .font(.caption).foregroundStyle(.secondary)
+                Picker("Max connections per server", selection: $perServer) {
+                    Text("No limit").tag(0)
+                    ForEach([1, 2, 4, 8, 16, 32], id: \.self) { Text("\($0)").tag($0) }
+                }
+                Text("Counts all downloads from the same site together. Each download always gets at least one; extra downloads from a full site wait their turn.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+
+            Section("Speed limits") {
+                SpeedLimitPicker(title: "Per download", kb: $speedLimitKB)
+                SpeedLimitPicker(title: "Total (all downloads)", kb: $totalSpeedLimitKB)
+                Text("Changes apply to downloads that are already running. A video's picture and sound share its limit.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
         }
         .formStyle(.grouped)
     }
@@ -57,6 +73,24 @@ struct GeneralSettings: View {
         panel.canChooseFiles = false
         panel.canCreateDirectories = true
         if panel.runModal() == .OK, let url = panel.url { folder = url.path }
+    }
+}
+
+/// "None" plus the usual speed limits. Shows a value that is not in the list too (set elsewhere).
+struct SpeedLimitPicker: View {
+    let title: String
+    @Binding var kb: Int
+
+    var body: some View {
+        Picker(title, selection: $kb) {
+            Text("None").tag(0)
+            ForEach(choices, id: \.self) { kb in Text(Format.speed(Double(kb) * 1000)).tag(kb) }
+        }
+    }
+
+    private var choices: [Int] {
+        Prefs.speedLimitChoicesKB.contains(kb) || kb <= 0 ? Prefs.speedLimitChoicesKB
+            : (Prefs.speedLimitChoicesKB + [kb]).sorted()
     }
 }
 

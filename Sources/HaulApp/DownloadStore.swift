@@ -34,11 +34,22 @@ final class DownloadStore: ObservableObject {
     private var hadWorkSinceIdle = false
     private var scheduleTimer: Timer?
     private var lastScheduleRun: Date?
+    /// Shared by every running download: Settings › Total speed limit.
+    private let totalLimiter = SpeedLimiter()
+    /// Each running download's own limit (shared by a video's video and audio streams).
+    private var itemLimiters: [UUID: SpeedLimiter] = [:]
+    private var defaultsObserver: NSObjectProtocol?
 
     private var storeURL: URL { Tools.supportDirectory.appendingPathComponent("downloads.json") }
 
     private init() {
         load()
+        applyLimitSettings()
+        // Limit changes in Settings apply to downloads that are already running.
+        defaultsObserver = NotificationCenter.default.addObserver(
+            forName: UserDefaults.didChangeNotification, object: nil, queue: .main) { _ in
+            Task { @MainActor in DownloadStore.shared.applyLimitSettings() }
+        }
         scheduleTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { _ in
             Task { @MainActor in DownloadStore.shared.checkSchedule() }
         }
@@ -47,19 +58,25 @@ final class DownloadStore: ObservableObject {
 
     // MARK: - Adding
 
-    func addFile(url: URL, name: String, folder: URL, headers: [String: String] = [:], start: Bool = true) {
-        let item = DownloadItem(kind: .file, url: url, title: name, folder: folder,
+    func addFile(url: URL, name: String, folder: URL, headers: [String: String] = [:], start: Bool = true,
+                 connections: Int? = nil, speedLimitKB: Int? = nil) {
+        var item = DownloadItem(kind: .file, url: url, title: name, folder: folder,
                                 fileName: uniqueName(name, in: folder), status: start ? .queued : .scheduled,
                                 headers: headers)
+        item.connectionLimit = connections
+        item.speedLimitKB = speedLimitKB
         items.insert(item, at: 0)
         changed()
         pump()
     }
 
     func addMedia(url: URL, title: String, option: QualityOption?, qualityID: String, folder: URL,
-                  thumbnail: URL?, headers: [String: String] = [:], start: Bool = true) {
+                  thumbnail: URL?, headers: [String: String] = [:], start: Bool = true,
+                  connections: Int? = nil, speedLimitKB: Int? = nil) {
         var item = DownloadItem(kind: .media, url: url, title: title, folder: folder, status: start ? .queued : .scheduled,
                                 headers: headers, qualityID: qualityID, qualityLabel: option?.label, thumbnail: thumbnail)
+        item.connectionLimit = connections
+        item.speedLimitKB = speedLimitKB
         item.total = option?.estimatedSize
         items.insert(item, at: 0)
         changed()
@@ -122,6 +139,7 @@ final class DownloadStore: ObservableObject {
         }
         jobs[id] = nil
         tasks[id] = nil
+        itemLimiters[id] = nil
         items.remove(at: index)
         changed()
         pump()
@@ -170,6 +188,7 @@ final class DownloadStore: ObservableObject {
         let limit = max(1, Prefs.d.integer(forKey: Prefs.maxSimultaneous))
         var slots = limit - jobs.count
         for item in items.reversed() where slots > 0 && item.status == .queued && jobs[item.id] == nil {
+            if serverIsFull(for: item) { continue }   // waits until a download from that server ends
             start(item.id)
             slots -= 1
         }
@@ -182,6 +201,32 @@ final class DownloadStore: ObservableObject {
         } else {
             hadWorkSinceIdle = true
         }
+    }
+
+    /// Settings › Max connections per server: don't start another download from a server whose
+    /// connections are all in use (every download needs at least one).
+    private func serverIsFull(for item: DownloadItem) -> Bool {
+        let cap = ConnectionGate.shared.maxPerHost
+        guard cap > 0, item.kind == .file, let host = item.url.host?.lowercased() else { return false }
+        let running = items.filter { jobs[$0.id] != nil && $0.kind == .file && $0.url.host?.lowercased() == host }.count
+        return max(running, ConnectionGate.shared.inUse(host: host)) >= cap
+    }
+
+    /// Applies the speed and connection settings, including to downloads already running.
+    private func applyLimitSettings() {
+        totalLimiter.bytesPerSecond = Int64(max(0, Prefs.d.integer(forKey: Prefs.totalSpeedLimitKB))) * 1000
+        let cap = max(0, Prefs.d.integer(forKey: Prefs.maxConnectionsPerServer))
+        let capChanged = cap != ConnectionGate.shared.maxPerHost
+        ConnectionGate.shared.maxPerHost = cap
+        for (id, limiter) in itemLimiters {
+            if let item = items.first(where: { $0.id == id }) { limiter.bytesPerSecond = speedLimit(for: item) }
+        }
+        if capChanged { pump() }
+    }
+
+    /// Bytes per second for one download: its own setting from the Add dialog, else Settings. 0 = none.
+    private func speedLimit(for item: DownloadItem) -> Int64 {
+        Int64(max(0, item.speedLimitKB ?? Prefs.d.integer(forKey: Prefs.speedLimitKB))) * 1000
     }
 
     private func checkSchedule() {
@@ -222,15 +267,20 @@ final class DownloadStore: ObservableObject {
         let item = items[index]
         items[index].error = nil
         let folder = folderFor(item)
+        let connections = max(1, item.connectionLimit ?? Prefs.d.integer(forKey: Prefs.connections))
+        let adaptive = Prefs.d.bool(forKey: Prefs.adaptiveConnections)
+        let limiter = SpeedLimiter(bytesPerSecond: speedLimit(for: item))
+        itemLimiters[id] = limiter
 
         switch item.kind {
         case .file:
             guard let name = item.fileName else { return }
             var options = SegmentedDownload.Options()
-            options.connections = max(1, Prefs.d.integer(forKey: Prefs.connections))
+            options.connections = connections
+            options.adaptive = adaptive
             options.headers = item.headers
-            let limit = Prefs.d.integer(forKey: Prefs.speedLimitKB)
-            if limit > 0 { options.speedLimit = Int64(limit) * 1000 }
+            options.limiters = [limiter, totalLimiter]
+            options.connectionGate = .shared
             options.startConnections = HostMemory.connections(for: item.url)
             let engine = SegmentedDownload(url: item.url, destination: folder.appendingPathComponent(name), options: options)
             engine.onProgress = { p in
@@ -241,7 +291,8 @@ final class DownloadStore: ObservableObject {
             tasks[id] = Task { @MainActor in
                 do {
                     let saved = try await engine.run()
-                    HostMemory.remember(engine.bestConnections, for: item.url)
+                    // Only the adaptive ramp learns anything about the server.
+                    if adaptive { HostMemory.remember(engine.bestConnections, for: item.url) }
                     self.finished(id, at: saved)
                 } catch {
                     self.stopped(id, error: error)
@@ -262,8 +313,10 @@ final class DownloadStore: ObservableObject {
                         ?? QualityPicker.defaultOption(choices) else {
                         throw HaulError.tool("No downloadable formats on this page.")
                     }
-                    let job = MediaDownload(info: info, option: option, directory: folder,
-                                            connections: max(1, Prefs.d.integer(forKey: Prefs.connections)))
+                    let job = MediaDownload(info: info, option: option, directory: folder, connections: connections)
+                    job.adaptive = adaptive
+                    job.limiters = [limiter, self.totalLimiter]
+                    job.connectionGate = .shared
                     job.startConnections = HostMemory.connections(for: option.video?.url.flatMap(URL.init(string:)) ?? item.url)
                     job.onProgress = { p in
                         Task { @MainActor in DownloadStore.shared.apply(p, to: id) }
@@ -334,6 +387,7 @@ final class DownloadStore: ObservableObject {
     private func finished(_ id: UUID, at saved: URL) {
         jobs[id] = nil
         tasks[id] = nil
+        itemLimiters[id] = nil
         if let i = indexOf(id) {
             items[i].status = .completed
             items[i].savedPath = saved
@@ -358,6 +412,7 @@ final class DownloadStore: ObservableObject {
     private func stopped(_ id: UUID, error: Error) {
         jobs[id] = nil
         tasks[id] = nil
+        itemLimiters[id] = nil
         if let i = indexOf(id) {
             items[i].speed = 0
             items[i].eta = nil

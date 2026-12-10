@@ -130,6 +130,9 @@ func runVideo() async -> Never {
     }
     print("\(media.displayTitle)\n→ \(choice.label)  (\(choice.detail))")
     let job = MediaDownload(info: media, option: choice, directory: URL(fileURLWithPath: directory), connections: options.connections)
+    job.adaptive = options.adaptive
+    // One limit for the whole video: its video and audio streams share it.
+    if let limit = options.speedLimit { job.limiters = [SpeedLimiter(bytesPerSecond: limit)] }
     if !quiet {
         job.onProgress = { p in
             switch p.phase {

@@ -30,6 +30,13 @@ public final class MediaDownload: @unchecked Sendable {
     public let connections: Int
     /// Connection count to start each stream at (learned from earlier downloads from the same site).
     public var startConnections: Int?
+    /// false = open all connections at once instead of ramping up (see SegmentedDownload.Options.adaptive).
+    public var adaptive = true
+    /// Speed limits for this video. Its video and audio streams share each limiter, so together they
+    /// stay within the limit (when one stream finishes, the other gets the whole allowance).
+    public var limiters: [SpeedLimiter] = []
+    /// Caps connections per server across downloads. nil = no cap.
+    public var connectionGate: ConnectionGate?
     public var onProgress: (@Sendable (Progress) -> Void)?
 
     private let lock = NSLock()
@@ -146,6 +153,9 @@ public final class MediaDownload: @unchecked Sendable {
                 options.maxRequestSize = format.downloader_options?.http_chunk_size
                 options.resumeKey = "\(info.id)-\(format.format_id)"
                 options.startConnections = startConnections
+                options.adaptive = adaptive
+                options.limiters = limiters
+                options.connectionGate = connectionGate
                 let engine = SegmentedDownload(
                     url: link, destination: work.appendingPathComponent("stream\(index).\(format.ext)"), options: options)
                 engine.onProgress = { [weak self] p in self?.update(stream: index, progress: p) }
@@ -231,8 +241,13 @@ public final class MediaDownload: @unchecked Sendable {
     private func runWithYTDLP(work: URL) async throws -> URL {
         let ytdlp = try Tools.require("yt-dlp")
         guard let page = info.webpage_url else { throw HaulError.tool("No page address to give yt-dlp.") }
+        // yt-dlp can't share our limiters, so it gets the strictest limit as it stands now.
+        // Its --limit-rate applies to each parallel fragment download separately, so with a
+        // limit it downloads one fragment at a time to keep the total within the limit.
+        let limit = limiters.map(\.bytesPerSecond).filter { $0 > 0 }.min()
+        let parallel = limit == nil ? max(1, connections) : 1
         var args = Tools.ytdlpBaseArguments + ["--no-playlist", "--no-warnings", "--newline", "--no-mtime",
-                    "-N", String(max(1, connections)),
+                    "-N", String(parallel),
                     "-P", work.path, "-o", "output.%(ext)s",
                     "--progress-template",
                     "download:HAUL %(progress.downloaded_bytes)s %(progress.total_bytes)s %(progress.total_bytes_estimate)s %(progress.speed)s"]
@@ -245,6 +260,7 @@ public final class MediaDownload: @unchecked Sendable {
         case .audioMP3:
             args += ["-f", option.audio?.format_id ?? "ba", "-x", "--audio-format", "mp3", "--audio-quality", "0"]
         }
+        if let limit { args += ["--limit-rate", String(limit)] }
         args.append(page)
 
         let child = ChildProcess(ytdlp, args)
@@ -256,7 +272,7 @@ public final class MediaDownload: @unchecked Sendable {
             let received = Int64(Double(parts[1]) ?? 0)
             let total = Double(parts[2]).map(Int64.init) ?? Double(parts[3]).map(Int64.init)
             self.onProgress?(Progress(phase: .downloading, received: received, total: total,
-                                      bytesPerSecond: Double(parts[4]) ?? 0, connections: self.connections))
+                                      bytesPerSecond: Double(parts[4]) ?? 0, connections: parallel))
         }
         let wasPaused = locked { () -> Bool in self.child = nil; return paused }
         if wasPaused { throw HaulError.paused }

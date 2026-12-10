@@ -29,6 +29,9 @@ struct AddDownloadSheet: View {
     @EnvironmentObject var store: DownloadStore
     @Environment(\.dismiss) private var dismiss
     @AppStorage(Prefs.defaultQuality) private var defaultQuality = "1080"
+    @AppStorage(Prefs.connections) private var defaultConnections = 8
+    @AppStorage(Prefs.adaptiveConnections) private var adaptive = true
+    @AppStorage(Prefs.speedLimitKB) private var defaultLimitKB = 0
 
     private enum Phase {
         case idle, checking
@@ -45,6 +48,10 @@ struct AddDownloadSheet: View {
     @State private var playlistQuality = "1080"
     @State private var folder = Prefs.folder
     @State private var checkTask: Task<Void, Never>?
+    /// This download only. 0 = as in Settings.
+    @State private var connectionChoice = 0
+    /// This download only, KB/s. -1 = as in Settings, 0 = no limit.
+    @State private var limitChoice = -1
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -58,6 +65,8 @@ struct AddDownloadSheet: View {
             }
 
             content.frame(minHeight: 120, alignment: .top)
+
+            if ready { limitsRow }
 
             HStack {
                 Text("Save to").foregroundStyle(.secondary)
@@ -176,6 +185,37 @@ struct AddDownloadSheet: View {
         }
     }
 
+    /// Connections and speed limit for this download only (like IDM's per-download settings).
+    private var limitsRow: some View {
+        HStack(spacing: 16) {
+            Picker("Connections", selection: $connectionChoice) {
+                Text("Default (\(connectionText(defaultConnections)))").tag(0)
+                Divider()
+                ForEach([1, 2, 4, 8, 12, 16, 24, 32], id: \.self) { Text(connectionText($0)).tag($0) }
+            }
+            .fixedSize()
+            .disabled(!multiConnection)
+            .help(multiConnection ? "How many connections this download may use"
+                                  : "This server sends the file over one connection only")
+            Picker("Speed limit", selection: $limitChoice) {
+                Text("Default (\(defaultLimitKB > 0 ? Format.speed(Double(defaultLimitKB) * 1000) : "none"))").tag(-1)
+                Divider()
+                Text("None").tag(0)
+                ForEach(Prefs.speedLimitChoicesKB, id: \.self) { kb in Text(Format.speed(Double(kb) * 1000)).tag(kb) }
+            }
+            .fixedSize()
+            Spacer()
+        }
+        .font(.callout)
+    }
+
+    private func connectionText(_ n: Int) -> String { adaptive ? "up to \(n)" : "\(n)" }
+
+    private var multiConnection: Bool {
+        if case .file(let info) = phase { return info.acceptsRanges && info.size != nil }
+        return true
+    }
+
     private var ready: Bool {
         switch phase {
         case .file: return !fileName.trimmed.isEmpty
@@ -228,19 +268,22 @@ struct AddDownloadSheet: View {
 
     private func add(start: Bool) {
         guard let url = URL(string: link.trimmed) else { return }
+        let connections = connectionChoice > 0 ? connectionChoice : nil
+        let limitKB = limitChoice >= 0 ? limitChoice : nil
         switch phase {
         case .file:
-            store.addFile(url: url, name: Prober.sanitizeFilename(fileName), folder: folder, headers: pending.headers, start: start)
+            store.addFile(url: url, name: Prober.sanitizeFilename(fileName), folder: folder, headers: pending.headers,
+                          start: start, connections: connections, speedLimitKB: limitKB)
         case .media(let info, let options):
             let option = options.first { $0.id == qualityID }
             store.addMedia(url: URL(string: info.webpage_url ?? "") ?? url, title: info.displayTitle, option: option,
                            qualityID: qualityID, folder: folder, thumbnail: info.thumbnail.flatMap(URL.init(string:)),
-                           headers: pending.headers, start: start)
+                           headers: pending.headers, start: start, connections: connections, speedLimitKB: limitKB)
         case .playlist(_, let entries):
             for entry in entries {
                 guard let videoURL = URL(string: entry.url) else { continue }
                 store.addMedia(url: videoURL, title: entry.title, option: nil, qualityID: playlistQuality,
-                               folder: folder, thumbnail: nil, start: start)
+                               folder: folder, thumbnail: nil, start: start, connections: connections, speedLimitKB: limitKB)
             }
         default: return
         }

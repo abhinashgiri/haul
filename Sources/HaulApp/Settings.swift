@@ -6,6 +6,9 @@ enum Prefs {
     static let maxSimultaneous = "maxSimultaneous"
     static let connections = "connections"
     static let speedLimitKB = "speedLimitKB"            // 0 = unlimited, per download
+    static let totalSpeedLimitKB = "totalSpeedLimitKB"  // 0 = unlimited, all downloads together
+    static let adaptiveConnections = "adaptiveConnections"  // false = always use the full connection count
+    static let maxConnectionsPerServer = "maxConnectionsPerServer"  // 0 = no limit, across all downloads
     static let watchClipboard = "watchClipboard"
     static let browserIntegration = "browserIntegration"
     static let askBeforeBrowserDownloads = "askBeforeBrowserDownloads"
@@ -24,6 +27,9 @@ enum Prefs {
             maxSimultaneous: 3,
             connections: 8,
             speedLimitKB: 0,
+            totalSpeedLimitKB: 0,
+            adaptiveConnections: true,
+            maxConnectionsPerServer: 0,
             watchClipboard: true,
             browserIntegration: true,
             askBeforeBrowserDownloads: true,
@@ -36,6 +42,9 @@ enum Prefs {
             notifyOnComplete: true,
         ])
     }
+
+    /// Choices offered for speed limits, in KB/s.
+    static let speedLimitChoicesKB = [100, 250, 500, 1000, 2000, 5000, 10000, 20000, 50000]
 
     static var d: UserDefaults { .standard }
     static var folder: URL { URL(fileURLWithPath: d.string(forKey: downloadFolder) ?? NSHomeDirectory() + "/Downloads") }

@@ -78,6 +78,10 @@ struct DownloadItem: Codable, Identifiable, Equatable {
     var qualityID: String?
     var qualityLabel: String?
     var thumbnail: URL?
+    /// Set in the Add dialog for this download only; nil = use Settings.
+    var connectionLimit: Int?
+    /// KB/s for this download only; nil = use Settings, 0 = no limit.
+    var speedLimitKB: Int?
 
     // Live values, not saved.
     var speed: Double = 0
@@ -88,7 +92,7 @@ struct DownloadItem: Codable, Identifiable, Equatable {
 
     enum CodingKeys: String, CodingKey {
         case id, kind, url, title, folder, fileName, savedPath, status, received, total, error, added, completed,
-             headers, qualityID, qualityLabel, thumbnail
+             headers, qualityID, qualityLabel, thumbnail, connectionLimit, speedLimitKB
     }
 
     var category: FileCategory {

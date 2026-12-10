@@ -19,11 +19,18 @@ public final class SegmentedDownload: NSObject, URLSessionDataDelegate, @uncheck
         /// Failed attempts a single connection may make before it is retired.
         public var maxRetries = 8
         public var headers: [String: String] = [:]
-        /// Bytes per second, or nil for no limit.
+        /// Bytes per second, or nil for no limit. This download only.
         public var speedLimit: Int64?
+        /// Limiters shared with other downloads or streams (for example one per-download limit for
+        /// the video and audio of one video, and a total limit for all downloads). The download
+        /// goes no faster than the strictest of these and `speedLimit`.
+        public var limiters: [SpeedLimiter] = []
+        /// Caps connections to this server across all downloads that share the gate. nil = no cap.
+        public var connectionGate: ConnectionGate?
         public var timeout: TimeInterval = 30
         /// Start with one connection and add more only while they make the download faster.
         /// Protects against servers that slow down or block clients opening many connections.
+        /// false = open all `connections` at once (still fewer if the server objects).
         public var adaptive = true
         /// Largest byte range asked for in one request. Some servers (YouTube) throttle large
         /// requests, so ranges are fetched in pieces of at most this size. nil = no cap.
@@ -78,10 +85,14 @@ public final class SegmentedDownload: NSObject, URLSessionDataDelegate, @uncheck
     private var holdUntil: DispatchTime?
     private var holdSeconds: Double = 10
 
-    // Speed limit (token bucket)
-    private var tokens: Double = 0
-    private var lastRefill = DispatchTime.now()
+    // Speed limit (token buckets, see SpeedLimiter)
+    private let limiters: [SpeedLimiter]
     private var throttled = false
+    /// A limiter held the download back since the last adaptive measurement, so that measurement
+    /// says nothing about whether more connections would help.
+    private var limitedSinceProbe = false
+    /// More connections were wanted but the per-server cap had none free.
+    private var waitingForGate = false
 
     private final class Worker {
         let id: Int
@@ -90,6 +101,7 @@ public final class SegmentedDownload: NSObject, URLSessionDataDelegate, @uncheck
         var segmentIndex: Int?
         var requestEnd: Int64 = 0
         var failures = 0
+        var holdsGateSlot = false
         init(id: Int) { self.id = id }
     }
 
@@ -97,6 +109,7 @@ public final class SegmentedDownload: NSObject, URLSessionDataDelegate, @uncheck
         self.url = url
         self.destination = destination
         self.options = options
+        self.limiters = (options.speedLimit.map { [SpeedLimiter(bytesPerSecond: $0)] } ?? []) + options.limiters
         super.init()
         delegateQueue.maxConcurrentOperationCount = 1
         delegateQueue.underlyingQueue = queue
@@ -243,7 +256,9 @@ public final class SegmentedDownload: NSObject, URLSessionDataDelegate, @uncheck
         if rangeMode {
             let segment = segments[index]
             var end = segment.end
-            if let cap = options.maxRequestSize, cap > 0 { end = min(end, segment.position + cap - 1) }
+            var cap = options.maxRequestSize.flatMap { $0 > 0 ? $0 : nil }
+            if let paced = pacedRequestSize { cap = min(cap ?? .max, paced) }
+            if let cap { end = min(end, segment.position + cap - 1) }
             worker.requestEnd = end
             request.setValue("bytes=\(segment.position)-\(end)", forHTTPHeaderField: "Range")
             if let validator = info.ifRangeValidator {
@@ -253,8 +268,17 @@ public final class SegmentedDownload: NSObject, URLSessionDataDelegate, @uncheck
         let task = worker.session.dataTask(with: request)
         task.taskDescription = String(worker.id)
         worker.task = task
-        if throttled { task.suspend() }
-        task.resume()
+        // While throttled it stays suspended; the end of the pause resumes every worker's task.
+        if !throttled { task.resume() }
+    }
+
+    /// Under a speed limit, ask for pieces of about half a second's worth of data. A paused
+    /// connection otherwise keeps filling the network buffers (megabytes, even on one connection),
+    /// which then arrive in one burst and stall the download for seconds while the limit catches up.
+    private var pacedRequestSize: Int64? {
+        guard let rate = limiters.map(\.bytesPerSecond).filter({ $0 > 0 }).min() else { return nil }
+        let perWorker = rate / Int64(2 * max(1, workers.count))
+        return min(16 << 20, max(128 << 10, perWorker))
     }
 
     private func worker(for task: URLSessionTask) -> Worker? {
@@ -393,17 +417,10 @@ public final class SegmentedDownload: NSObject, URLSessionDataDelegate, @uncheck
 
     private func setLevel(_ target: Int) {
         level = max(1, min(target, maxLevel))
-        while workers.count < level {
-            let worker = Worker(id: nextWorkerID)
-            nextWorkerID += 1
-            worker.session = makeSession()
-            workers.append(worker)
-            assignWork(worker)
-            if worker.segmentIndex == nil {
-                // Nothing left worth splitting; no point opening more connections.
-                retire(worker)
-                break
-            }
+        growWorkers()
+        if waitingForGate, options.adaptive {
+            // The per-server cap allows fewer; measure what we actually have.
+            level = max(1, workers.count)
         }
         while workers.count > level, let newest = workers.last { retire(newest) }
         // Measure the new level once its connections have had a moment to get going.
@@ -411,19 +428,52 @@ public final class SegmentedDownload: NSObject, URLSessionDataDelegate, @uncheck
         probeStart = nil
     }
 
+    /// Opens connections until there are `level` of them, as far as the per-server cap allows.
+    private func growWorkers() {
+        waitingForGate = false
+        while workers.count < level, !finished {
+            guard let worker = addWorker(force: workers.isEmpty) else {
+                waitingForGate = true
+                break
+            }
+            assignWork(worker)
+            if worker.segmentIndex == nil {
+                // Nothing left worth splitting; no point opening more connections.
+                retire(worker)
+                break
+            }
+        }
+    }
+
+    /// A new connection, or nil when the per-server cap is reached. `force` = take a slot even
+    /// over the cap (every download keeps at least one connection).
+    private func addWorker(force: Bool) -> Worker? {
+        if let gate = options.connectionGate, !gate.acquire(host: url.host, force: force) { return nil }
+        let worker = Worker(id: nextWorkerID)
+        nextWorkerID += 1
+        worker.session = makeSession()
+        worker.holdsGateSlot = options.connectionGate != nil
+        workers.append(worker)
+        return worker
+    }
+
+    private func releaseGateSlot(_ worker: Worker) {
+        guard worker.holdsGateSlot else { return }
+        worker.holdsGateSlot = false
+        options.connectionGate?.release(host: url.host)
+    }
+
     private func retire(_ worker: Worker) {
         worker.task?.cancel()
         worker.task = nil
         worker.segmentIndex = nil
         worker.session?.invalidateAndCancel()
+        releaseGateSlot(worker)
         workers.removeAll { $0 === worker }
         if workers.isEmpty, !finished, !segments.allSatisfy(\.isDone) {
             // Always keep at least one connection going.
-            let fresh = Worker(id: nextWorkerID)
-            nextWorkerID += 1
-            fresh.session = makeSession()
+            let fresh = addWorker(force: true)!
             fresh.failures = worker.failures
-            workers.append(fresh)
             let delay = min(30, 0.5 * pow(2, Double(max(0, worker.failures - 1))))
             queue.asyncAfter(deadline: .now() + delay) { [weak self] in
                 guard let self, !self.finished, fresh.task == nil else { return }
@@ -437,8 +487,15 @@ public final class SegmentedDownload: NSObject, URLSessionDataDelegate, @uncheck
     /// Doubles the connection count while each doubling makes the download meaningfully faster;
     /// goes back to the previous count when it does not, and tries again later.
     private func evaluateLevel() {
-        guard options.adaptive, rangeMode, !throttled, options.speedLimit == nil else { return }
+        guard options.adaptive, rangeMode, !throttled else { return }
         let now = DispatchTime.now()
+        if limitedSinceProbe {
+            // The speed limit, not the connection count, is what holds the download back:
+            // more connections would not help, so don't add any.
+            limitedSinceProbe = false
+            probeStart = nil
+            return
+        }
         if let holdUntil, now < holdUntil { return }
         guard now >= probeReadyAt else { return }
         guard let start = probeStart else {
@@ -490,17 +547,16 @@ public final class SegmentedDownload: NSObject, URLSessionDataDelegate, @uncheck
     // MARK: - Speed limit
 
     private func applySpeedLimit(adding count: Int64) {
-        guard let limit = options.speedLimit, limit > 0 else { return }
-        let rate = Double(limit)
-        let now = DispatchTime.now()
-        let elapsed = Double(now.uptimeNanoseconds - lastRefill.uptimeNanoseconds) / 1e9
-        lastRefill = now
-        // Refill, allowing at most a quarter second of burst, then spend what just arrived.
-        tokens = min(rate / 4, tokens + elapsed * rate) - Double(count)
-        guard tokens < 0, !throttled else { return }
+        guard !limiters.isEmpty else { return }
+        // Every limiter must count the bytes, so no short-circuiting here.
+        var wait: TimeInterval = 0
+        for limiter in limiters { wait = max(wait, limiter.consume(count)) }
+        guard wait > 0 else { return }
+        limitedSinceProbe = true
+        guard !throttled else { return }
         throttled = true
         workers.forEach { $0.task?.suspend() }
-        queue.asyncAfter(deadline: .now() + (-tokens / rate)) { [weak self] in
+        queue.asyncAfter(deadline: .now() + wait) { [weak self] in
             guard let self, !self.finished else { return }
             self.throttled = false
             self.workers.forEach { $0.task?.resume() }
@@ -520,7 +576,11 @@ public final class SegmentedDownload: NSObject, URLSessionDataDelegate, @uncheck
             self.sampleSpeed()
             self.emitProgress()
             self.evaluateLevel()
-            if self.ticks % 4 == 0 { self.saveState() }
+            if self.ticks % 4 == 0 {
+                self.saveState()
+                // Fixed connection count: pick up server slots other downloads have freed.
+                if self.waitingForGate, !self.options.adaptive { self.growWorkers() }
+            }
         }
         timer.resume()
         self.timer = timer
@@ -623,6 +683,7 @@ public final class SegmentedDownload: NSObject, URLSessionDataDelegate, @uncheck
         for worker in workers {
             worker.task?.cancel()
             worker.session?.invalidateAndCancel()
+            releaseGateSlot(worker)
         }
         workers.removeAll()
         if fd >= 0 { close(fd); fd = -1 }
