@@ -1,0 +1,8 @@
+.build/
+dist/
+vendor/
+.DS_Store
+.swiftpm/
+Tests/extension/node_modules/
+*.haul
+*.haul-state

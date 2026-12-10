@@ -1,0 +1,28 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  body { width: 280px; margin: 0; padding: 14px; font: 13px -apple-system, BlinkMacSystemFont, sans-serif; color: #1d1d1f; }
+  @media (prefers-color-scheme: dark) { body { background: #232325; color: #f2f2f2; } input[type=text], input[type=number] { background: #333; color: #eee; border-color: #555; } }
+  h1 { font-size: 15px; margin: 0 0 10px; display: flex; align-items: center; gap: 8px; }
+  h1 img { width: 20px; height: 20px; }
+  .status { display: flex; align-items: center; gap: 6px; margin-bottom: 12px; font-size: 12px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: #999; }
+  .dot.ok { background: #34c759; } .dot.bad { background: #ff3b30; }
+  label { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 8px 0; }
+  input[type=text] { width: 130px; } input[type=number] { width: 60px; }
+  input[type=text], input[type=number] { padding: 3px 5px; border: 1px solid #ccc; border-radius: 5px; }
+  .hint { font-size: 11px; opacity: .65; margin-top: 10px; line-height: 1.4; }
+</style>
+</head>
+<body>
+  <h1><img src="icons/48.png" alt="">Haul</h1>
+  <div class="status"><span id="dot" class="dot"></span><span id="status">Checking…</span></div>
+  <label>Send downloads to Haul <input id="enabled" type="checkbox"></label>
+  <label>Skip files smaller than (MB) <input id="minSizeMB" type="number" min="0" step="1"></label>
+  <label>Never catch these types <input id="skipExtensions" type="text" placeholder="e.g. jpg, png"></label>
+  <div class="hint">Hover over a video to get a Download button. Right-click a link for “Download with Haul”. If Haul is closed, your browser downloads as usual.</div>
+  <script src="popup.js"></script>
+</body>
+</html>

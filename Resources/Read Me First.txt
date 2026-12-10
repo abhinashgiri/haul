@@ -1,0 +1,60 @@
+HAUL — fast downloads and YouTube videos for your Mac
+=====================================================
+
+Setting up takes about 2 minutes, and you only do it once.
+
+
+1. INSTALL
+----------
+Drag the Haul icon onto the Applications folder in this window.
+
+
+2. OPEN HAUL THE FIRST TIME
+---------------------------
+Haul isn't from the App Store, so the first time you open it macOS
+says it can't check it. That's expected. To allow it:
+
+  a. Open Haul from your Applications folder.
+     macOS says "Haul" Not Opened. Click Done.
+  b. Open System Settings > Privacy & Security.
+  c. Scroll down to the Security section. Next to
+     "Haul" was blocked..., click Open Anyway.
+  d. Click Open Anyway again and enter your Mac password.
+
+From then on, Haul opens normally.
+
+
+3. CONNECT YOUR BROWSER (Chrome, Edge, Brave or Arc)
+----------------------------------------------------
+When Haul opens, a "Catch downloads in your browser" window appears.
+(To bring it back later: Haul menu > Set Up Browser Extension...)
+
+  a. Click "Open in Chrome" (or your browser). This opens the
+     extensions page, plus a Finder window with the
+     "Browser Extension" folder.
+  b. On the extensions page, turn on "Developer mode"
+     (the switch at the top right).
+  c. Click "Load unpacked". In the window that opens, press
+     Command + Shift + G, then Command + V, press Return,
+     and click Select.
+     (Or just drag the "Browser Extension" folder from Finder
+     onto the extensions page.)
+
+When the Haul window says "Connected", you're done.
+
+Note: leave the "Browser Extension" folder where it is. Chrome
+loads the extension from it each time it starts. Chrome may remind
+you that a "developer mode" extension is on. That's fine; keep it.
+
+
+USING HAUL
+----------
+- Downloads you start in your browser go to Haul automatically.
+- YouTube and other video sites: hover over a video and click the
+  "Download" button, or copy the page link and Haul offers to
+  download it. Pick any quality, from 360p to 4K.
+- Right-click any link > "Download with Haul".
+- Safari or other apps: copy a link and Haul offers to download it.
+- The arrow icon in the menu bar shows your downloads and speed.
+
+If Haul is closed, your browser simply downloads things itself as usual.
