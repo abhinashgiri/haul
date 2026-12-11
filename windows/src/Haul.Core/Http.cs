@@ -25,6 +25,7 @@ internal static class Http
             ConnectTimeout = connectTimeout,
             PooledConnectionIdleTimeout = TimeSpan.FromSeconds(30),
             EnableMultipleHttp2Connections = false,
+            ConnectCallback = HappyEyeballs.ConnectAsync, // don't hang on a dead server address
         };
         return new HttpClient(handler, disposeHandler: true)
         {

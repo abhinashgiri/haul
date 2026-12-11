@@ -5,7 +5,7 @@ Serves files from a folder with Range support, and limits each TCP connection to
 the way many real servers and CDNs do. That makes the benefit of multiple connections visible
 on localhost. It can also drop connections at random to exercise retries.
 
-usage: rangeserver.py DIR [--port 8765] [--per-conn 4M] [--drop 0.0] [--no-ranges]
+usage: rangeserver.py DIR [--host 127.0.0.1] [--port 8765] [--per-conn 4M] [--drop 0.0] [--no-ranges]
 """
 import argparse, hashlib, os, random, re, socketserver, sys, threading, time
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -16,6 +16,7 @@ def parse_rate(s):
 
 ap = argparse.ArgumentParser()
 ap.add_argument("dir")
+ap.add_argument("--host", default="127.0.0.1", help="address to listen on (e.g. the Mac side of a VM network)")
 ap.add_argument("--port", type=int, default=8765)
 ap.add_argument("--per-conn", default="4M")
 ap.add_argument("--drop", type=float, default=0.0, help="chance per 256 KB chunk to drop the connection")
@@ -123,5 +124,5 @@ class Server(socketserver.ThreadingMixIn, HTTPServer):
     allow_reuse_address = True
     request_queue_size = 128
 
-print(f"serving {args.dir} on http://127.0.0.1:{args.port} at {args.per_conn}B/s per connection", flush=True)
-Server(("127.0.0.1", args.port), Handler).serve_forever()
+print(f"serving {args.dir} on http://{args.host}:{args.port} at {args.per_conn}B/s per connection", flush=True)
+Server((args.host, args.port), Handler).serve_forever()

@@ -189,3 +189,42 @@ public class LimitTests
         Assert.False(gate.Acquire("a.test", force: false));
     }
 }
+
+public class HappyEyeballsTests
+{
+    static System.Net.IPAddress A(string s) => System.Net.IPAddress.Parse(s);
+
+    [Fact]
+    public void AlternatesAddressFamiliesStartingWithTheFirst()
+    {
+        if (!System.Net.Sockets.Socket.OSSupportsIPv6) return;
+        var order = HappyEyeballs.Interleave([A("2001:db8::1"), A("2001:db8::2"), A("192.0.2.1"), A("192.0.2.2"), A("192.0.2.3")]);
+        Assert.Equal(["2001:db8::1", "192.0.2.1", "2001:db8::2", "192.0.2.2", "192.0.2.3"], order.Select(a => a.ToString()));
+    }
+
+    [Fact]
+    public async Task ADeadAddressDoesNotHoldUpTheNextOne()
+    {
+        // 192.0.2.1 is reserved for documentation: it never answers (or fails at once, depending on the network).
+        using var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        using var socket = await HappyEyeballs.ConnectAsync([A("192.0.2.1"), A("127.0.0.1")], port, cts.Token);
+        Assert.True(socket.Connected);
+        Assert.Equal(port, ((System.Net.IPEndPoint)socket.RemoteEndPoint!).Port);
+        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(3), $"took {watch.Elapsed.TotalSeconds:F1} s");
+    }
+
+    [Fact]
+    public async Task WhenEveryAddressRefusesTheErrorComesQuickly()
+    {
+        int port;
+        using (var probe = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0)) { probe.Start(); port = ((System.Net.IPEndPoint)probe.LocalEndpoint).Port; }
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        await Assert.ThrowsAsync<System.Net.Sockets.SocketException>(() =>
+            HappyEyeballs.ConnectAsync([A("127.0.0.1"), A("127.0.0.1")], port, CancellationToken.None));
+        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(3));
+    }
+}
