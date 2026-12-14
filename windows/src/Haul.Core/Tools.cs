@@ -1,0 +1,245 @@
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Text;
+
+namespace Haul.Core;
+
+/// <summary>
+/// Finds the helper programs Haul relies on (yt-dlp, ffmpeg, ffprobe, QuickJS as "qjs", Deno). Mirrors Tools.swift.
+///
+/// Search order: <c>HAUL_TOOLS_DIR</c> (tests), Haul's own updatable copy in <c>%LOCALAPPDATA%\Haul\bin</c>, the
+/// <c>tools</c> folder installed next to haul.exe / Haul.exe, then the system PATH (skipped when
+/// <c>HAUL_BUNDLED_ONLY=1</c>, which simulates a PC that has only Haul installed).
+/// </summary>
+public static class Tools
+{
+    public static string SupportDirectory =>
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Haul");
+
+    public static string BinDirectory => Path.Combine(SupportDirectory, "bin");
+
+    public static string BundledDirectory => Path.Combine(AppContext.BaseDirectory, "tools");
+
+    static bool BundledOnly => Environment.GetEnvironmentVariable("HAUL_BUNDLED_ONLY") == "1";
+
+    static IEnumerable<string> SearchDirectories()
+    {
+        if (Environment.GetEnvironmentVariable("HAUL_TOOLS_DIR") is { Length: > 0 } custom) yield return custom;
+        yield return BinDirectory;
+        yield return BundledDirectory;
+        if (BundledOnly) yield break;
+        foreach (string dir in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+            yield return dir.Trim('"');
+        if (!OperatingSystem.IsWindows())
+        {
+            yield return "/opt/homebrew/bin";
+            yield return "/usr/local/bin";
+        }
+    }
+
+    /// <summary>Full path of a helper ("yt-dlp", "ffmpeg", …), or null. ".exe" is added on Windows.</summary>
+    public static string? Find(string name)
+    {
+        string file = OperatingSystem.IsWindows() ? name + ".exe" : name;
+        foreach (string dir in SearchDirectories())
+        {
+            string path = Path.Combine(dir, file);
+            if (File.Exists(path)) return path;
+        }
+        return null;
+    }
+
+    public static string Require(string name) =>
+        Find(name) ?? throw HaulException.Tool($"{name} was not found. Reinstall Haul to restore its helpers.");
+
+    /// <summary>
+    /// Options every yt-dlp run gets. YouTube needs a JavaScript engine: yt-dlp prefers Deno, but Haul ships
+    /// the much smaller QuickJS, used whenever Deno is not installed. ffmpeg is the bundled one.
+    /// </summary>
+    public static List<string> YtdlpBaseArguments()
+    {
+        var args = new List<string>();
+        if (Find("deno") is null && Find("qjs") is { } qjs)
+            args.AddRange(["--no-js-runtimes", "--js-runtimes", $"quickjs:{qjs}"]);
+        if (Find("ffmpeg") is { } ffmpeg)
+            args.AddRange(["--ffmpeg-location", Path.GetDirectoryName(ffmpeg)!]);
+        return args;
+    }
+
+    /// <summary>PATH and encoding for helpers, so yt-dlp finds ffmpeg next to it and non-English titles survive.</summary>
+    internal static void PrepareEnvironment(IDictionary<string, string?> env)
+    {
+        var dirs = new List<string>();
+        if (Environment.GetEnvironmentVariable("HAUL_TOOLS_DIR") is { Length: > 0 } custom) dirs.Add(custom);
+        dirs.Add(BinDirectory);
+        dirs.Add(BundledDirectory);
+        if (BundledOnly)
+            dirs.Add(OperatingSystem.IsWindows() ? Environment.SystemDirectory : "/usr/bin:/bin");
+        else
+            dirs.Add(Environment.GetEnvironmentVariable("PATH") ?? "");
+        env["PATH"] = string.Join(Path.PathSeparator, dirs);
+        env["PYTHONIOENCODING"] = "utf-8";
+        env["PYTHONUTF8"] = "1";
+    }
+}
+
+/// <summary>
+/// Runs a helper program without a console window and reads its output while it runs (so large output can't
+/// block it). On Windows every helper is put in a job object that closes with Haul, so helpers never outlive it.
+/// </summary>
+public sealed class ChildProcess
+{
+    public sealed record Result(int ExitCode, string Stdout, string Stderr);
+
+    readonly ProcessStartInfo _start;
+    readonly object _lock = new();
+    Process? _process;
+    bool _terminated;
+
+    public ChildProcess(string executable, IEnumerable<string> arguments)
+    {
+        _start = new ProcessStartInfo(executable)
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            StandardOutputEncoding = new UTF8Encoding(false),
+            StandardErrorEncoding = new UTF8Encoding(false),
+        };
+        foreach (string a in arguments) _start.ArgumentList.Add(a);
+        Tools.PrepareEnvironment(_start.Environment);
+    }
+
+    /// <summary>Stops the helper and everything it started (yt-dlp runs ffmpeg itself).</summary>
+    public void Terminate()
+    {
+        lock (_lock)
+        {
+            _terminated = true;
+            try { if (_process is { HasExited: false } p) p.Kill(entireProcessTree: true); }
+            catch (InvalidOperationException) { }
+            catch (System.ComponentModel.Win32Exception) { }
+        }
+    }
+
+    /// <summary><paramref name="onLine"/> receives stdout line by line, for progress parsing.</summary>
+    public async Task<Result> RunAsync(Action<string>? onLine = null, CancellationToken cancellationToken = default)
+    {
+        var process = new Process { StartInfo = _start };
+        try
+        {
+            lock (_lock)
+            {
+                if (_terminated) return new Result(-1, "", "terminated");
+                process.Start();
+                _process = process;
+                JobObject.Add(process);
+            }
+        }
+        catch (System.ComponentModel.Win32Exception e)
+        {
+            throw HaulException.Tool($"Could not start {Path.GetFileName(_start.FileName)}: {e.Message}");
+        }
+        process.StandardInput.Close();
+        using var registration = cancellationToken.Register(Terminate);
+
+        var stdout = new StringBuilder();
+        var stderrTask = process.StandardError.ReadToEndAsync(CancellationToken.None);
+        var buffer = new char[16 * 1024];
+        var line = new StringBuilder();
+        int read;
+        while ((read = await process.StandardOutput.ReadAsync(buffer, CancellationToken.None).ConfigureAwait(false)) > 0)
+        {
+            stdout.Append(buffer, 0, read);
+            if (onLine is null) continue;
+            for (int i = 0; i < read; i++)
+            {
+                char c = buffer[i];
+                if (c is '\n' or '\r')
+                {
+                    if (line.Length > 0) onLine(line.ToString());
+                    line.Clear();
+                }
+                else line.Append(c);
+            }
+        }
+        if (onLine is not null && line.Length > 0) onLine(line.ToString());
+        string stderr = await stderrTask.ConfigureAwait(false);
+        await process.WaitForExitAsync(CancellationToken.None).ConfigureAwait(false);
+        lock (_lock) _process = null;
+        int code = process.ExitCode;
+        process.Dispose();
+        return new Result(code, stdout.ToString(), stderr);
+    }
+}
+
+/// <summary>Windows job object with "kill on close": when Haul exits or crashes, its helpers stop too.</summary>
+internal static partial class JobObject
+{
+    static readonly Lazy<IntPtr> Handle = new(Create);
+
+    internal static void Add(Process process)
+    {
+        if (!OperatingSystem.IsWindows() || Handle.Value == IntPtr.Zero) return;
+        try { AssignProcessToJobObject(Handle.Value, process.Handle); }
+        catch (InvalidOperationException) { } // already exited
+    }
+
+    static IntPtr Create()
+    {
+        if (!OperatingSystem.IsWindows()) return IntPtr.Zero;
+        IntPtr job = CreateJobObjectW(IntPtr.Zero, IntPtr.Zero);
+        if (job == IntPtr.Zero) return IntPtr.Zero;
+        var info = new ExtendedLimitInformation { BasicLimitInformation = { LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE } };
+        if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, ref info, (uint)Marshal.SizeOf<ExtendedLimitInformation>()))
+            return IntPtr.Zero;
+        return job; // kept open for the life of the process; Windows closes it (and the helpers) on exit
+    }
+
+    const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000;
+    const int JobObjectExtendedLimitInformation = 9;
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct BasicLimitInformationStruct
+    {
+        public long PerProcessUserTimeLimit;
+        public long PerJobUserTimeLimit;
+        public uint LimitFlags;
+        public UIntPtr MinimumWorkingSetSize;
+        public UIntPtr MaximumWorkingSetSize;
+        public uint ActiveProcessLimit;
+        public UIntPtr Affinity;
+        public uint PriorityClass;
+        public uint SchedulingClass;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct IoCounters
+    {
+        public ulong ReadOperationCount, WriteOperationCount, OtherOperationCount, ReadTransferCount, WriteTransferCount, OtherTransferCount;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct ExtendedLimitInformation
+    {
+        public BasicLimitInformationStruct BasicLimitInformation;
+        public IoCounters IoInfo;
+        public UIntPtr ProcessMemoryLimit;
+        public UIntPtr JobMemoryLimit;
+        public UIntPtr PeakProcessMemoryUsed;
+        public UIntPtr PeakJobMemoryUsed;
+    }
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    private static partial IntPtr CreateJobObjectW(IntPtr attributes, IntPtr name);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool SetInformationJobObject(IntPtr job, int infoClass, ref ExtendedLimitInformation info, uint length);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+}

@@ -8,6 +8,11 @@ on:
   pull_request:
     paths: ["windows/**", "Tests/rangeserver.py", "BrowserExtension/**", ".github/workflows/windows.yml"]
   workflow_dispatch:
+    inputs:
+      youtube:
+        description: "Also try a real YouTube video (cloud computers are often blocked by YouTube)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -37,6 +42,13 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
+      - name: Cache helper downloads
+        uses: actions/cache@v6
+        with:
+          path: windows/vendor/downloads
+          key: tools-${{ hashFiles('windows/scripts/fetch-tools.py') }}
+      - name: Fetch helpers (pinned sha256)
+        run: python -I scripts/fetch-tools.py x64 x86
 
       - name: Unit and engine tests
         env:
@@ -64,6 +76,30 @@ jobs:
           $env:DOTNET_ROOT = "C:\does-not-exist"
           python -I tests/cli_e2e.py "$PWD/artifacts/win-x86/haul.exe" "$PWD/../Tests/rangeserver.py"
 
+      - name: Video end to end, x64 (bundled helpers only)
+        shell: pwsh
+        run: |
+          $env:DOTNET_ROOT = "C:\does-not-exist"
+          python -I tests/media_e2e.py "$PWD/artifacts/win-x64/haul.exe" "$PWD/../Tests/rangeserver.py" "$PWD/vendor/win-x64"
+
+      - name: Video end to end, 32-bit build
+        shell: pwsh
+        run: |
+          $env:DOTNET_ROOT = "C:\does-not-exist"
+          python -I tests/media_e2e.py "$PWD/artifacts/win-x86/haul.exe" "$PWD/../Tests/rangeserver.py" "$PWD/vendor/win-x86"
+
+      - name: Real YouTube video (on request)
+        if: github.event_name == 'workflow_dispatch' && inputs.youtube
+        shell: pwsh
+        run: |
+          $env:HAUL_TOOLS_DIR = "$PWD/vendor/win-x64"; $env:HAUL_BUNDLED_ONLY = "1"
+          $haul = "$PWD/artifacts/win-x64/haul.exe"
+          & $haul --list "https://www.youtube.com/watch?v=aqz-KE-bpKQ"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $haul -f 360 -d yt "https://www.youtube.com/watch?v=aqz-KE-bpKQ"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & vendor/win-x64/ffprobe.exe -v error -show_entries stream=codec_name,width,height -of csv=p=0 (Get-ChildItem yt/*.mp4).FullName
+
       - name: Keep the builds for testing in a VM
         uses: actions/upload-artifact@v7
         with:
@@ -86,6 +122,13 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
+      - name: Cache helper downloads
+        uses: actions/cache@v6
+        with:
+          path: windows/vendor/downloads
+          key: tools-arm64-${{ hashFiles('windows/scripts/fetch-tools.py') }}
+      - name: Fetch helpers (pinned sha256)
+        run: python -I scripts/fetch-tools.py arm64
       - name: Unit and engine tests
         env:
           HAUL_BIG_TEST: "1"
@@ -96,3 +139,9 @@ jobs:
           dotnet publish src/Haul.Cli -c Release -r win-arm64 -o artifacts/win-arm64
           $env:DOTNET_ROOT = "C:\does-not-exist"
           python -I tests/cli_e2e.py "$PWD/artifacts/win-arm64/haul.exe" "$PWD/../Tests/rangeserver.py"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Video end to end, ARM64 (bundled helpers only)
+        shell: pwsh
+        run: |
+          $env:DOTNET_ROOT = "C:\does-not-exist"
+          python -I tests/media_e2e.py "$PWD/artifacts/win-arm64/haul.exe" "$PWD/../Tests/rangeserver.py" "$PWD/vendor/win-arm64"

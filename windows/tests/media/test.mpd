@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT4S" minBufferTime="PT2S" profiles="urn:mpeg:dash:profile:isoff-on-demand:2011">
+  <Period>
+    <AdaptationSet mimeType="video/mp4" contentType="video">
+      <Representation id="v360" bandwidth="160000" width="640" height="360" frameRate="30" codecs="avc1.4d401e"><BaseURL>v360.mp4</BaseURL></Representation>
+      <Representation id="v180" bandwidth="60000" width="320" height="180" frameRate="30" codecs="avc1.4d400d"><BaseURL>v180.mp4</BaseURL></Representation>
+    </AdaptationSet>
+    <AdaptationSet mimeType="audio/mp4" contentType="audio" lang="en">
+      <Representation id="aud" bandwidth="64000" codecs="mp4a.40.2" audioSamplingRate="44100"><BaseURL>a.m4a</BaseURL></Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>

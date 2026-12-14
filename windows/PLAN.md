@@ -224,7 +224,11 @@ Mac app code, the extension's protocol and behaviour, the no-DRM/public-videos-o
   `windows-11-arm` runner if the private repo may use it, otherwise in the UTM VM (which is itself Windows on ARM).
   Done = a CI run link with all engine tests passing, and `haul.exe` downloading correctly on a clean Windows with
   nothing installed.
-- **M2** — media pipeline + `fetch-tools.ps1` (pinned checksums) + our own minimal ffmpeg build in CI.
+- **M2** — media pipeline + `fetch-tools` (pinned checksums) + our own minimal ffmpeg build in CI.
+  Part 1 built 2026-12-11: pipeline port, `haul.exe -f/--list/--video`, `scripts/fetch-tools.py` (Python rather than
+  PowerShell so it also runs on the Mac), unit tests on a saved Big Buck Bunny yt-dlp answer, `tests/media_e2e.py`
+  on synthetic DASH/HLS pages; CI uses the pinned BtbN ffmpeg for now (x86 package temporarily gets the x64 one).
+  Part 2: our own minimal LGPL ffmpeg + LAME for x64/ARM64/x86 built with MinGW in CI; QuickJS for ARM64.
 - **M3** — bridge + setup window logic; Playwright extension test green in CI.
 - **M4** — WPF app (window, add dialog, settings, tray, notifications).
 - **M5** — installer + install test in CI; manual pass in the UTM VM.

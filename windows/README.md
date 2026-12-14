@@ -3,14 +3,17 @@
 Work in progress. The plan, decisions and milestones are in [PLAN.md](PLAN.md); the Mac app and shared
 context are described in [../AGENTS.md](../AGENTS.md).
 
-**Status: M1 (download engine + `haul.exe`) built and tested.** No window, video downloads or installer yet.
+**Status: M1 (download engine + `haul.exe`) done; M2 (video downloads) in progress.** No window or installer yet.
 
 | Path | What it is |
 |---|---|
 | `src/Haul.Core/` | Engine (port of the Mac `SegmentedDownload`), prober, resume state (same JSON as the Mac), speed limits, per-server connection cap, Windows file-system bits (sparse files, Mark of the Web, safe names) |
+| `src/Haul.Core/Media*.cs`, `Tools.cs` | Video pipeline (port of the Mac `Media*.swift`): yt-dlp lookup, quality picker, streams through the engine, ffmpeg join, yt-dlp fallback for HLS; helpers run without a window and die with Haul (job object) |
 | `src/Haul.Cli/` | `haul.exe`, same options as the Mac `haul` |
+| `scripts/fetch-tools.py` | Downloads the bundled helpers (yt-dlp, QuickJS, ffmpeg) into `vendor/win-ARCH/`, refusing any file whose sha256 doesn't match |
 | `tests/Haul.Core.Tests/` | xUnit: unit tests + engine tests against `../Tests/rangeserver.py` |
 | `tests/cli_e2e.py` | End-to-end test of a published `haul.exe` (crash + resume, limits, errors, non-ASCII names) |
+| `tests/media_e2e.py`, `tests/media/` | Video end to end without YouTube: tiny synthetic DASH and HLS pages (quality list, video+audio join, M4A, MP3, crash + resume, speed limit, helpers die with haul.exe) |
 | `../.github/workflows/windows.yml` | CI on GitHub's Windows computers |
 
 ## Build and test
@@ -19,10 +22,13 @@ Needs the .NET 10 SDK and Python 3. Works on Windows, and on a Mac for everythin
 
 ```bash
 cd windows
-dotnet test tests/Haul.Core.Tests                         # 66 tests, ~25 s
+dotnet test tests/Haul.Core.Tests                         # 89 tests, ~25 s
 dotnet publish src/Haul.Cli -c Release -r win-x64 -o artifacts/win-x64     # or win-arm64, win-x86
 python3 -I tests/cli_e2e.py artifacts/win-x64/haul.exe ../Tests/rangeserver.py   # on Windows: python
+python3 -I scripts/fetch-tools.py x64                     # helpers into vendor/win-x64 (~200 MB download once)
+python3 -I tests/media_e2e.py artifacts/win-x64/haul.exe ../Tests/rangeserver.py vendor/win-x64
 ```
+On the Mac, `media_e2e.py` without the last argument uses Homebrew's yt-dlp and ffmpeg.
 
 On the dev Mac the SDK comes from Homebrew (`brew install dotnet@10`); set
 `DOTNET_ROOT=/opt/homebrew/opt/dotnet@10/libexec` and put `/opt/homebrew/opt/dotnet@10/bin` first on PATH.
@@ -53,5 +59,9 @@ haul https://example.com/file.zip                 # up to 8 connections, adaptiv
 haul -c 16 -d D:\Downloads https://example.com/big.iso
 haul -l 2M https://example.com/file.zip           # speed limit
 haul --info https://example.com/file.zip          # size, resumable?, name
+haul --list https://www.youtube.com/watch?v=…     # qualities on a video page
+haul -f 1080 https://www.youtube.com/watch?v=…    # or 720p60, 4k, best, audio (M4A), mp3
 ```
+haul.exe looks for helpers in `%LOCALAPPDATA%\Haul\bin`, then the `tools` folder next to it, then PATH
+(`HAUL_TOOLS_DIR` overrides; `HAUL_BUNDLED_ONLY=1` skips PATH).
 Ctrl+C pauses; run the same command again to resume.

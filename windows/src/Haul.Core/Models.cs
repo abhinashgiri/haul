@@ -119,6 +119,7 @@ public sealed class HaulException : Exception
     public static HaulException Paused() => new(HaulErrorKind.Paused, "Paused.");
     public static HaulException Cancelled() => new(HaulErrorKind.Cancelled, "Cancelled.");
     public static HaulException Network(string message, Exception? inner = null) => new(HaulErrorKind.Network, message, inner: inner);
+    public static HaulException Tool(string message) => new(HaulErrorKind.Tool, message);
 
     static string StatusText(int code) => code switch
     {

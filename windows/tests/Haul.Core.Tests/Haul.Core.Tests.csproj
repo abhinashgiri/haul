@@ -15,5 +15,7 @@
   <ItemGroup>
     <!-- The same test server the Mac engine is tested against. -->
     <None Include="..\..\..\Tests\rangeserver.py" Link="rangeserver.py" CopyToOutputDirectory="PreserveNewest" />
+    <!-- yt-dlp's answer for Big Buck Bunny (aqz-KE-bpKQ), with the stream addresses replaced by placeholders. -->
+    <None Include="Fixtures\*.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

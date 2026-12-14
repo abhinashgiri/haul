@@ -43,7 +43,8 @@ public class EngineTests : IDisposable
     [Fact]
     public async Task AdaptiveRampsUpWhenItHelps()
     {
-        string source = _files.Make("big.bin", 24_000_000);
+        // Big enough that a busy machine still has time to measure each doubling (it was flaky at 24 MB).
+        string source = _files.Make("big.bin", 40_000_000);
         using var server = new RangeServer(_files.Served, "--per-conn", "3M");
         var d = new SegmentedDownload(server.Url("big.bin"), Path.Combine(_files.Out, "big.bin"));
         string saved = await d.RunAsync();
