@@ -27,8 +27,33 @@ env:
   HAUL_PYTHON: python
 
 jobs:
+  build-tools:
+    name: Build ffmpeg + QuickJS for Windows (${{ matrix.arch }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      matrix:
+        arch: [x64, arm64, x86]
+    env:
+      HAUL_SRC_CACHE: ${{ github.workspace }}/../haul-src
+    steps:
+      - uses: actions/checkout@v7
+      - name: Cache sources and toolchain
+        uses: actions/cache@v6
+        with:
+          path: ${{ github.workspace }}/../haul-src
+          key: haul-src-${{ hashFiles('windows/scripts/build-tools.sh') }}
+      - name: Build (cross-compiled with llvm-mingw, pinned sha256)
+        run: windows/scripts/build-tools.sh ${{ matrix.arch }} out/win-${{ matrix.arch }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: tools-win-${{ matrix.arch }}
+          path: out/win-${{ matrix.arch }}
+          retention-days: 14
+
   test-x64:
     name: Engine tests + haul.exe (x64 and 32-bit)
+    needs: build-tools
     runs-on: windows-latest
     timeout-minutes: 30
     defaults:
@@ -47,8 +72,12 @@ jobs:
         with:
           path: windows/vendor/downloads
           key: tools-${{ hashFiles('windows/scripts/fetch-tools.py') }}
-      - name: Fetch helpers (pinned sha256)
-        run: python -I scripts/fetch-tools.py x64 x86
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: tools-win-x*
+          path: windows/built
+      - name: Fetch helpers (pinned sha256) + our own ffmpeg builds
+        run: python -I scripts/fetch-tools.py --built built x64 x86
 
       - name: Unit and engine tests
         env:
@@ -109,6 +138,7 @@ jobs:
 
   test-arm64:
     name: Engine tests + haul.exe (Windows on ARM)
+    needs: build-tools
     runs-on: windows-11-arm
     timeout-minutes: 30
     defaults:
@@ -127,8 +157,12 @@ jobs:
         with:
           path: windows/vendor/downloads
           key: tools-arm64-${{ hashFiles('windows/scripts/fetch-tools.py') }}
-      - name: Fetch helpers (pinned sha256)
-        run: python -I scripts/fetch-tools.py arm64
+      - uses: actions/download-artifact@v8
+        with:
+          name: tools-win-arm64
+          path: windows/built/tools-win-arm64
+      - name: Fetch helpers (pinned sha256) + our own ffmpeg/QuickJS builds
+        run: python -I scripts/fetch-tools.py --built built arm64
       - name: Unit and engine tests
         env:
           HAUL_BIG_TEST: "1"

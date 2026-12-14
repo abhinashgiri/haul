@@ -1,8 +1,11 @@
 """Downloads the helper programs Haul for Windows bundles, refusing any file whose sha256 doesn't match.
 
-usage: python -I windows/scripts/fetch-tools.py [x64|arm64|x86 ...]     (default: all three)
+usage: python -I windows/scripts/fetch-tools.py [--built DIR] [x64|arm64|x86 ...]     (default: all three)
 
 Fills windows/vendor/win-ARCH/ with yt-dlp.exe, qjs.exe, ffmpeg.exe and ffprobe.exe (+ licence texts).
+--built DIR: take ffmpeg/ffprobe (all) and qjs (ARM64, which has no official build) from our own builds,
+DIR/win-ARCH/ (or DIR/tools-win-ARCH/) as made by build-tools.sh (checked against its SHA256SUMS). That is what ships. Without it,
+the pinned BtbN ffmpeg below is used (development only; the 32-bit package then gets the x64 ffmpeg).
 Downloads are kept in windows/vendor/downloads/ so a second run needs no network.
 Every pin below was checked on 2026-12-10/11 against the publisher's own checksums.
 """
@@ -77,13 +80,37 @@ def extract_ffmpeg(zip_path, target):
     if missing:
         sys.exit(f"{os.path.basename(zip_path)} has no {', '.join(sorted(missing))}")
 
-def main(arches):
+def copy_built(built, arch, target):
+    src = os.path.join(built, f"win-{arch}")
+    if not os.path.isdir(src):  # as GitHub's download-artifact names it
+        src = os.path.join(built, f"tools-win-{arch}")
+    sums = {}
+    with open(os.path.join(src, "SHA256SUMS")) as f:
+        for line in f:
+            if line.strip():
+                h, name = line.split(maxsplit=1)
+                sums[name.strip().lstrip("*")] = h
+    names = ["ffmpeg.exe", "ffprobe.exe"] + (["qjs.exe"] if arch == "arm64" else [])
+    for name in names:
+        path = os.path.join(src, name)
+        if sha256(path) != sums.get(name):
+            sys.exit(f"REFUSED built {arch}/{name}: does not match its SHA256SUMS")
+        shutil.copyfile(path, os.path.join(target, name))
+    for name in os.listdir(src):
+        if name.startswith("LICENSE") or name == "BUILDINFO.txt":
+            shutil.copyfile(os.path.join(src, name), os.path.join(target, name))
+    return names
+
+def main(arches, built=None):
     for arch in arches:
         target = os.path.join(VENDOR, f"win-{arch}")
         if os.path.isdir(target):
             shutil.rmtree(target)
         os.makedirs(target)
+        from_built = copy_built(built, arch, target) if built else []
         for out, source in ARCHES[arch].items():
+            if out in from_built or (out == "ffmpeg" and from_built):
+                continue
             path = fetch(source)
             if out == "ffmpeg":
                 extract_ffmpeg(path, target)
@@ -93,8 +120,12 @@ def main(arches):
         print(f"win-{arch}: {sizes}", flush=True)
 
 if __name__ == "__main__":
-    chosen = sys.argv[1:] or list(ARCHES)
+    argv = sys.argv[1:]
+    built = None
+    if argv[:1] == ["--built"]:
+        built, argv = os.path.abspath(argv[1]), argv[2:]
+    chosen = argv or list(ARCHES)
     unknown = [a for a in chosen if a not in ARCHES]
     if unknown:
         sys.exit(f"unknown architecture {unknown[0]}; use x64, arm64 or x86")
-    main(chosen)
+    main(chosen, built)
