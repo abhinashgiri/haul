@@ -27,6 +27,7 @@ args = ap.parse_args()
 RATE = parse_rate(args.per_conn)
 ports = set()
 active = 0
+sent_total = 0
 lock = threading.Lock()
 
 class Handler(BaseHTTPRequestHandler):
@@ -42,9 +43,14 @@ class Handler(BaseHTTPRequestHandler):
         self.handle_get(head=False)
 
     def handle_get(self, head):
-        global active
+        global active, sent_total
         with lock:
             ports.add(self.client_address[1])
+        if self.path == "/_bytes":  # bytes of file data sent since the last ask (then resets)
+            with lock:
+                body, sent_total = str(sent_total).encode(), 0
+            self.send_response(200); self.send_header("Content-Length", str(len(body))); self.end_headers()
+            self.wfile.write(body); return
         if self.path == "/_connections":
             body = str(len(ports)).encode()
             ports.clear()
@@ -94,6 +100,7 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def send_body(self, path, start, end):
+        global sent_total
         chunk = 64 * 1024
         t0 = time.monotonic(); sent = 0
         with open(path, "rb") as f:
@@ -108,6 +115,8 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 try:
                     self.wfile.write(data)
+                    with lock:
+                        sent_total += len(data)
                 except (BrokenPipeError, ConnectionResetError):
                     return
                 sent += len(data); remaining -= len(data)

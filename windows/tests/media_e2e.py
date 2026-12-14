@@ -135,9 +135,12 @@ server, base = serve("--per-conn", "200K")
 try:
     # Reference: the same download without interruption.
     full = os.path.join(work, "full")
-    t0 = time.monotonic()
+    def bytes_sent():
+        import urllib.request
+        return int(urllib.request.urlopen(f"{base}/_bytes", timeout=10).read())
+    bytes_sent()
     r = run("-q", "-c", "2", "--fixed", "-f", "360", "-d", full, f"{base}/long.mpd")
-    full_seconds = time.monotonic() - t0
+    full_bytes = bytes_sent()
     show(r)
 
     crash = os.path.join(work, "crash")
@@ -157,14 +160,16 @@ try:
     except (OSError, ValueError, KeyError):
         received = 0
     check(received > 500_000, f"video progress survives a crash ({received:,} bytes saved)")
-    t0 = time.monotonic()
+    bytes_sent()
     r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=180)
-    seconds = time.monotonic() - t0
+    resumed_bytes = bytes_sent()
     show(r)
     streams, duration = probe(os.path.join(crash, "long [360p].mp4"))
     check(r.returncode == 0 and ("h264", 640, 360) in streams and 155 < duration < 165,
           f"resumed video is complete: {streams}, {duration:.0f} s")
-    check(seconds < full_seconds - 1.5, f"resume continued instead of starting over ({seconds:.1f} s vs {full_seconds:.1f} s in one go)")
+    # Counted in bytes, not seconds: the yt-dlp lookup's time varies too much on shared CI machines.
+    check(resumed_bytes < full_bytes - received // 2,
+          f"resume continued instead of starting over ({resumed_bytes:,} bytes vs {full_bytes:,} in one go)")
     check(not os.path.exists(os.path.join(crash, ".haul-media")), "work folder removed after resuming")
 
     # 7. Speed limit covers video + audio together: 116 KB at 20 KB/s takes ~6 s.
