@@ -1,0 +1,334 @@
+using System.ComponentModel;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
+using Haul.Core;
+using Haul.Core.App;
+using Microsoft.Win32;
+
+namespace Haul.App;
+
+/// <summary>An entry in a drop-down: what is shown and what it means.</summary>
+public sealed record Choice(string Label, object? Value)
+{
+    public override string ToString() => Label;
+}
+
+/// <summary>A video of a playlist, with its tick box.</summary>
+public sealed class PlaylistPick(MediaDownload.PlaylistEntry entry, int number) : INotifyPropertyChanged
+{
+    public event PropertyChangedEventHandler? PropertyChanged;
+    public MediaDownload.PlaylistEntry Entry { get; } = entry;
+    public string Label { get; } = $"{number}. {entry.Title}";
+    bool _selected = true;
+    public bool Selected { get => _selected; set { _selected = value; PropertyChanged?.Invoke(this, new(nameof(Selected))); } }
+}
+
+/// <summary>
+/// The Add dialog (port of AddDownloadSheet.swift): checks the link, then shows the file name and size, a video's
+/// qualities (including MP3/M4A), or a playlist's videos; where to save, category, queue, connections and speed limit.
+/// </summary>
+public partial class AddDownloadWindow : Window
+{
+    enum Mode { None, File, Video, Playlist }
+
+    readonly App _app = App.Current;
+    readonly PendingAdd? _pending;
+    CancellationTokenSource? _check;
+    Mode _mode;
+    RemoteInfo? _file;
+    MediaInfo? _media;
+    List<QualityOption> _options = [];
+    readonly List<PlaylistPick> _playlist = [];
+    bool _folderTouched, _settingFolder;
+
+    public AddDownloadWindow(PendingAdd? pending)
+    {
+        InitializeComponent();
+        Theme.Attach(this);
+        _pending = pending;
+        var s = _app.Settings.Current;
+
+        CategoryBox.Items.Add(new Choice("Automatic (by file type)", null));
+        foreach (var c in s.Categories) CategoryBox.Items.Add(new Choice(c.Name, c.Name));
+        CategoryBox.SelectedIndex = 0;
+
+        QueueBox.ItemsSource = s.Queues;
+        QueueBox.SelectedIndex = 0;
+
+        string conn(int n) => s.AdaptiveConnections ? $"up to {n}" : $"{n}";
+        ConnectionsBox.Items.Add(new Choice($"Default ({conn(s.Connections)})", null));
+        foreach (int n in new[] { 1, 2, 4, 8, 16, 32 }) ConnectionsBox.Items.Add(new Choice(conn(n), n));
+        ConnectionsBox.SelectedIndex = 0;
+
+        SpeedBox.Items.Add(new Choice($"Default ({(s.SpeedLimitKB > 0 ? Format.Speed(s.SpeedLimitKB * 1000.0) : "no limit")})", null));
+        SpeedBox.Items.Add(new Choice("No limit", 0));
+        foreach (int kb in AppSettings.SpeedLimitChoicesKB) SpeedBox.Items.Add(new Choice(Format.Speed(kb * 1000.0), kb));
+        SpeedBox.SelectedIndex = 0;
+
+        foreach (var (label, value) in PlaylistQualities) PlaylistQualityBox.Items.Add(new Choice(label, value));
+        PlaylistQualityBox.SelectedItem = PlaylistQualityBox.Items.OfType<Choice>().FirstOrDefault(c => (string?)c.Value == s.DefaultQuality)
+            ?? PlaylistQualityBox.Items[0];
+        PlaylistList.ItemsSource = _playlist;
+
+        SetFolder(s.DownloadFolder);
+        if (pending?.Reason is { Length: > 0 } reason) { ReasonText.Text = reason; ReasonText.Visibility = Visibility.Visible; }
+
+        string? url = pending?.Url.AbsoluteUri;
+        if (url is null)
+        {
+            try { if (Clipboard.ContainsText() && LinkDetection.AsWebLink(Clipboard.GetText()) is { } copied) url = copied.AbsoluteUri; }
+            catch (Exception) { }
+        }
+        UrlBox.Text = url ?? "";
+        StatusText.Text = "Paste a link to a file or a video page and click Check. Haul splits files across several connections, and picks the best quality on video pages (YouTube and about 1,000 other sites).";
+        Loaded += (_, _) =>
+        {
+            if (UrlBox.Text.Length > 0) Check();
+            else UrlBox.Focus();
+        };
+        Closed += (_, _) => _check?.Cancel();
+    }
+
+    static readonly (string, string)[] PlaylistQualities =
+    [
+        ("Best available", "best"), ("Up to 4K", "2160"), ("Up to 1440p", "1440"), ("Up to 1080p", "1080"),
+        ("Up to 720p", "720"), ("Up to 480p", "480"), ("Audio only (M4A)", "audio"), ("Audio only (MP3)", "mp3"),
+    ];
+
+    // MARK: Checking the link
+
+    void UrlBox_KeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Enter && _mode == Mode.None) { Check(); e.Handled = true; }
+    }
+
+    void Check_Click(object sender, RoutedEventArgs e) => Check();
+
+    string? _checkedUrl;
+
+    void UrlBox_TextChanged(object sender, TextChangedEventArgs e)
+    {
+        if (_mode == Mode.None || UrlBox.Text.Trim() == _checkedUrl) return;
+        _check?.Cancel();
+        ShowMode(Mode.None);
+        StatusText.Text = "Click Check to look at the new link.";
+    }
+
+    async void Check()
+    {
+        _check?.Cancel();
+        var cts = _check = new CancellationTokenSource();
+        ShowMode(Mode.None);
+        _checkedUrl = UrlBox.Text.Trim();
+        NameBox.Text = "";
+        if (LinkDetection.AsWebLink(UrlBox.Text) is not { } url)
+        {
+            StatusText.Text = "That doesn't look like a web link. It should start with http:// or https://.";
+            return;
+        }
+        StatusText.Text = "Checking the link…";
+        try
+        {
+            if (VideoSites.IsPlaylist(url))
+            {
+                StatusText.Text = "Reading the playlist…";
+                var (title, entries) = await MediaDownload.FetchPlaylistAsync(url, cts.Token);
+                if (cts.IsCancellationRequested) return;
+                _playlist.Clear();
+                for (int i = 0; i < entries.Count; i++) _playlist.Add(new PlaylistPick(entries[i], i + 1));
+                PlaylistList.Items.Refresh();
+                PlaylistTitle.Text = $"{title} — {entries.Count} videos";
+                ShowMode(entries.Count > 0 ? Mode.Playlist : Mode.None);
+                if (entries.Count == 0) StatusText.Text = "This playlist has no videos Haul can download.";
+                return;
+            }
+            if (VideoSites.IsVideoPage(url)) { await LoadMedia(url, cts.Token); return; }
+
+            var info = _pending?.Probed is { } probed && probed.OriginalUrl == url
+                ? probed
+                : await Prober.ProbeAsync(url, Headers(), cancellationToken: cts.Token);
+            if (cts.IsCancellationRequested) return;
+            if (string.Equals(info.MimeType, "text/html", StringComparison.OrdinalIgnoreCase))
+            {
+                // A web page: look for a video on it, otherwise offer to save the page itself.
+                StatusText.Text = "This is a web page. Looking for a video on it…";
+                try { await LoadMedia(url, cts.Token); return; }
+                catch (Exception) when (!cts.IsCancellationRequested) { }
+            }
+            ShowFile(info);
+        }
+        catch (Exception) when (cts.IsCancellationRequested) { }
+        catch (Exception ex)
+        {
+            StatusText.Text = "Couldn't use this link: " + ex.Message;
+        }
+    }
+
+    async Task LoadMedia(Uri url, CancellationToken token)
+    {
+        StatusText.Text = "Looking up the video (this can take about 10 seconds)…";
+        var info = await MediaDownload.FetchInfoAsync(url, cancellationToken: token);
+        if (token.IsCancellationRequested) return;
+        var options = QualityPicker.Options(info);
+        if (options.Count == 0) throw HaulException.Tool("No downloadable video on this page.");
+        _media = info;
+        _options = options;
+        QualityBox.Items.Clear();
+        foreach (var o in options) QualityBox.Items.Add(new Choice($"{o.Label}   {o.Detail}", o));
+        var preferred = QualityPicker.Match(_app.Settings.Current.DefaultQuality, options) ?? QualityPicker.DefaultOption(options);
+        QualityBox.SelectedIndex = Math.Max(0, options.IndexOf(preferred!));
+        QualityBox.SelectionChanged -= QualityChanged;
+        QualityBox.SelectionChanged += QualityChanged;
+        QualityChanged(null, null);
+        VideoTitle.Text = info.DisplayTitle + (info.Duration is { } d ? $"  ({Format.Duration(d)})" : "");
+        ShowMode(Mode.Video);
+    }
+
+    void QualityChanged(object? sender, SelectionChangedEventArgs? e)
+    {
+        if (QualityBox.SelectedItem is not Choice { Value: QualityOption o }) return;
+        QualityHint.Text = o.Kind == QualityKind.Video && !o.PlaysInBuiltInPlayer
+            ? "Best played in VLC: Windows' own player may need Microsoft's free AV1/VP9 video extensions for this quality."
+            : o.EstimatedSize is { } size ? $"About {Format.Bytes(size)}." : "";
+        if (!_folderTouched) SetFolder(_app.Settings.Current.FolderFor(o.Kind == QualityKind.Video ? "Video" : "Music"));
+    }
+
+    void ShowFile(RemoteInfo info)
+    {
+        _file = info;
+        if (NameBox.Text.Length == 0)
+            NameBox.Text = FileNames.Sanitize(_pending?.SuggestedName is { Length: > 0 } n ? n : info.SuggestedFilename);
+        string size = info.Size is { } s ? Format.Bytes(s) : "Size unknown";
+        FileInfoText.Text = info.AcceptsRanges && info.Size is not null
+            ? $"{size}  ·  can be split across several connections and resumed"
+            : $"{size}  ·  this server sends the file in one piece (can't be split or resumed)";
+        if (!_folderTouched) SetFolder(_app.Settings.Current.FolderFor(_app.Settings.Current.CategoryFor(NameBox.Text).Name));
+        ShowMode(Mode.File);
+    }
+
+    void ShowMode(Mode mode)
+    {
+        _mode = mode;
+        FilePanel.Visibility = mode == Mode.File ? Visibility.Visible : Visibility.Collapsed;
+        VideoPanel.Visibility = mode == Mode.Video ? Visibility.Visible : Visibility.Collapsed;
+        PlaylistHeader.Visibility = PlaylistList.Visibility = mode == Mode.Playlist ? Visibility.Visible : Visibility.Collapsed;
+        StatusText.Visibility = mode == Mode.None ? Visibility.Visible : Visibility.Collapsed;
+        StartButton.IsEnabled = LaterButton.IsEnabled = mode != Mode.None;
+        if (mode == Mode.None) { _file = null; _media = null; }
+    }
+
+    Dictionary<string, string> Headers()
+    {
+        var h = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (_pending?.Referrer is { Length: > 0 } r) h["Referer"] = r;
+        if (_pending?.Cookies is { Length: > 0 } c) h["Cookie"] = c;
+        if (_pending?.UserAgent is { Length: > 0 } ua) h["User-Agent"] = ua;
+        return h;
+    }
+
+    // MARK: Folder and category
+
+    void SetFolder(string folder)
+    {
+        _settingFolder = true;
+        FolderBox.Text = folder;
+        _settingFolder = false;
+    }
+
+    void FolderBox_TextChanged(object sender, TextChangedEventArgs e)
+    {
+        if (!_settingFolder) _folderTouched = true;
+    }
+
+    void Browse_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = new OpenFolderDialog { Title = "Choose where to save", InitialDirectory = Directory.Exists(FolderBox.Text) ? FolderBox.Text : null };
+        if (dialog.ShowDialog(this) == true) FolderBox.Text = dialog.FolderName;
+    }
+
+    string? ChosenCategory => (CategoryBox.SelectedItem as Choice)?.Value as string;
+
+    void CategoryBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (CategoryBox.SelectedItem is Choice { Value: string name })
+        {
+            SetFolder(_app.Settings.Current.FolderFor(name));
+            _folderTouched = true; // the chosen category's folder is used as is
+        }
+    }
+
+    void SelectAll_Click(object sender, RoutedEventArgs e) { foreach (var p in _playlist) p.Selected = true; }
+    void SelectNone_Click(object sender, RoutedEventArgs e) { foreach (var p in _playlist) p.Selected = false; }
+
+    // MARK: Adding
+
+    void Start_Click(object sender, RoutedEventArgs e) => Add(start: true);
+    void Later_Click(object sender, RoutedEventArgs e) => Add(start: false);
+    void Cancel_Click(object sender, RoutedEventArgs e) => Close();
+
+    void Add(bool start)
+    {
+        if (LinkDetection.AsWebLink(UrlBox.Text) is not { } url) return;
+        string? folder = _folderTouched ? FolderBox.Text.Trim() : null;
+        if (folder is not null)
+        {
+            try { Directory.CreateDirectory(folder); }
+            catch (Exception)
+            {
+                MessageBox.Show(this, "Haul can't save to that folder. Please choose another one.", "Haul", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+        }
+        int? connections = (ConnectionsBox.SelectedItem as Choice)?.Value as int?;
+        int? speed = (SpeedBox.SelectedItem as Choice)?.Value as int?;
+        string queue = (QueueBox.SelectedItem as QueueSettings)?.Id ?? QueueSettings.MainId;
+        var p = _pending;
+        try
+        {
+            switch (_mode)
+            {
+                case Mode.File:
+                    string name = NameBox.Text.Trim();
+                    if (name.Length == 0) { NameBox.Focus(); return; }
+                    _app.Store.Add(new AddRequest
+                    {
+                        Url = url.AbsoluteUri, FileName = name, Folder = folder, Category = ChosenCategory, Size = _file?.Size, QueueId = queue, Start = start,
+                        ConnectionLimit = connections, SpeedLimitKB = speed, Referrer = p?.Referrer, Cookies = p?.Cookies, UserAgent = p?.UserAgent,
+                    });
+                    break;
+                case Mode.Video when _media is { } info && QualityBox.SelectedItem is Choice { Value: QualityOption o }:
+                    _app.Store.Add(new AddRequest
+                    {
+                        Url = Uri.TryCreate(info.WebpageUrl, UriKind.Absolute, out var page) ? page.AbsoluteUri : url.AbsoluteUri,
+                        Kind = DownloadKind.Video, Title = info.DisplayTitle, Size = o.EstimatedSize, QualityId = o.Id, QualityLabel = o.Label,
+                        VideoId = info.Id, Thumbnail = info.Thumbnail, Folder = folder, Category = ChosenCategory, QueueId = queue, Start = start,
+                        ConnectionLimit = connections, SpeedLimitKB = speed, Referrer = p?.Referrer, Cookies = p?.Cookies, UserAgent = p?.UserAgent,
+                    });
+                    break;
+                case Mode.Playlist:
+                    var picks = _playlist.Where(x => x.Selected).ToList();
+                    if (picks.Count == 0) return;
+                    var quality = PlaylistQualityBox.SelectedItem as Choice;
+                    string qualityId = (string?)quality?.Value ?? "1080";
+                    // The store files "audio…" ids under Music; "mp3" is matched by the engine either way.
+                    string id = qualityId switch { "audio" => "audio-m4a", "mp3" => "audio-mp3", _ => qualityId };
+                    foreach (var pick in picks)
+                        _app.Store.Add(new AddRequest
+                        {
+                            Url = pick.Entry.Url, Kind = DownloadKind.Video, Title = pick.Entry.Title, QualityId = id, QualityLabel = quality?.Label,
+                            VideoId = pick.Entry.Id, Folder = folder, Category = ChosenCategory, QueueId = queue, Start = start, ConnectionLimit = connections, SpeedLimitKB = speed,
+                        });
+                    break;
+                default:
+                    return;
+            }
+        }
+        catch (ArgumentException ex)
+        {
+            MessageBox.Show(this, ex.Message, "Haul", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+        Close();
+    }
+}

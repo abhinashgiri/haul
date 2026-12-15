@@ -123,6 +123,8 @@ public sealed record AddRequest
     public string? QualityLabel { get; init; }
     public string? VideoId { get; init; }
     public string? Thumbnail { get; init; }
+    /// <summary>Category chosen by the user. Null = decided from the file name / media kind.</summary>
+    public string? Category { get; init; }
     public string? QueueId { get; init; }
     public DownloadPriority Priority { get; init; } = DownloadPriority.Normal;
     /// <summary>false = "Download later": the item waits (Scheduled) until its queue starts.</summary>

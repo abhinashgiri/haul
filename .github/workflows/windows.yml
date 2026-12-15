@@ -130,6 +130,18 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node run.mjs "$PWD/../../artifacts/win-x64/haul.exe"
 
+      - name: Haul app (WPF) starts and downloads, x64 and 32-bit
+        shell: pwsh
+        run: |
+          foreach ($rid in "win-x64", "win-x86") {
+            dotnet publish src/Haul.App -c Release -r $rid -o "app/$rid"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $env:DOTNET_ROOT = "C:\does-not-exist"
+            python -I tests/app_smoke.py "$PWD/app/$rid/Haul.exe" "$PWD/../Tests/rangeserver.py"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            Remove-Item Env:DOTNET_ROOT
+          }
+
       - name: Real YouTube video (on request)
         if: github.event_name == 'workflow_dispatch' && inputs.youtube
         shell: pwsh
@@ -146,7 +158,9 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: haul-cli-windows
-          path: windows/artifacts/*/haul.exe
+          path: |
+            windows/artifacts/*/haul.exe
+            windows/app/*/Haul.exe
           retention-days: 14
 
   test-arm64:
@@ -187,6 +201,13 @@ jobs:
           $env:DOTNET_ROOT = "C:\does-not-exist"
           python -I tests/cli_e2e.py "$PWD/artifacts/win-arm64/haul.exe" "$PWD/../Tests/rangeserver.py"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Haul app (WPF) starts and downloads, ARM64
+        shell: pwsh
+        run: |
+          dotnet publish src/Haul.App -c Release -r win-arm64 -o app/win-arm64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:DOTNET_ROOT = "C:\does-not-exist"
+          python -I tests/app_smoke.py "$PWD/app/win-arm64/Haul.exe" "$PWD/../Tests/rangeserver.py"
       - name: Video end to end, ARM64 (bundled helpers only)
         shell: pwsh
         run: |

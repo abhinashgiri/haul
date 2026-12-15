@@ -131,7 +131,7 @@ public sealed class DownloadStore : IDisposable
             if (request.Kind == DownloadKind.File)
             {
                 string name = FileNames.Sanitize(string.IsNullOrWhiteSpace(request.FileName) ? NameFromUrl(url) : request.FileName);
-                item.Category = s.CategoryFor(name).Name;
+                item.Category = request.Category is { } chosen && s.Category(chosen) is not null ? chosen : s.CategoryFor(name).Name;
                 item.Folder = request.Folder ?? s.FolderFor(item.Category);
                 item.FileName = UniqueName(name, item.Folder);
                 item.Title = request.Title ?? item.FileName;
@@ -141,6 +141,7 @@ public sealed class DownloadStore : IDisposable
             {
                 item.Category = request.QualityId?.StartsWith("audio", StringComparison.OrdinalIgnoreCase) == true ? "Music" : "Video";
                 if (s.Category(item.Category) is null) item.Category = s.CategoryFor("x." + (item.Category == "Music" ? "mp3" : "mp4")).Name;
+                if (request.Category is { } picked && s.Category(picked) is not null) item.Category = picked;
                 item.Folder = request.Folder ?? s.FolderFor(item.Category);
                 item.Title = request.Title ?? url.AbsoluteUri;
             }

@@ -1,0 +1,41 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- The Windows app (WPF). Builds on any OS thanks to EnableWindowsTargeting; runs on Windows 10/11 only.
+       Release builds for friends: one self-contained Haul.exe, no .NET install needed.
+       dotnet publish -c Release -r win-x64|win-arm64|win-x86 -->
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <AssemblyName>Haul</AssemblyName>
+    <RootNamespace>Haul.App</RootNamespace>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon Condition="Exists('Haul.ico')">Haul.ico</ApplicationIcon>
+    <SelfContained Condition="'$(RuntimeIdentifier)' != ''">true</SelfContained>
+    <PublishSingleFile Condition="'$(RuntimeIdentifier)' != ''">true</PublishSingleFile>
+    <EnableCompressionInSingleFile Condition="'$(RuntimeIdentifier)' != ''">true</EnableCompressionInSingleFile>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <!-- WPF + WinForms both define names like Application, MessageBox; keep WinForms out of global usings. -->
+    <ImplicitUsings>disable</ImplicitUsings>
+    <!-- WFO0003: WinForms is only used for the tray icon; WPF reads its DPI mode from app.manifest.
+         WPF0001: the Fluent theme (ThemeMode) is marked experimental. -->
+    <NoWarn>$(NoWarn);WFO0003;WPF0001</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <Using Include="System" />
+    <Using Include="System.Collections.Generic" />
+    <Using Include="System.IO" />
+    <Using Include="System.Linq" />
+    <Using Include="System.Threading" />
+    <Using Include="System.Threading.Tasks" />
+  </ItemGroup>
+  <ItemGroup>
+    <Resource Include="Haul.ico" />
+    <!-- The browser extension ships next to Haul.exe (BrowserExtension\); ExtensionSetup copies it to a fixed folder. -->
+    <None Include="..\..\..\BrowserExtension\**\*" LinkBase="BrowserExtension"
+          CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" ExcludeFromSingleFile="true" />
+    <ProjectReference Include="..\Haul.Core\Haul.Core.csproj" />
+  </ItemGroup>
+</Project>

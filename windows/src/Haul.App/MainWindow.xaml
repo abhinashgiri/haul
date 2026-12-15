@@ -1,0 +1,133 @@
+<Window x:Class="Haul.App.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:local="clr-namespace:Haul.App"
+        Title="Haul" Width="1100" Height="640" MinWidth="720" MinHeight="380"
+        WindowStartupLocation="CenterScreen" AllowDrop="True">
+  <Window.InputBindings>
+    <KeyBinding Key="N" Modifiers="Control" Command="{x:Static local:MainWindow.AddCommand}" />
+    <KeyBinding Key="V" Modifiers="Control" Command="{x:Static local:MainWindow.PasteCommand}" />
+    <KeyBinding Key="Delete" Command="{x:Static local:MainWindow.DeleteCommand}" />
+  </Window.InputBindings>
+  <DockPanel>
+    <!-- Toolbar -->
+    <Border DockPanel.Dock="Top" BorderThickness="0,0,0,1" BorderBrush="{DynamicResource Line}" Background="{DynamicResource PanelBg}">
+      <WrapPanel Margin="8,6">
+        <WrapPanel.Resources>
+          <Style TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
+            <Setter Property="Margin" Value="0,0,6,0" />
+            <Setter Property="Padding" Value="12,5" />
+          </Style>
+        </WrapPanel.Resources>
+        <Button Click="Add_Click" ToolTip="Download a link (Ctrl+N)" FontWeight="SemiBold">＋ Add link</Button>
+        <Button Click="Resume_Click" ToolTip="Start or continue the selected downloads">▶ Resume</Button>
+        <Button Click="Pause_Click" ToolTip="Pause the selected downloads">⏸ Pause</Button>
+        <Button Click="StopAll_Click" ToolTip="Pause every download">⏹ Stop all</Button>
+        <Button Click="Delete_Click" ToolTip="Remove the selected downloads from the list (Delete)">🗑 Delete</Button>
+        <Separator Margin="4,2,10,2" />
+        <Button Click="StartQueue_Click" x:Name="StartQueueButton" ToolTip="Start the downloads waiting in this queue">Start queue</Button>
+        <Button Click="StopQueue_Click" x:Name="StopQueueButton" ToolTip="Stop this queue; its downloads wait until it starts again">Stop queue</Button>
+        <Button Click="Scheduler_Click" ToolTip="Start and stop queues at set times">⏰ Scheduler</Button>
+        <Button Click="Settings_Click" ToolTip="Haul's settings">⚙ Settings</Button>
+      </WrapPanel>
+    </Border>
+
+    <!-- Status bar -->
+    <Border DockPanel.Dock="Bottom" BorderThickness="0,1,0,0" BorderBrush="{DynamicResource Line}" Background="{DynamicResource PanelBg}">
+      <DockPanel Margin="10,4">
+        <TextBlock x:Name="SpeedText" DockPanel.Dock="Right" FontWeight="SemiBold" />
+        <TextBlock x:Name="StatusText" Foreground="{DynamicResource SubtleFg}" />
+      </DockPanel>
+    </Border>
+
+    <!-- Sidebar -->
+    <Border DockPanel.Dock="Left" Width="190" BorderThickness="0,0,1,0" BorderBrush="{DynamicResource Line}" Background="{DynamicResource PanelBg}">
+      <ListBox x:Name="Sidebar" BorderThickness="0" Background="Transparent" SelectionChanged="Sidebar_SelectionChanged"
+               ScrollViewer.HorizontalScrollBarVisibility="Disabled" Padding="0,6">
+        <ListBox.ItemTemplate>
+          <DataTemplate>
+            <DockPanel Margin="2,1">
+              <TextBlock DockPanel.Dock="Right" Text="{Binding CountText}" Foreground="{DynamicResource SubtleFg}" Margin="8,0,0,0" />
+              <TextBlock Text="{Binding Label}" FontWeight="{Binding Weight}" TextTrimming="CharacterEllipsis" />
+            </DockPanel>
+          </DataTemplate>
+        </ListBox.ItemTemplate>
+      </ListBox>
+    </Border>
+
+    <!-- Download list -->
+    <Grid>
+      <ListView x:Name="List" SelectionMode="Extended" BorderThickness="0" Background="Transparent"
+                MouseDoubleClick="List_MouseDoubleClick" ContextMenuOpening="List_ContextMenuOpening"
+                VirtualizingPanel.IsVirtualizing="True">
+        <ListView.ItemContainerStyle>
+          <Style TargetType="ListViewItem" BasedOn="{StaticResource {x:Type ListViewItem}}">
+            <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+            <Setter Property="ToolTip" Value="{Binding ToolTip}" />
+          </Style>
+        </ListView.ItemContainerStyle>
+        <ListView.View>
+          <GridView>
+            <GridViewColumn Header="Name" Width="300">
+              <GridViewColumn.CellTemplate>
+                <DataTemplate><TextBlock Text="{Binding Name}" TextTrimming="CharacterEllipsis" /></DataTemplate>
+              </GridViewColumn.CellTemplate>
+            </GridViewColumn>
+            <GridViewColumn Header="Size" Width="85" DisplayMemberBinding="{Binding SizeText}" />
+            <GridViewColumn Header="Progress" Width="190">
+              <GridViewColumn.CellTemplate>
+                <DataTemplate>
+                  <Grid MinWidth="150">
+                    <Grid.ColumnDefinitions>
+                      <ColumnDefinition Width="*" />
+                      <ColumnDefinition Width="52" />
+                    </Grid.ColumnDefinitions>
+                    <local:SegmentBar Height="10" VerticalAlignment="Center" Segments="{Binding Segments}" Total="{Binding Total}" Fraction="{Binding Fraction}" />
+                    <TextBlock Grid.Column="1" Text="{Binding PercentText}" HorizontalAlignment="Right" FontSize="11" Foreground="{DynamicResource SubtleFg}" />
+                  </Grid>
+                </DataTemplate>
+              </GridViewColumn.CellTemplate>
+            </GridViewColumn>
+            <GridViewColumn Header="Speed" Width="90" DisplayMemberBinding="{Binding SpeedText}" />
+            <GridViewColumn Header="Time left" Width="75" DisplayMemberBinding="{Binding EtaText}" />
+            <GridViewColumn Header="Status" Width="200">
+              <GridViewColumn.CellTemplate>
+                <DataTemplate><TextBlock Text="{Binding StatusText}" TextTrimming="CharacterEllipsis" /></DataTemplate>
+              </GridViewColumn.CellTemplate>
+            </GridViewColumn>
+            <GridViewColumn Header="Added" Width="110" DisplayMemberBinding="{Binding AddedText}" />
+          </GridView>
+        </ListView.View>
+        <ListView.ContextMenu>
+          <ContextMenu>
+            <MenuItem x:Name="MenuOpen" Header="Open" Click="Open_Click" FontWeight="SemiBold" />
+            <MenuItem x:Name="MenuOpenFolder" Header="Open folder" Click="OpenFolder_Click" />
+            <Separator />
+            <MenuItem x:Name="MenuResume" Header="Resume" Click="Resume_Click" />
+            <MenuItem x:Name="MenuPause" Header="Pause" Click="Pause_Click" />
+            <MenuItem x:Name="MenuStartNow" Header="Start now (skip the queue)" Click="StartNow_Click" />
+            <MenuItem x:Name="MenuRefresh" Header="Refresh download address…" Click="Refresh_Click" />
+            <MenuItem Header="Copy link" Click="CopyLink_Click" />
+            <Separator />
+            <MenuItem Header="Move up" Click="MoveUp_Click" />
+            <MenuItem Header="Move down" Click="MoveDown_Click" />
+            <MenuItem x:Name="MenuQueue" Header="Move to queue" />
+            <MenuItem x:Name="MenuPriority" Header="Priority">
+              <MenuItem Header="High" Tag="High" Click="Priority_Click" />
+              <MenuItem Header="Normal" Tag="Normal" Click="Priority_Click" />
+              <MenuItem Header="Low" Tag="Low" Click="Priority_Click" />
+            </MenuItem>
+            <Separator />
+            <MenuItem Header="Remove from list" Click="Delete_Click" />
+            <MenuItem Header="Remove and delete the file" Click="DeleteWithFile_Click" />
+          </ContextMenu>
+        </ListView.ContextMenu>
+      </ListView>
+      <StackPanel x:Name="EmptyHint" VerticalAlignment="Center" HorizontalAlignment="Center" IsHitTestVisible="False">
+        <TextBlock Text="No downloads here yet" FontSize="18" HorizontalAlignment="Center" />
+        <TextBlock Text="Click “Add link”, paste a link with Ctrl+V, or drag a link onto this window."
+                   Foreground="{DynamicResource SubtleFg}" Margin="0,6,0,0" HorizontalAlignment="Center" />
+      </StackPanel>
+    </Grid>
+  </DockPanel>
+</Window>

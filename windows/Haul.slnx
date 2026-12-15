@@ -1,5 +1,6 @@
 <Solution>
   <Folder Name="/src/">
+    <Project Path="src/Haul.App/Haul.App.csproj" />
     <Project Path="src/Haul.Cli/Haul.Cli.csproj" />
     <Project Path="src/Haul.Core/Haul.Core.csproj" />
   </Folder>
