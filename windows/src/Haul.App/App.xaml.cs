@@ -125,7 +125,8 @@ public partial class App : Application
         UpdateBridge();
         StartClipboardWatcher();
         WindowsIntegration.RegisterProtocol();
-        WindowsIntegration.SetStartWithWindows(Settings.Current.StartWithWindows);
+        _appliedStartWithWindows = Settings.Current.StartWithWindows;
+        WindowsIntegration.SetStartWithWindows(_appliedStartWithWindows);
         Task.Run(() =>
         {
             WindowsIntegration.InstallBundledTools();
@@ -408,11 +409,17 @@ public partial class App : Application
 
     // MARK: Settings, bridge, clipboard
 
+    bool _appliedStartWithWindows;
+
     void OnSettingsChanged()
     {
         var s = Settings.Current;
         Theme.Apply(s.Theme);
-        WindowsIntegration.SetStartWithWindows(s.StartWithWindows);
+        if (s.StartWithWindows != _appliedStartWithWindows)
+        {
+            _appliedStartWithWindows = s.StartWithWindows;
+            WindowsIntegration.SetStartWithWindows(s.StartWithWindows);
+        }
         UpdateBridge();
         SettingsChanged?.Invoke();
     }

@@ -32,7 +32,13 @@ public static class WindowsIntegration
         try
         {
             using var key = Registry.CurrentUser.CreateSubKey(RunKey);
-            if (on) key.SetValue("Haul", $"\"{ExePath}\" {HiddenArgument}");
+            string want = $"\"{ExePath}\" {HiddenArgument}";
+            if (on)
+            {
+                // Never (re)write an entry for a Haul.exe that is gone (being uninstalled), and don't rewrite an
+                // unchanged one: settings are saved often (window size, columns), each save calls this.
+                if (File.Exists(ExePath) && key.GetValue("Haul") as string != want) key.SetValue("Haul", want);
+            }
             else if (key.GetValue("Haul") is not null) key.DeleteValue("Haul", throwOnMissingValue: false);
         }
         catch (Exception) { }
@@ -48,7 +54,7 @@ public static class WindowsIntegration
         try
         {
             string source = Tools.BundledDirectory, target = Tools.BinDirectory;
-            if (!Directory.Exists(source)) return 0;
+            if (!Directory.Exists(source) || !File.Exists(ExePath)) return 0;
             Directory.CreateDirectory(target);
             foreach (var file in Directory.EnumerateFiles(source))
             {
@@ -56,6 +62,7 @@ public static class WindowsIntegration
                 var src = new FileInfo(file);
                 var dst = new FileInfo(dest);
                 if (dst.Exists && dst.LastWriteTimeUtc >= src.LastWriteTimeUtc) continue;
+                if (!File.Exists(ExePath)) break; // Haul is being uninstalled: stop copying.
                 try
                 {
                     string temp = dest + ".new";

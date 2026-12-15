@@ -165,6 +165,15 @@ def run_setup(target, log, extra=""):
     return code
 
 
+def show_processes():
+    # Which Haul-related programs are still running, and from where.
+    out = subprocess.run(["powershell", "-NoProfile", "-Command",
+                          "Get-CimInstance Win32_Process | Where-Object { $_.Name -match 'haul|yt-dlp|ffmpeg|ffprobe|qjs|unins' } | "
+                          "Format-Table ProcessId,Name,ExecutablePath -AutoSize | Out-String -Width 300"],
+                         capture_output=True, text=True).stdout
+    print("   running now:\n" + "\n".join("     " + l for l in out.splitlines() if l.strip()), flush=True)
+
+
 def run_uninstall(target, log, extra=""):
     unins = os.path.join(target, "unins000.exe")
     if not os.path.exists(unins):
@@ -284,7 +293,10 @@ left = [os.path.join(d, f) for d, _, fs in os.walk(target) for f in fs] if os.pa
 check(not os.path.exists(target), f"install folder removed (left: {left[:10]})")
 check(not os.path.exists(SHORTCUT), "Start menu shortcut removed")
 check(not key_exists(r"Software\Classes\haul"), "haul:// link registration removed")
-check(reg_value(RUN_KEY, "Haul") is None, "start-with-Windows entry removed")
+if not check(reg_value(RUN_KEY, "Haul") is None, "start-with-Windows entry removed"):
+    print(f"   Run entry now: {reg_value(RUN_KEY, 'Haul')}", flush=True)
+    show_processes()
+    show_log(os.path.join(logs, "uninstall.log"))
 check(uninstall_entry() is None, "uninstall entry removed")
 check(os.path.isfile(keep), r"settings in %LOCALAPPDATA%\Haul kept")
 check(not os.path.exists(os.path.join(DATA, "bin")), r"helper copies in %LOCALAPPDATA%\Haul\bin removed")
