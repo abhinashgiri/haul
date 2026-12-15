@@ -85,7 +85,18 @@ branding). "Mac" = already in Haul 0.1.0 for Mac; "M#" = Windows milestone that 
 | FTP downloads | — | M7 |
 | Periodic sync of a file ("synchronization queue": re-download when it changes) | — | M7 ✓ built: "Keep this file up to date" (per file or Settings interval/schedule), ETag → Last-Modified → size check, atomic replace (+ optional backup). Servers sending none of the three can't be checked (no full-file compare, by design) |
 | Start with Windows, tray icon with live speed | menu bar ✓ | M4 |
-| Command line | ✓ | M1 |
+| Command line | ✓ | M1 (`haul` CLI); M7 ✓ IDM-style `Haul.exe /d URL [/p folder] [/f name] [/a] [/n] [/q] [/s]` (`/h` accepted, ignored), also forwarded to a running Haul |
+| Automatic retry of failed downloads | engine retries ✓ | M7 ✓ per queue (default 5 tries, 30 s apart), only for errors that may pass (network, timeouts, 408/429/5xx; not 404/410, full disk, login failed); "Retrying in 25 s (2/5)" |
+| When done per queue, incl. "Run a program" | — | M7 ✓ (not when the queue is stopped by hand; main queue keeps the old global setting as default) |
+| Download quota (at most N MB per M minutes) | — | M7 ✓ pauses with "Quota reached, resumes at 14:32", continues by itself |
+| Custom antivirus program after download | — | M7 ✓ path + arguments with `[File]`, run hidden, "Antivirus reported a problem" on nonzero exit; Windows' own check when empty |
+| "Download complete" box: Open with…, drag the file out (also from list rows) | — | M7 ✓ |
+| Categories by site; recent folders; last folder per category | — | M7 ✓ (sites checked before file types; 10 recent folders in the Add dialog) |
+| Show/hide list columns (right-click a column header) | — | M7 ✓ saved |
+| Check for a new Haul | — | M7 ✓ weekly + "Check now" (GitHub releases, `windows-v*`/`v*`; never installs) |
+| Scheduled site-grabber projects | — | M7 ✓ (Tasks › Grabber projects; checked once a minute) |
+| ZIP contents preview before downloading | — | M7 ✓ "Preview contents…" in the Add dialog and the list context menu for .zip links (files, sizes, dates, folders, password-protected marker) |
+| "Download all links" from the browser page | — | M7 ✓ pick list (each link gets only its own site's cookies) |
 | Light/dark theme, follows Windows | ✓ | M4 |
 
 After the Windows version reaches this list, the M7 items should be added to the Mac app too, so both stay equal.

@@ -23,6 +23,8 @@ public sealed class NetworkPage : StackPanel
     readonly PasswordBox _password = new() { MinWidth = 180, HorizontalAlignment = HorizontalAlignment.Left };
     readonly TextBox _bypass = new() { AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, MinHeight = 54, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
     readonly StackPanel _manualPanel = new() { Margin = new Thickness(24, 4, 0, 0) };
+    readonly TextBox _userAgent = new() { MinWidth = 300 };
+    readonly CheckBox _ignoreDate = new() { Content = "Ignore the file's date when resuming", Margin = new Thickness(0, 4, 0, 4) };
     bool _passwordTyped;
 
     public NetworkPage(NetworkSettingsStore? store = null)
@@ -71,6 +73,16 @@ public sealed class NetworkPage : StackPanel
         }
         UpdateEnabled();
 
+        Children.Add(Heading("Requests"));
+        _userAgent.Text = _s.UserAgent;
+        Children.Add(Row("User agent", _userAgent));
+        Children.Add(Note("Leave empty for Haul's own. Sent when a download has none from the browser; videos use it too. " +
+                          "Some sites only serve browsers: copy your browser's user agent here."));
+        _ignoreDate.IsChecked = _s.IgnoreModifiedTimeOnResume;
+        Children.Add(_ignoreDate);
+        Children.Add(Note("For servers that change a file's date although the file stays the same, so a paused download would " +
+                          "start over. Haul then checks only the size (and the server's file tag, if it sends a strong one)."));
+
         Children.Add(Heading("Site logins"));
         Children.Add(Note("User names and passwords for sites and FTP servers that ask for a login. Haul sends them only to the " +
                           "site they belong to. Passwords are kept in Windows Credential Manager."));
@@ -96,6 +108,9 @@ public sealed class NetworkPage : StackPanel
         _s.ProxyUserName = _user.Text.Trim();
         _s.Bypass = _bypass.Text.Split([';', ',', '\n', '\r', ' ', '\t'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
             .Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        _s.UserAgent = _userAgent.Text.Trim();
+        _s.IgnoreModifiedTimeOnResume = _ignoreDate.IsChecked == true;
+        if (_s.ValidateUserAgent() is { } uaProblem) return uaProblem;
         if (!int.TryParse(_port.Text.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out int port))
         {
             if (_s.Mode == ProxyMode.Manual) return "The proxy port must be a number from 1 to 65535.";
@@ -127,6 +142,8 @@ public sealed class NetworkPage : StackPanel
         current.ProxyPort = _s.ProxyPort;
         current.ProxyUserName = _s.ProxyUserName;
         current.Bypass = _s.Bypass;
+        current.UserAgent = _s.UserAgent;
+        current.IgnoreModifiedTimeOnResume = _s.IgnoreModifiedTimeOnResume;
         _store.Replace(current);
     }
 

@@ -122,9 +122,10 @@ public static class Batch
         from = (from ?? "").Trim();
         to = (to ?? "").Trim();
         Part part;
-        if (long.TryParse(from, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out long a) &&
-            long.TryParse(to, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out long b))
+        if (IsNumber(from) && IsNumber(to))
         {
+            if (!TryNumber(from, out long a) || !TryNumber(to, out long b))
+                return new BatchExpansion { Error = $"\"From\" and \"to\" can have at most {MaxDigits} digits." };
             if (zeroPad is < 0 or > 18) return new BatchExpansion { Error = "Zero padding must be between 0 and 18 digits." };
             part = new NumberRange(a, b, step, Math.Max(1, zeroPad));
         }
@@ -240,9 +241,8 @@ public static class Batch
 
         if (IsNumber(a) && IsNumber(b))
         {
-            if (!long.TryParse(a, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out long from) ||
-                !long.TryParse(b, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out long to))
-                return (null, $"The numbers in [{inside}] are too big.");
+            if (!TryNumber(a, out long from) || !TryNumber(b, out long to))
+                return (null, $"The numbers in [{inside}] are too big (at most {MaxDigits} digits).");
             // Leading zeros on either side mean "keep this many digits": [001-100] → 001 … 100, [1-010] → 001 … 010.
             int width = HasLeadingZero(a) || HasLeadingZero(b) ? Math.Max(a.TrimStart('-').Length, b.TrimStart('-').Length) : 1;
             return (new NumberRange(from, to, step, width), null);
@@ -278,6 +278,20 @@ public static class Batch
         if (start >= s.Length) return false;
         for (int i = start; i < s.Length; i++) if (!char.IsAsciiDigit(s[i])) return false;
         return true;
+    }
+
+    /// <summary>
+    /// Numbers are limited to 18 digits, so every difference, count and value stays far inside a long
+    /// (no overflow anywhere, even for "[-9223372036854775808-0]").
+    /// </summary>
+    const int MaxDigits = 18;
+
+    static bool TryNumber(string s, out long value)
+    {
+        value = 0;
+        string digits = s.TrimStart('-');
+        if (digits.Length == 0 || digits.Length > MaxDigits) return false;
+        return long.TryParse(s, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out value);
     }
 
     static bool HasLeadingZero(string s)

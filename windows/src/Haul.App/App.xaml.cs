@@ -64,22 +64,33 @@ public partial class App : Application
 
         Settings = new SettingsStore();
         // Proxy and site logins for every connection (HTTP, FTP, yt-dlp), before anything downloads.
-        Haul.Core.App.NetworkSettingsStore.Initialize();
+        var network = Haul.Core.App.NetworkSettingsStore.Initialize();
         Theme.Apply(Settings.Current.Theme);
 
-        var system = new SystemActions(Dispatcher, ConfirmWhenDone,
+        var system = new SystemActions(Dispatcher, () => Settings.Current, ConfirmWhenDone,
             path => Dispatcher.BeginInvoke(() => Tray.Notify("File removed by your antivirus",
-                $"Windows' antivirus found a problem with \"{Path.GetFileName(path)}\" and removed it.", error: true)));
-        Store = new DownloadStore(Settings, new EngineRunner(), system: system);
+                $"Windows' antivirus found a problem with \"{Path.GetFileName(path)}\" and removed it.", error: true)),
+            (title, message) => Dispatcher.BeginInvoke(() => Tray.Notify(title, message, error: true)));
+        // Passwords from links ("ftp://user:password@…") are kept in Windows Credential Manager, not in downloads.json.
+        Store = new DownloadStore(Settings, new EngineRunner(), system: system, secrets: network.Secrets);
         Actions = new AppActions(Store, Settings);
         Scheduler = new QueueScheduler(Store, Settings);
         Sync = new SyncManager(Store, Settings);
         _clipboard = new ClipboardWatcher(Settings);
 
         Tray = new TrayIcon(this);
-        Store.DownloadCompleted += (_, item) => Dispatcher.BeginInvoke(() => OnCompleted(item));
+        Store.DownloadCompleted += (_, item) => Dispatcher.BeginInvoke(() => { OnCompleted(item); QuitIfAsked(item.Id, succeeded: true); });
+        Store.QuotaChanged += (_, until) => Dispatcher.BeginInvoke(() =>
+        {
+            if (until is { } at) Tray.Notify("Download quota reached", $"Downloads continue by themselves at {at.ToLocalTime():HH:mm}. (Settings › Connections)");
+        });
+        Store.QueueDone += (_, request) => Dispatcher.BeginInvoke(() =>
+        {
+            if (request.QueueId != QueueSettings.MainId) Tray.Notify($"{request.QueueName} is finished", "Every download of this queue has ended.");
+        });
         Store.DownloadFailed += (_, item) => Dispatcher.BeginInvoke(() =>
         {
+            QuitIfAsked(item.Id, succeeded: false);
             Sounds.Play(Settings.Current, Settings.Current.Sounds.Failed, System.Media.SystemSounds.Hand);
             Tray.Notify(item.Replace == ReplaceMode.SyncUpdate ? "Couldn't update a file" : "Download failed", $"{item.DisplayName}\n{item.Error}", error: true);
         });
@@ -95,7 +106,11 @@ public partial class App : Application
             _lastAddSound = DateTime.UtcNow;
             Sounds.Play(Settings.Current, Settings.Current.Sounds.Added, null);
         });
-        Store.AllDone += (_, _) => Dispatcher.BeginInvoke(() => Sounds.Play(Settings.Current, Settings.Current.Sounds.AllDone, null));
+        Store.AllDone += (_, _) => Dispatcher.BeginInvoke(() =>
+        {
+            Sounds.Play(Settings.Current, Settings.Current.Sounds.AllDone, null);
+            if (_quitWhenIdle && _quitAfter.Count == 0) ExitHaul(confirm: false);
+        });
         Scheduler.Fired += (_, ev) => Dispatcher.BeginInvoke(() =>
         {
             string name = Settings.Current.Queue(ev.QueueId)?.Name ?? "Queue";
@@ -120,7 +135,9 @@ public partial class App : Application
         _main = new MainWindow();
         _instance.Listen(args => Dispatcher.BeginInvoke(() => HandleArguments(args, fromOtherLaunch: true)));
 
-        bool hidden = e.Args.Contains(WindowsIntegration.HiddenArgument);
+        var command = AppCommand.Parse(e.Args);
+        // Started hidden (with Windows), or only to add a download without questions (/d … /n or /a).
+        bool hidden = command.Hidden || (command.Url is not null && (command.Silent || command.AddToQueue));
         if (!hidden) ShowMain();
         if (Settings.CorruptBackupPath is not null || Store.CorruptBackupPath is not null)
             Tray.Notify("Haul started fresh", "A saved settings or download list file could not be read, so it was set aside.", error: true);
@@ -130,22 +147,123 @@ public partial class App : Application
             ShowExtensionSetup();
         }
         HandleArguments(e.Args, fromOtherLaunch: false);
+        StartUpdateChecks();
+        StartGrabberProjects();
+    }
+
+    // MARK: Scheduled grabber projects
+
+    DispatcherTimer? _grabberTimer;
+    readonly CancellationTokenSource _exitToken = new();
+    bool _grabberTicking;
+
+    /// <summary>Once a minute: saved grabber projects whose schedule is due run in the background (Tasks › Grabber projects).</summary>
+    void StartGrabberProjects()
+    {
+        Haul.Core.Grabber.GrabberProjects.Default.RunFinished += (_, run) => Dispatcher.BeginInvoke(() =>
+        {
+            if (run.Error is { } error) Tray.Notify($"Grabber: {run.ProjectName}", LinkCredentials.Redact(error), error: true);
+            else if (run.Added > 0) Tray.Notify($"Grabber: {run.ProjectName}", run.Summary);
+        });
+        _grabberTimer = new DispatcherTimer { Interval = TimeSpan.FromMinutes(1) };
+        _grabberTimer.Tick += async (_, _) =>
+        {
+            if (_grabberTicking || _exiting) return;   // a long run is still going: the next tick picks up what's due
+            _grabberTicking = true;
+            try { await Haul.Core.Grabber.GrabberProjects.Default.TickAsync(DateTimeOffset.Now, Store, _exitToken.Token); }
+            catch (OperationCanceledException) { }
+            catch (Exception ex) { LogError("Grabber projects", ex); }
+            finally { _grabberTicking = false; }
+        };
+        _grabberTimer.Start();
+    }
+
+    /// <summary>Appends to errors.log in Haul's data folder (passwords in links are hidden).</summary>
+    public static void LogError(string what, Exception e)
+    {
+        try { File.AppendAllText(Path.Combine(AppPaths.DataDirectory, "errors.log"), $"{DateTime.Now:u} {what}: {LinkCredentials.Redact(e.ToString())}\n\n"); }
+        catch (Exception) { }
     }
 
     // MARK: Command line and links from outside
 
-    void HandleArguments(string[] args, bool fromOtherLaunch)
+    /// <summary>
+    /// Plain links and haul:// links open the Add dialog; IDM's <c>/d URL [/p folder] [/f name] [/a] [/n] [/q] [/s]</c>
+    /// works too (see <see cref="AppCommand"/>). A second launch forwards its command line here.
+    /// </summary>
+    async void HandleArguments(string[] args, bool fromOtherLaunch)
     {
+        var command = AppCommand.Parse(args);
         bool handled = false;
-        foreach (var raw in args)
+        if (command.Show) { ShowMain(); handled = true; }
+        foreach (var arg in command.Links)
         {
-            string arg = raw.Trim().Trim('"');
-            if (arg.Length == 0 || arg == WindowsIntegration.HiddenArgument) continue;
-            if (arg == "--show") { ShowMain(); handled = true; continue; }
             var result = arg.StartsWith("haul:", StringComparison.OrdinalIgnoreCase) ? Actions.OpenHaulUrl(arg) : Actions.LinkDropped(arg);
             if (result.Action == IncomingAction.ShowAddDialog && result.Pending is { } pending) { ShowAdd(pending); handled = true; }
         }
+        if (command.Url is not null)
+        {
+            handled = true;
+            try
+            {
+                var result = await Actions.FromCommandLineAsync(command);
+                if (result.Action == IncomingAction.ShowAddDialog && result.Pending is { } pending) ShowAdd(pending, bringToFront: true);
+                else if (result.Item is { } item)
+                {
+                    if (command.QuitWhenDone) _quitAfter.Add(item.Id);
+                    if (item.State == DownloadState.Scheduled) Tray.Notify("Added to the main queue", $"{item.DisplayName} starts with the main queue.");
+                    else Tray.Notify("Downloading", item.DisplayName);
+                }
+                else Tray.Notify("Couldn't add the download", result.Reason ?? LinkDetection.UnsupportedMessage, error: true);
+            }
+            catch (Exception ex) { Tray.Notify("Couldn't add the download", LinkCredentials.Redact(ex.Message), error: true); }
+        }
+        else if (command.Warnings.Count > 0 && (command.FileName is not null || command.Folder is not null || command.Silent))
+            Tray.Notify("Haul's command line", string.Join(" ", command.Warnings) + " Use: Haul.exe /d <link> [/p folder] [/f name] [/a] [/n] [/q] [/s]", error: true);
+        if (command.StartMainQueue) { Store.StartQueue(QueueSettings.MainId); handled = true; }
         if (fromOtherLaunch && !handled) ShowMain();
+    }
+
+    // /q: close Haul when these downloads have finished successfully (and nothing else is running).
+    readonly HashSet<Guid> _quitAfter = [];
+    bool _quitWhenIdle;
+
+    void QuitIfAsked(Guid id, bool succeeded)
+    {
+        if (!_quitAfter.Remove(id)) return;
+        if (succeeded) _quitWhenIdle = true;
+        if (_quitAfter.Count > 0 || !_quitWhenIdle) return;
+        if (Store.RunningCount == 0 && !Store.Items.Any(i => i.State == DownloadState.Queued)) ExitHaul(confirm: false);
+        // otherwise AllDone closes Haul when the rest has finished
+    }
+
+    // MARK: Updates
+
+    DispatcherTimer? _updateTimer;
+
+    /// <summary>Weekly look for a newer Haul (Settings › General; never installs anything).</summary>
+    void StartUpdateChecks()
+    {
+        _updateTimer = new DispatcherTimer { Interval = TimeSpan.FromHours(6) };
+        _updateTimer.Tick += (_, _) => _ = CheckForUpdatesAsync(manual: false);
+        _updateTimer.Start();
+        _ = CheckForUpdatesAsync(manual: false);
+    }
+
+    /// <summary>
+    /// Asks GitHub for the latest release. Automatic checks run weekly and only speak up when there is something new;
+    /// "Check now" (<paramref name="manual"/>) always answers. Returns the newer release, if any.
+    /// </summary>
+    public async Task<UpdateInfo?> CheckForUpdatesAsync(bool manual)
+    {
+        var s = Settings.Current;
+        if (!manual && (!s.CheckForUpdates || !UpdateChecker.IsDue(s.LastUpdateCheck, DateTimeOffset.Now))) return null;
+        var update = await new UpdateChecker().CheckAsync(Version);
+        Settings.Update(x => x.LastUpdateCheck = DateTimeOffset.Now);
+        if (update is not null)
+            Tray.Notify($"Haul {update.Version.ToString(3)} is available", "Click to open the download page. (You have " + Version + ".)",
+                onClick: () => Shell.Open(update.PageUrl));
+        return update;
     }
 
     /// <summary>A link dropped on a window or the drop target, or typed.</summary>
@@ -242,7 +360,7 @@ public partial class App : Application
         else if (s.NotifyOnComplete) Tray.Notify("Download complete", item.DisplayName);
     }
 
-    void ConfirmWhenDone(WhenDoneAction action) => new WhenDoneWindow(action).Show();
+    void ConfirmWhenDone(WhenDoneRequest request) => new WhenDoneWindow(request).Show();
 
     DateTime _lastAddSound;
 
@@ -306,6 +424,15 @@ public partial class App : Application
         {
             var bridge = new BrowserBridge(Version, OnBrowserAdd);
             bridge.ExtensionSeen += OnExtensionSeen;
+            // "Download all links" from the extension: pick which ones (each link gets only its own site's cookies).
+            bridge.LinksReceived += request => Dispatcher.BeginInvoke(() =>
+            {
+                try
+                {
+                    Extensions.PickPageLinks(_main is { IsVisible: true } main ? main : null, request);
+                }
+                catch (Exception ex) { LogError("Links from the browser", ex); }
+            });
             if (bridge.Start()) Bridge = bridge;
             else
             {
@@ -384,6 +511,9 @@ public partial class App : Application
             if (answer != MessageBoxResult.Yes) return;
         }
         _exiting = true;
+        _updateTimer?.Stop();
+        _grabberTimer?.Stop();
+        try { _exitToken.Cancel(); } catch (Exception) { }
         try { _main?.SaveLayout(); } catch (Exception) { }
         try
         {
@@ -404,8 +534,9 @@ public partial class App : Application
 
     void OnUnhandledException(object sender, DispatcherUnhandledExceptionEventArgs e)
     {
-        try { File.AppendAllText(Path.Combine(AppPaths.DataDirectory, "errors.log"), $"{DateTime.Now:u} {e.Exception}\n\n"); } catch (Exception) { }
-        MessageBox.Show("Something went wrong in Haul:\n\n" + e.Exception.Message + "\n\nHaul will keep running. Details were saved to errors.log in Haul's data folder.",
+        // Never write a password from a link into the log.
+        try { File.AppendAllText(Path.Combine(AppPaths.DataDirectory, "errors.log"), $"{DateTime.Now:u} {LinkCredentials.Redact(e.Exception.ToString())}\n\n"); } catch (Exception) { }
+        MessageBox.Show("Something went wrong in Haul:\n\n" + LinkCredentials.Redact(e.Exception.Message) + "\n\nHaul will keep running. Details were saved to errors.log in Haul's data folder.",
             "Haul", MessageBoxButton.OK, MessageBoxImage.Warning);
         e.Handled = true;
     }

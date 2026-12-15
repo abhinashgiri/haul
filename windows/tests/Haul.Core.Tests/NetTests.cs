@@ -127,7 +127,7 @@ public sealed class NetSettingsTests : NetTestBase
         Assert.Equal(ProxyKind.Socks4, again.Kind);
         Assert.Equal("ann", again.Logins.Single().UserName);
         Assert.Equal(ProxyMode.Manual, Http.CurrentNetwork.Mode); // Replace applies at once
-        Assert.Equal("hunter2-secret", NetworkConfig.Current.LoginFor(new Uri("ftp://ftp.example.com/a"))?.Password);
+        Assert.Equal("hunter2-secret", NetworkConfig.Current.LoginFor(new Uri("ftps://ftp.example.com/a"))?.Password);
 
         File.WriteAllText(path, "{ broken");
         Assert.Equal(ProxyMode.System, new NetworkSettingsStore(path, Secrets).Current.Mode);
@@ -274,7 +274,7 @@ public sealed class NetTestsFtp : NetTestBase
     {
         string source = Files.Make("site.bin", 1_500_000);
         using var server = Ftp("--user", "carol", "--password", "s3cret");
-        var login = new SiteLogin { Site = $"127.0.0.1:{server.Port}", UserName = "carol" };
+        var login = new SiteLogin { Site = $"127.0.0.1:{server.Port}", UserName = "carol", AllowUnencrypted = true };
         Secrets.Write(login.Target, "carol", "s3cret");
         Configure(s => s.Logins.Add(login));
         string saved = await Download(Url(server, "site.bin"), Fixed(3));
@@ -470,7 +470,7 @@ public sealed class NetTestsAuth : NetTestBase
 
     void Login(PyServer server, string user, string password, string path = "")
     {
-        var login = new SiteLogin { Site = $"127.0.0.1:{server.Port}{path}", UserName = user };
+        var login = new SiteLogin { Site = $"127.0.0.1:{server.Port}{path}", UserName = user, AllowUnencrypted = true };
         Secrets.Write(login.Target, user, password);
         Configure(s => s.Logins.Add(login));
     }
@@ -526,7 +526,7 @@ public sealed class NetTestsAuth : NetTestBase
         var info = await Prober.ProbeAsync(Url(same, "r/r.bin"));
         Assert.Equal(300_000, info.Size);
         Assert.Equal(TestFiles.Sha(source), TestFiles.Sha(await Download(Url(same, "r/r.bin"), Fixed(2))));
-        Assert.Contains(same.LogLines(), l => l == "GET /r.bin auth=yes");
+        Assert.Contains(same.LogLines(), l => l.StartsWith("GET /r.bin ") && l.EndsWith("auth=yes"));
     }
 }
 

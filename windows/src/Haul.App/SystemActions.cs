@@ -7,7 +7,12 @@ using Haul.Core.App;
 namespace Haul.App;
 
 /// <summary>The Windows side of the download store: keep awake, when-done actions, antivirus check, Recycle Bin.</summary>
-public sealed partial class SystemActions(Dispatcher ui, Action<WhenDoneAction> confirmWhenDone, Action<string> fileRemovedByAntivirus) : ISystemActions
+/// <param name="settings">The live settings (the antivirus program).</param>
+/// <param name="confirmWhenDone">Shows the countdown for sleep / hibernate / shut down / close Haul (UI thread).</param>
+/// <param name="fileRemovedByAntivirus">Windows' check removed the file.</param>
+/// <param name="problem">A title and message to show (the user's antivirus reported a problem, a program didn't start).</param>
+public sealed partial class SystemActions(Dispatcher ui, Func<AppSettings> settings, Action<WhenDoneRequest> confirmWhenDone,
+    Action<string> fileRemovedByAntivirus, Action<string, string> problem) : ISystemActions
 {
     // Haul's own id for Attachment Services (lets the antivirus and policies recognise the caller).
     static readonly Guid ClientGuid = new("6B1F2C8E-3D4A-4E51-9A7C-48A1D2F0C3B7");
@@ -16,10 +21,29 @@ public sealed partial class SystemActions(Dispatcher ui, Action<WhenDoneAction> 
         // SetThreadExecutionState is per thread: always call it on the UI thread, which lives as long as Haul.
         ui.BeginInvoke(() => SetThreadExecutionState(on ? EsContinuous | EsSystemRequired : EsContinuous));
 
-    public void PerformWhenDone(WhenDoneAction action)
+    public void PerformWhenDone(WhenDoneRequest request)
     {
-        if (action == WhenDoneAction.Nothing) return;
-        ui.BeginInvoke(() => confirmWhenDone(action));
+        switch (request.Action)
+        {
+            case WhenDoneAction.Nothing: return;
+            case WhenDoneAction.RunProgram:
+                // Not a power action: no countdown, just run it (hidden from nothing: it's the user's own program).
+                if (request.Program is not { Length: > 0 } program) return;
+                try
+                {
+                    var info = new ProcessStartInfo(program) { UseShellExecute = true, Arguments = request.Arguments ?? "",
+                        WorkingDirectory = Path.GetDirectoryName(program) ?? "" };
+                    Process.Start(info)?.Dispose();
+                }
+                catch (Exception e)
+                {
+                    problem($"{request.QueueName}: couldn't run a program", $"\"{Path.GetFileName(program)}\" didn't start: {e.Message}");
+                }
+                return;
+            default:
+                ui.BeginInvoke(() => confirmWhenDone(request));
+                return;
+        }
     }
 
     /// <summary>Runs the action now (after the countdown).</summary>
@@ -45,6 +69,11 @@ public sealed partial class SystemActions(Dispatcher ui, Action<WhenDoneAction> 
 
     public void ScanFile(string path, string sourceUrl, string? referrer)
     {
+        if (settings().AntivirusProgram is { Length: > 0 } program)
+        {
+            RunAntivirus(program, settings().AntivirusArguments, path);
+            return;
+        }
         // Attachment Services is a COM object that wants a single-threaded apartment; give it its own thread.
         var thread = new Thread(() =>
         {
@@ -69,6 +98,48 @@ public sealed partial class SystemActions(Dispatcher ui, Action<WhenDoneAction> 
         }) { IsBackground = true, Name = "Haul antivirus check" };
         thread.SetApartmentState(ApartmentState.STA);
         thread.Start();
+    }
+
+    /// <summary>
+    /// The user's own antivirus (Settings › Downloads): runs hidden with "[File]" replaced by the path; a non-zero exit
+    /// code means it found a problem (or failed), which is shown with its last words.
+    /// </summary>
+    void RunAntivirus(string program, string? arguments, string path)
+    {
+        Task.Run(async () =>
+        {
+            string name = Path.GetFileName(path);
+            try
+            {
+                var info = new ProcessStartInfo(program, Antivirus.Arguments(arguments, path))
+                {
+                    UseShellExecute = false, CreateNoWindow = true, WindowStyle = ProcessWindowStyle.Hidden,
+                    RedirectStandardOutput = true, RedirectStandardError = true,
+                };
+                using var process = Process.Start(info);
+                if (process is null) return;
+                var output = process.StandardOutput.ReadToEndAsync();
+                var errors = process.StandardError.ReadToEndAsync();
+                using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(10));
+                try { await process.WaitForExitAsync(timeout.Token).ConfigureAwait(false); }
+                catch (OperationCanceledException) { try { process.Kill(entireProcessTree: true); } catch (Exception) { } return; }
+                if (process.ExitCode == 0) return;
+                string said = LastLines((await output.ConfigureAwait(false)) + "\n" + (await errors.ConfigureAwait(false)));
+                problem("Antivirus reported a problem",
+                    $"{Path.GetFileName(program)} reported a problem with \"{name}\" (exit code {process.ExitCode})." + (said.Length > 0 ? "\n\n" + said : ""));
+            }
+            catch (Exception e)
+            {
+                problem("Antivirus check didn't run", $"Haul couldn't start {Path.GetFileName(program)} to check \"{name}\": {e.Message}");
+            }
+        });
+    }
+
+    static string LastLines(string text)
+    {
+        var lines = text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        string tail = string.Join("\n", lines.TakeLast(4));
+        return tail.Length > 400 ? tail[^400..] : tail;
     }
 
     public bool RecycleFile(string path)

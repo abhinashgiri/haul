@@ -9,7 +9,10 @@ Commands: USER PASS AUTH(TLS) PBSZ PROT FEAT OPTS(UTF8) SYST PWD CWD TYPE NOOP S
 - --per-conn throttles each data connection (bytes per second, K/M suffixes).
 - --max-conns: control connections above this get "421 Too many connections".
 - --tls-cert/--tls-key enable explicit FTPS (AUTH TLS, PROT P protects data connections).
+- --refuse-prot: answer PROT P with 534 (data connections can't be encrypted).
+- --abort-double: an interrupted transfer is answered with 426 and then 226 (some servers do; clients must drain).
 - --log FILE: "CONNECT", "LOGIN <user>", "LOGIN-FAILED <user>", "RETR <path> <offset>" lines (never passwords).
+Like real servers, commands that arrive during a transfer are answered only after it ended (except ABOR).
 """
 import argparse
 import os
@@ -33,6 +36,8 @@ ap.add_argument("--no-rest", action="store_true")
 ap.add_argument("--no-size", action="store_true")
 ap.add_argument("--tls-cert")
 ap.add_argument("--tls-key")
+ap.add_argument("--abort-double", action="store_true")
+ap.add_argument("--refuse-prot", action="store_true")
 ap.add_argument("--log")
 args = ap.parse_args()
 
@@ -98,6 +103,9 @@ class Session(socketserver.BaseRequestHandler):
                 line = line.decode("utf-8", "surrogateescape").rstrip("\r\n")
                 cmd, _, arg = line.partition(" ")
                 cmd = cmd.upper()
+                if cmd != "ABOR" and self.transfer is not None:
+                    self.transfer.join()
+                    self.transfer = None
                 if not self.command(cmd, arg):
                     return
         except (OSError, ssl.SSLError):
@@ -165,6 +173,9 @@ class Session(socketserver.BaseRequestHandler):
             self.reply(200, "PBSZ=0")
             return True
         if cmd == "PROT":
+            if args.refuse_prot and arg.upper() == "P":
+                self.reply(534, "Request denied for policy reasons.")
+                return True
             self.prot_p = arg.upper() == "P"
             self.reply(200, "Protection set.")
             return True
@@ -303,6 +314,8 @@ class Session(socketserver.BaseRequestHandler):
                 self.reply(226, "Transfer complete.")
             else:
                 self.reply(426, "Connection closed; transfer aborted.")
+                if args.abort_double:
+                    self.reply(226, "Abort successful.")
         except OSError:
             pass
 

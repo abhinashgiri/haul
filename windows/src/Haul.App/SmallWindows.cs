@@ -16,7 +16,7 @@ public sealed class CompleteWindow : Window
         Theme.Attach(this);
         Title = "Download complete";
         SizeToContent = SizeToContent.Height;
-        Width = 440;
+        Width = 520;
         ResizeMode = ResizeMode.NoResize;
         Topmost = true;
         ShowActivated = false;
@@ -27,7 +27,10 @@ public sealed class CompleteWindow : Window
         string path = item.SavedPath ?? Path.Combine(item.Folder, item.DisplayName);
         var panel = new StackPanel { Margin = new Thickness(20) };
         panel.Children.Add(Shell.Text("Download complete", 16, bold: true));
-        panel.Children.Add(new TextBlock { Text = item.DisplayName, Margin = new Thickness(0, 8, 0, 0), TextTrimming = TextTrimming.CharacterEllipsis, ToolTip = path });
+        var name = new TextBlock { Text = "📄 " + item.DisplayName, Margin = new Thickness(0, 8, 0, 0), TextTrimming = TextTrimming.CharacterEllipsis,
+            ToolTip = path + "\nDrag it to a folder, a mail or a chat.", Cursor = Cursors.Hand };
+        Shell.EnableFileDrag(name, () => path);
+        panel.Children.Add(name);
         string details = (item.Size ?? item.Received) is > 0 and var size ? Format.Bytes(size) + "  ·  " : "";
         panel.Children.Add(Shell.Text(details + Path.GetDirectoryName(path), 12, subtle: true));
         var never = new CheckBox { Content = "Don't show this box again (Settings › Notifications turns it back on)", Margin = new Thickness(0, 12, 0, 0), FontSize = 12 };
@@ -39,6 +42,7 @@ public sealed class CompleteWindow : Window
         }
         panel.Children.Add(Shell.ButtonRow(
             Shell.Button("Open", () => { Shell.Open(path); Done(); }, isDefault: true),
+            Shell.Button("Open with…", () => { Shell.OpenWith(path, this); Done(); }),
             Shell.Button("Open folder", () => { Shell.ShowInFolder(path, item.Folder); Done(); }),
             Shell.Button("Close", Done, isCancel: true)));
         Content = panel;
@@ -272,8 +276,9 @@ public sealed class WhenDoneWindow : Window
     readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromSeconds(1) };
     int _left = 60;
 
-    public WhenDoneWindow(WhenDoneAction action)
+    public WhenDoneWindow(WhenDoneRequest request)
     {
+        var action = request.Action;
         Theme.Attach(this);
         Title = "Haul";
         SizeToContent = SizeToContent.Height;
@@ -299,7 +304,7 @@ public sealed class WhenDoneWindow : Window
         }
         _timer.Tick += (_, _) => { if (--_left <= 0) Go(); else Refresh(); };
         var panel = new StackPanel { Margin = new Thickness(20) };
-        panel.Children.Add(Shell.Text("All downloads are finished", 16, bold: true));
+        panel.Children.Add(Shell.Text(request.QueueId == QueueSettings.MainId ? "All downloads are finished" : $"{request.QueueName} is finished", 16, bold: true));
         panel.Children.Add(new Border { Height = 8 });
         panel.Children.Add(countdown);
         panel.Children.Add(Shell.ButtonRow(Shell.Button("Do it now", Go), Shell.Button("Cancel", Close, isDefault: true, isCancel: true)));
@@ -407,5 +412,72 @@ public static class DropLinks
         }
         catch (Exception) { }
         return links;
+    }
+}
+
+/// <summary>"Preview contents": the files inside a ZIP on the server, read without downloading it (ZipPreview).</summary>
+public sealed class ZipPreviewWindow : Window
+{
+    public sealed record Row(string Name, string Size, string Modified, string Note);
+
+    readonly CancellationTokenSource _cts = new();
+
+    public ZipPreviewWindow(Uri url, IReadOnlyDictionary<string, string>? headers, System.Net.NetworkCredential? credential, string? fileName = null)
+    {
+        Theme.Attach(this);
+        Title = "Inside " + (fileName ?? Uri.UnescapeDataString(url.Segments.LastOrDefault() ?? "the ZIP file"));
+        Width = 640;
+        Height = 480;
+        MinWidth = 420;
+        MinHeight = 260;
+        WindowStartupLocation = WindowStartupLocation.CenterOwner;
+        var status = Shell.Text("Reading the list of files from the server…", subtle: true);
+        var list = new ListView { Margin = new Thickness(0, 10, 0, 0) };
+        var view = new GridView();
+        GridViewColumn Col(string header, string path, double width) => new() { Header = header, Width = width, DisplayMemberBinding = new System.Windows.Data.Binding(path) };
+        view.Columns.Add(Col("Name", nameof(Row.Name), 330));
+        view.Columns.Add(Col("Size", nameof(Row.Size), 90));
+        view.Columns.Add(Col("Date", nameof(Row.Modified), 120));
+        view.Columns.Add(Col("", nameof(Row.Note), 70));
+        list.View = view;
+        var root = new DockPanel { Margin = new Thickness(16) };
+        DockPanel.SetDock(status, Dock.Top);
+        root.Children.Add(status);
+        var buttons = Shell.ButtonRow(Shell.Button("Close", Close, isDefault: true, isCancel: true));
+        DockPanel.SetDock(buttons, Dock.Bottom);
+        root.Children.Add(buttons);
+        root.Children.Add(list);
+        Content = root;
+        Closed += (_, _) => _cts.Cancel();
+        Loaded += async (_, _) =>
+        {
+            try
+            {
+                var listing = await ZipPreview.ListAsync(url, headers, _cts.Token, credential);
+                if (!listing.CanPreview)
+                {
+                    status.Text = listing.Problem ?? "Haul can't look inside this file before downloading it.";
+                    return;
+                }
+                int files = listing.Entries.Count(e => !e.IsFolder);
+                long total = listing.Entries.Where(e => !e.IsFolder).Sum(e => e.Size);
+                bool encrypted = listing.Entries.Any(e => e.IsEncrypted);
+                status.Text = $"{files} file(s), {Format.Bytes(total)} when unpacked"
+                    + (listing.FileSize is { } z ? $" · {Format.Bytes(z)} to download" : "")
+                    + (encrypted ? " · 🔒 some files need a password to unpack" : "")
+                    + (string.IsNullOrWhiteSpace(listing.Comment) ? "" : "\nComment: " + listing.Comment.Trim());
+                list.ItemsSource = listing.Entries
+                    .OrderBy(e => e.Name, StringComparer.OrdinalIgnoreCase)
+                    .Select(e => new Row(
+                        (e.IsFolder ? "📁 " : "") + e.Name,
+                        e.IsFolder ? "" : Format.Bytes(e.Size),
+                        e.Modified is { } m ? m.ToString("g", System.Globalization.CultureInfo.CurrentCulture) : "",
+                        e.IsEncrypted ? "🔒 password" : ""))
+                    .ToList();
+            }
+            catch (OperationCanceledException) { }
+            catch (HaulException ex) { status.Text = "Haul couldn't read the file list: " + LinkCredentials.Redact(ex.Message, credential?.Password); }
+            catch (Exception ex) { status.Text = "Haul couldn't read the file list: " + LinkCredentials.Redact(ex.Message, credential?.Password); }
+        };
     }
 }

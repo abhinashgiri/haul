@@ -4,6 +4,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Data;
 using System.Windows.Input;
+using System.Windows.Media;
 using System.Windows.Threading;
 using Haul.Core;
 using Haul.Core.App;
@@ -99,10 +100,18 @@ public partial class MainWindow : Window
         store.ListChanged += (_, _) => Dispatcher.BeginInvoke(Reload);
         _app.SettingsChanged += OnSettingsChanged;
 
+        _columnOrder = [.. Columns.Columns];
         RestoreLayout();
+        SetUpColumnMenu();
+        SetUpFileDrag();
         BuildSidebar();
         Refresh();
-        _timer.Tick += (_, _) => UpdateStatus();
+        _timer.Tick += (_, _) =>
+        {
+            UpdateStatus();
+            // "Retrying in 25 s (2/5)" counts down.
+            foreach (var row in _rows) if (row.Item.WaitingToRetry) row.Update(row.Item);
+        };
         _timer.Start();
         // Submenus need an entry to open; their real items are built each time they open.
         MenuQueues.Items.Add(new MenuItem { Header = "…" });
@@ -138,6 +147,7 @@ public partial class MainWindow : Window
     {
         BuildSidebar();
         ApplyGrouping();
+        ApplyHiddenColumns(_app.Settings.Current.HiddenColumns);
     }
 
     // MARK: Layout (window size, columns, sorting, grouping): remembered between runs
@@ -158,6 +168,7 @@ public partial class MainWindow : Window
         }
         foreach (var (key, (column, _, _)) in _columns)
             if (s.ColumnWidths.TryGetValue(key, out double w) && w is >= 20 and <= 2000) column.Width = w;
+        ApplyHiddenColumns(s.HiddenColumns);
         ApplySort(s.SortColumn, s.SortDescending);
         ApplyGrouping();
     }
@@ -229,6 +240,81 @@ public partial class MainWindow : Window
     }
 
     void GroupPlaylists_Click(object sender, RoutedEventArgs e) => _app.Settings.Update(s => s.GroupPlaylists = MenuGroup.IsChecked);
+
+    // MARK: Columns shown (right-click a column header)
+
+    List<GridViewColumn> _columnOrder = [];
+
+    /// <summary>Shows every column except the hidden ones, in their usual order. The name column always shows.</summary>
+    void ApplyHiddenColumns(IEnumerable<string> hidden)
+    {
+        var hide = hidden.Where(k => k != "name").ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var wanted = _columnOrder.Where(c => !hide.Contains(KeyOf(c) ?? "")).ToList();
+        if (Columns.Columns.SequenceEqual(wanted)) return;
+        Columns.Columns.Clear();
+        foreach (var c in wanted) Columns.Columns.Add(c);
+    }
+
+    string? KeyOf(GridViewColumn column) => _columns.FirstOrDefault(c => c.Value.Column == column).Key;
+
+    void SetUpColumnMenu()
+    {
+        List.PreviewMouseRightButtonUp += (_, e) =>
+        {
+            if (FindParent<GridViewColumnHeader>(e.OriginalSource as DependencyObject) is null) return;
+            e.Handled = true;
+            var menu = new ContextMenu { PlacementTarget = List };
+            var hidden = _app.Settings.Current.HiddenColumns.ToHashSet(StringComparer.OrdinalIgnoreCase);
+            foreach (var column in _columnOrder)
+            {
+                if (KeyOf(column) is not { } key) continue;
+                var item = new MenuItem { Header = _columns[key].Label, IsCheckable = true, IsChecked = !hidden.Contains(key), IsEnabled = key != "name" };
+                item.Click += (_, _) => _app.Settings.Update(s =>
+                {
+                    s.HiddenColumns.RemoveAll(k => string.Equals(k, key, StringComparison.OrdinalIgnoreCase));
+                    if (!item.IsChecked) s.HiddenColumns.Add(key);
+                });
+                menu.Items.Add(item);
+            }
+            menu.Items.Add(new Separator());
+            var all = new MenuItem { Header = "Show all columns" };
+            all.Click += (_, _) => _app.Settings.Update(s => s.HiddenColumns.Clear());
+            menu.Items.Add(all);
+            menu.IsOpen = true;
+        };
+    }
+
+    static T? FindParent<T>(DependencyObject? d) where T : DependencyObject
+    {
+        while (d is not null && d is not T) d = d is Visual or System.Windows.Media.Media3D.Visual3D ? VisualTreeHelper.GetParent(d) : LogicalTreeHelper.GetParent(d);
+        return d as T;
+    }
+
+    // MARK: Dragging finished files out of the list
+
+    /// <summary>Drag finished downloads from the list into Explorer, a mail or a chat (starts on a selected finished row).</summary>
+    void SetUpFileDrag()
+    {
+        Point? start = null;
+        List.PreviewMouseLeftButtonDown += (_, e) =>
+        {
+            start = null;
+            if (FindParent<ListViewItem>(e.OriginalSource as DependencyObject) is { IsSelected: true, DataContext: DownloadRow { Item.State: DownloadState.Done } })
+                start = e.GetPosition(List);
+        };
+        List.PreviewMouseLeftButtonUp += (_, _) => start = null;
+        List.PreviewMouseMove += (_, e) =>
+        {
+            if (start is not { } from || e.LeftButton != MouseButtonState.Pressed) return;
+            var now = e.GetPosition(List);
+            if (Math.Abs(now.X - from.X) < SystemParameters.MinimumHorizontalDragDistance &&
+                Math.Abs(now.Y - from.Y) < SystemParameters.MinimumVerticalDragDistance) return;
+            start = null;
+            var files = SelectedItems().Where(i => i.State == DownloadState.Done && i.SavedPath is { } p && File.Exists(p))
+                .Select(i => i.SavedPath!).ToArray();
+            if (files.Length > 0) Shell.DragFiles(List, files);
+        };
+    }
 
     // MARK: Rows
 
@@ -365,6 +451,27 @@ public partial class MainWindow : Window
     void ImportList_Click(object sender, RoutedEventArgs e) => Extensions.ImportList(this);
     void ExportList_Click(object sender, RoutedEventArgs e) => Extensions.ExportList(this);
     void Grabber_Click(object sender, RoutedEventArgs e) => Extensions.OpenGrabber(this);
+
+    /// <summary>Tasks › Grabber projects: the saved projects (open one to run or edit it).</summary>
+    void GrabberProjects_Opened(object sender, RoutedEventArgs e)
+    {
+        GrabberProjectsMenu.Items.Clear();
+        IReadOnlyList<Haul.Core.Grabber.GrabberProject> projects;
+        try { projects = Haul.Core.Grabber.GrabberProjects.Default.List(); }
+        catch (Exception) { projects = []; }
+        foreach (var p in projects)
+        {
+            var item = new MenuItem { Header = p.Name.Replace("_", "__"), ToolTip = p.StartUrl };
+            string id = p.Id;
+            item.Click += (_, _) => Extensions.OpenGrabberProject(this, id);
+            GrabberProjectsMenu.Items.Add(item);
+        }
+        if (projects.Count == 0) GrabberProjectsMenu.Items.Add(new MenuItem { Header = "(none yet — save one in the Site grabber)", IsEnabled = false });
+        GrabberProjectsMenu.Items.Add(new Separator());
+        var add = new MenuItem { Header = "New project…" };
+        add.Click += (_, _) => Extensions.OpenGrabber(this);
+        GrabberProjectsMenu.Items.Add(add);
+    }
     void DropBox_Click(object sender, RoutedEventArgs e) => _app.ToggleDropTarget();
     void Extension_Click(object sender, RoutedEventArgs e) => _app.ShowExtensionSetup();
     void Exit_Click(object sender, RoutedEventArgs e) => _app.ExitHaul();
@@ -482,6 +589,9 @@ public partial class MainWindow : Window
         var state = item.State;
         var files = SelectedItems().Where(i => i.Kind == DownloadKind.File).ToList();
         MenuOpen.IsEnabled = state == DownloadState.Done || item.SavedPath is not null;
+        MenuOpenWith.IsEnabled = MenuOpen.IsEnabled;
+        MenuZipPreview.Visibility = item.Kind == DownloadKind.File && (item.FileName ?? "").EndsWith(".zip", StringComparison.OrdinalIgnoreCase)
+            ? Visibility.Visible : Visibility.Collapsed;
         MenuResume.IsEnabled = state is DownloadState.Paused or DownloadState.Failed or DownloadState.Scheduled;
         MenuPause.IsEnabled = state is DownloadState.Running or DownloadState.Queued;
         MenuStartNow.IsEnabled = state != DownloadState.Done && state != DownloadState.Running;
@@ -527,6 +637,17 @@ public partial class MainWindow : Window
         string path = item.TargetPath;
         if (File.Exists(path)) Shell.Open(path);
         else MessageBox.Show(this, "The file is no longer there. It may have been moved or deleted.", "Haul", MessageBoxButton.OK, MessageBoxImage.Information);
+    }
+
+    void ZipPreview_Click(object sender, RoutedEventArgs e)
+    {
+        if (SelectedRow?.Item is { } item) Extensions.PreviewZip(this, item);
+    }
+
+    void OpenWith_Click(object sender, RoutedEventArgs e)
+    {
+        if (SelectedRow?.Item is not { } item) return;
+        Shell.OpenWith(item.TargetPath, this);
     }
 
     void OpenFolder_Click(object sender, RoutedEventArgs e)

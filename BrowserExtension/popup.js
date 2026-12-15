@@ -34,6 +34,8 @@ function bindText(id, toValue) {
 function fill() {
   $("enabled").checked = s.enabled;
   $("leavePrivate").checked = !s.catchPrivate;
+  $("bypassKey").value = HaulRules.BYPASS_KEYS.includes(s.bypassKey) ? s.bypassKey : DEFAULTS.bypassKey;
+  $("forceKey").value = HaulRules.FORCE_KEYS.includes(s.forceKey) ? s.forceKey : DEFAULTS.forceKey;
   for (const id of ["minSizeMB", "skipExtensions", "siteExceptions"]) {
     if (document.activeElement !== $(id)) $(id).value = s[id];
   }
@@ -100,6 +102,11 @@ function render() {
 
   $("enabled").addEventListener("change", () => save({ enabled: $("enabled").checked }));
   $("leavePrivate").addEventListener("change", () => save({ catchPrivate: !$("leavePrivate").checked }));
+  for (const id of ["bypassKey", "forceKey"]) $(id).addEventListener("change", () => save({ [id]: $(id).value }));
+  if (/Mac/i.test(navigator.userAgent)) {
+    $("forceCtrl").textContent = "⌘ Command";
+    document.querySelector('#bypassKey option[value="alt"]').textContent = "Option (Alt)";
+  }
   bindText("minSizeMB", (v) => Math.max(0, Number(v) || 0));
   bindText("skipExtensions", (v) => v);
   bindText("siteExceptions", (v) => v);

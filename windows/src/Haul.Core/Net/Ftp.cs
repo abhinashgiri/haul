@@ -70,8 +70,12 @@ internal sealed partial class FtpSession : IDisposable
         return path;
     }
 
-    /// <summary>Connects and logs in (link's user:password, then a saved site login, else anonymous), binary mode.</summary>
-    public static async Task<FtpSession> OpenAsync(Uri url, TimeSpan timeout, CancellationToken cancellationToken)
+    /// <summary>
+    /// Connects and logs in, binary mode. Login: <paramref name="credential"/> (the download's own), else the link's
+    /// user:password, else a saved site login, else anonymous.
+    /// </summary>
+    public static async Task<FtpSession> OpenAsync(Uri url, TimeSpan timeout, CancellationToken cancellationToken,
+        NetworkCredential? credential = null)
     {
         var config = NetworkConfig.Current;
         var session = new FtpSession(url, config);
@@ -79,7 +83,7 @@ internal sealed partial class FtpSession : IDisposable
         {
             using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             cts.CancelAfter(timeout);
-            await session.LoginAsync(config.LoginFor(url), cts.Token).ConfigureAwait(false);
+            await session.LoginAsync(credential ?? config.LoginFor(url), cts.Token).ConfigureAwait(false);
             return session;
         }
         catch
@@ -123,9 +127,16 @@ internal sealed partial class FtpSession : IDisposable
 
         if (_tls)
         {
-            await CommandAsync("PBSZ 0", ct).ConfigureAwait(false);
+            // Never fall back to unencrypted file data on an ftps:// link.
+            var pbsz = await CommandAsync("PBSZ 0", ct).ConfigureAwait(false);
+            if (!pbsz.Is(2))
+                throw new HaulException(HaulErrorKind.BadStatus,
+                    $"The FTP server did not accept encrypting the file transfer ({pbsz}). Haul won't download an ftps:// link unencrypted.", pbsz.Code);
             var prot = await CommandAsync("PROT P", ct).ConfigureAwait(false);
-            _protectData = prot.Is(2);
+            if (!prot.Is(2))
+                throw new HaulException(HaulErrorKind.BadStatus,
+                    $"The FTP server did not accept encrypting the file transfer ({prot}). Haul won't download an ftps:// link unencrypted.", prot.Code);
+            _protectData = true;
         }
         await CommandAsync("OPTS UTF8 ON", ct).ConfigureAwait(false); // ignored by servers that are UTF-8 anyway
         var type = await CommandAsync("TYPE I", ct).ConfigureAwait(false);
@@ -337,9 +348,11 @@ internal sealed partial class FtpSession : IDisposable
     }
 
     /// <summary>
-    /// Stops a transfer early by resetting the data connection, then reads the server's one closing reply (426/451,
-    /// or 226 if it had already sent everything). If that doesn't come within a few seconds, the session is marked
-    /// broken so the next transfer opens a fresh one.
+    /// Stops a transfer early by resetting the data connection, then resynchronises the control connection: servers
+    /// answer an interrupted RETR with 426 or 451, some with 426 and then 226, some with 226 alone (all data already
+    /// sent). So Haul sends NOOP and reads until it has seen both the transfer's final reply and NOOP's 200; every
+    /// reply before that is stale and dropped. If that doesn't work out within a few seconds, the session is marked
+    /// broken and the next transfer logs in on a fresh connection, so a stale reply is never read as a new answer.
     /// </summary>
     public async Task AbortTransferAsync()
     {
@@ -348,8 +361,18 @@ internal sealed partial class FtpSession : IDisposable
         using var wait = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         try
         {
-            var reply = await ReadReplyAsync(wait.Token).ConfigureAwait(false);
-            if (reply.Is(1) || reply.Is(3)) Broken = true;
+            await _control.WriteAsync("NOOP\r\n"u8.ToArray(), wait.Token).ConfigureAwait(false);
+            await _control.FlushAsync(wait.Token).ConfigureAwait(false);
+            bool transferEnded = false, noopAnswered = false;
+            for (int replies = 0; !(transferEnded && noopAnswered); replies++)
+            {
+                if (replies >= 6) { Broken = true; return; }
+                var reply = await ReadReplyAsync(wait.Token).ConfigureAwait(false);
+                if (reply.Code == 200) noopAnswered = true;
+                else if (reply.Is(2) || reply.Is(4) || reply.Is(5)) transferEnded = true;
+                else if (reply.Is(1)) continue; // a late "150" can't happen after RETR's preliminary reply was read, but be safe
+                else { Broken = true; return; }
+            }
         }
         catch (Exception) { Broken = true; }
     }
@@ -391,7 +414,8 @@ internal sealed partial class FtpSession : IDisposable
 /// <summary>The FTP version of the probe: log in, SIZE, MDTM and whether REST works.</summary>
 internal static class FtpProber
 {
-    public static async Task<RemoteInfo> ProbeAsync(Uri url, TimeSpan timeout, CancellationToken cancellationToken)
+    public static async Task<RemoteInfo> ProbeAsync(Uri url, TimeSpan timeout, CancellationToken cancellationToken,
+        NetworkCredential? credential = null)
     {
         string path = FtpSession.PathOf(url);
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -399,7 +423,7 @@ internal static class FtpProber
         FtpSession? session = null;
         try
         {
-            session = await FtpSession.OpenAsync(url, timeout, cts.Token).ConfigureAwait(false);
+            session = await FtpSession.OpenAsync(url, timeout, cts.Token, credential).ConfigureAwait(false);
             long? size = await session.SizeAsync(path, cts.Token).ConfigureAwait(false);
             string? modified = await session.ModifiedAsync(path, cts.Token).ConfigureAwait(false);
             bool restart = size is > 1 && await session.SupportsRestartAsync(cts.Token).ConfigureAwait(false);

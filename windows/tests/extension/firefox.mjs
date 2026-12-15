@@ -36,7 +36,7 @@ fs.mkdirSync(files);
 fs.mkdirSync(out);
 const odd = randomBytes(3_333_333);
 fs.writeFileSync(path.join(files, "odd.bin"), odd);
-for (const name of ["alt", "except1"]) fs.writeFileSync(path.join(files, name + ".bin"), randomBytes(200_000));
+for (const name of ["alt", "except1", "synthetic"]) fs.writeFileSync(path.join(files, name + ".bin"), randomBytes(200_000));
 
 // The Firefox package, unpacked.
 execFileSync(process.execPath, [path.join(root, "BrowserExtension", "tools", "package.mjs"), "--out", path.join(work, "pkg"), "--unpacked"]);
@@ -233,6 +233,31 @@ try {
     await tab.goto(rules);
     check(await keptByBrowser(tab, "except1", () => tab.click("#except1")), "site exception leaves the download to Firefox");
     await rdp.inAddon(id, `await chrome.storage.sync.clear(); return true;`);
+
+    // A page can't fake an Alt-click: no Firefox download is started for it (Firefox itself doesn't follow a link
+    // clicked with Alt), and the fake Alt key doesn't stick: a real click on the link afterwards goes to Haul.
+    await tab.goto(rules);
+    await tab.evaluate(() => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Alt", altKey: true, bubbles: true }));
+      document.getElementById("synthetic").dispatchEvent(new MouseEvent("click", { altKey: true, bubbles: true, cancelable: true }));
+    });
+    await sleep(1500);
+    await tab.click("#synthetic");
+    const synthetic = fs.readFileSync(path.join(files, "synthetic.bin"));
+    const caught = await until(() => fs.readdirSync(out).some((n) => {
+      const f = path.join(out, n);
+      return fs.statSync(f).size === synthetic.length && Buffer.compare(fs.readFileSync(f), synthetic) === 0;
+    }), 20000);
+    const byAddon = await rdp.inAddon(id,
+      `return (await chrome.downloads.search({ url: "http://127.0.0.1:8765/synthetic.bin" })).filter((d) => d.byExtensionId).length;`);
+    check(caught && byAddon === 0, `a page's fake Alt-click neither starts a Firefox download nor stops Haul catching (${caught}, ${byAddon})`);
+
+    // "Download all links on this page": haul --bridge has no list window → the user is told.
+    await tab.goto(rules);
+    const status = await rdp.inAddon(id,
+      `const t = (await chrome.tabs.query({})).find((x) => x.url === "${rules}"); return onMenuClicked({ menuItemId: "haul-page-links", frameId: 0, pageUrl: "${rules}" }, t);`);
+    const toastText = await tab.locator(".haul-toast").last().textContent({ timeout: 3000 }).catch(() => "");
+    check([404, 501].includes(status) && /can't pick from page links yet/.test(toastText), `page links: the user is told this Haul can't pick yet (${status}: ${toastText})`);
     rdp.close();
   } finally {
     await ctx.close();

@@ -23,6 +23,39 @@ public static class Http
     /// <summary>Extra yt-dlp arguments for the current proxy (may contain the proxy password: never log them).</summary>
     public static IReadOnlyList<string> YtdlpProxyArguments() => NetworkConfig.Current.YtdlpArguments();
 
+    /// <summary>
+    /// Every extra yt-dlp argument from the network settings: the proxy (see <see cref="YtdlpProxyArguments"/>) plus
+    /// <c>--user-agent</c> when a custom user agent is set. May contain the proxy password: never log them.
+    /// </summary>
+    public static IReadOnlyList<string> YtdlpNetworkArguments()
+    {
+        var args = new List<string>(NetworkConfig.Current.YtdlpArguments());
+        if (NetworkConfig.Current.Settings.UserAgent.Trim() is { Length: > 0 } ua && !ua.Any(char.IsControl))
+            args.AddRange(["--user-agent", ua]);
+        return args;
+    }
+
+    /// <summary>The User-Agent sent when a request has none of its own: the custom one from the settings, else Haul's.</summary>
+    public static string UserAgent =>
+        NetworkConfig.Current.Settings.UserAgent.Trim() is { Length: > 0 } ua && !ua.Any(char.IsControl) ? ua : DefaultUserAgent;
+
+    /// <summary>
+    /// Splits "user:password@" out of a link: returns the link without it and the login (null when there was none).
+    /// Store the login with <see cref="DownloadCredentials"/> and give it to the engine via
+    /// <see cref="SegmentedDownload.Options.Credential"/>, so the password never sits in a saved URL.
+    /// </summary>
+    public static Uri StripUserInfo(Uri url, out NetworkCredential? credential)
+    {
+        credential = null;
+        if (!url.IsAbsoluteUri || url.UserInfo.Length == 0) return url;
+        string info = url.UserInfo;
+        int colon = info.IndexOf(':');
+        credential = new NetworkCredential(
+            Uri.UnescapeDataString(colon >= 0 ? info[..colon] : info),
+            colon >= 0 ? Uri.UnescapeDataString(info[(colon + 1)..]) : "");
+        return new UriBuilder(url) { UserName = "", Password = "" }.Uri;
+    }
+
     internal static bool IsHttp(Uri url) => url.IsAbsoluteUri && (url.Scheme == Uri.UriSchemeHttp || url.Scheme == Uri.UriSchemeHttps);
     internal static bool IsFtp(Uri url) => url.IsAbsoluteUri && (url.Scheme == Uri.UriSchemeFtp || url.Scheme == "ftps");
 
@@ -34,16 +67,18 @@ public static class Http
     /// really travels on its own connection (HTTP/2 would otherwise multiplex them onto one and gain nothing).
     /// Proxy and site logins come from <see cref="Configure"/> (default: the system proxy, like a browser).
     /// Site logins are looked up per request URL, so a redirect to another host never gets them.
+    /// Redirects are followed by <see cref="RedirectHandler"/>, which drops Cookie/Authorization headers when a
+    /// redirect leaves the original site. <paramref name="login"/>: a login for this download only (from the link),
+    /// used for Basic/Digest on <paramref name="loginUrl"/>'s origin (scheme, host, port) and nowhere else.
     /// </summary>
-    internal static HttpClient CreateClient(TimeSpan connectTimeout)
+    internal static HttpClient CreateClient(TimeSpan connectTimeout, NetworkCredential? login = null, Uri? loginUrl = null)
     {
         var network = NetworkConfig.Current;
         var handler = new SocketsHttpHandler
         {
             MaxConnectionsPerServer = 1,
             AutomaticDecompression = DecompressionMethods.None,
-            AllowAutoRedirect = true,
-            MaxAutomaticRedirections = 20,
+            AllowAutoRedirect = false, // RedirectHandler follows them (see there why)
             UseCookies = false,
             ConnectTimeout = connectTimeout,
             PooledConnectionIdleTimeout = TimeSpan.FromSeconds(30),
@@ -51,16 +86,34 @@ public static class Http
             // Don't hang on a dead server address. With a proxy this connects to the proxy (SOCKS and CONNECT
             // tunnels are then set up by .NET over this stream).
             ConnectCallback = HappyEyeballs.ConnectAsync,
-            Credentials = network.Credentials,
+            Credentials = login is not null && loginUrl is not null ? network.CredentialsWith(login, loginUrl) : network.Credentials,
             PreAuthenticate = true,
         };
         network.ConfigureHandler(handler);
-        return new HttpClient(handler, disposeHandler: true)
+        return new HttpClient(new RedirectHandler(handler), disposeHandler: true)
         {
             Timeout = Timeout.InfiniteTimeSpan,
             DefaultRequestVersion = HttpVersion.Version11,
             DefaultVersionPolicy = HttpVersionPolicy.RequestVersionOrLower,
         };
+    }
+
+    /// <summary>
+    /// The caller's headers for a request to <paramref name="target"/> that started at <paramref name="original"/>:
+    /// without Cookie and Authorization when the site (scheme, host, port) differs, without Referer on https → http.
+    /// </summary>
+    internal static IReadOnlyDictionary<string, string> HeadersFor(Uri original, Uri target, IReadOnlyDictionary<string, string> headers)
+    {
+        if (!original.IsAbsoluteUri || !target.IsAbsoluteUri || RedirectHandler.SameOrigin(original, target)) return headers;
+        var copy = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        bool downgrade = original.Scheme == Uri.UriSchemeHttps && target.Scheme == Uri.UriSchemeHttp;
+        foreach (var (key, value) in headers)
+        {
+            if (key.Equals("Cookie", StringComparison.OrdinalIgnoreCase) || key.Equals("Authorization", StringComparison.OrdinalIgnoreCase)) continue;
+            if (downgrade && key.Equals("Referer", StringComparison.OrdinalIgnoreCase)) continue;
+            copy[key] = value;
+        }
+        return copy;
     }
 
     internal static HttpRequestMessage Request(Uri url, IReadOnlyDictionary<string, string> headers)
@@ -69,7 +122,7 @@ public static class Http
         foreach (var (key, value) in headers)
             request.Headers.TryAddWithoutValidation(key, value);
         if (!request.Headers.Contains("User-Agent"))
-            request.Headers.TryAddWithoutValidation("User-Agent", DefaultUserAgent);
+            request.Headers.TryAddWithoutValidation("User-Agent", UserAgent);
         request.Headers.Remove("Accept-Encoding");
         request.Headers.AcceptEncoding.Add(new StringWithQualityHeaderValue("identity"));
         request.Headers.CacheControl = new CacheControlHeaderValue { NoCache = true };

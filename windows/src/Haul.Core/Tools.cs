@@ -64,7 +64,7 @@ public static class Tools
         if (Find("ffmpeg") is { } ffmpeg)
             args.AddRange(["--ffmpeg-location", Path.GetDirectoryName(ffmpeg)!]);
         // Proxy settings (Settings › Network), so video lookups go the same way as downloads.
-        args.AddRange(Http.YtdlpProxyArguments());
+        args.AddRange(Http.YtdlpNetworkArguments());
         return args;
     }
 

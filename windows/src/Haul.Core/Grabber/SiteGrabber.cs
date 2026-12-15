@@ -57,6 +57,7 @@ public sealed class SiteGrabber
     readonly Dictionary<string, DateTime> _nextRequest = new(StringComparer.OrdinalIgnoreCase);
     readonly ConcurrentQueue<string> _notes = new();
     readonly string _startSite;
+    readonly string _startOrigin;
     readonly string _startFolder;
     int _pagesRead, _pagesWaiting, _filesFound, _blocked;
 
@@ -74,6 +75,7 @@ public sealed class SiteGrabber
         };
         _newClient = newClient ?? (() => Http.CreateClient(_o.RequestTimeout));
         _startSite = Site(options.StartUrl);
+        _startOrigin = Origin(options.StartUrl);
         string path = options.StartUrl.AbsolutePath;
         _startFolder = path[..(path.LastIndexOf('/') + 1)];
     }
@@ -299,7 +301,10 @@ public sealed class SiteGrabber
         return _o.Scope != GrabberScope.SameFolder || url.AbsolutePath.StartsWith(_startFolder, StringComparison.Ordinal);
     }
 
-    /// <summary>"www.example.com" and "example.com" are one site.</summary>
+    /// <summary>"https://example.com:8443" — scheme, host and port, as browsers scope cookies by.</summary>
+    public static string Origin(Uri url) => url.GetLeftPart(UriPartial.Authority).ToLowerInvariant();
+
+    /// <summary>"www.example.com" and "example.com" are one site (for which pages to visit; not for cookies).</summary>
     static string Site(Uri url)
     {
         string host = url.Host.ToLowerInvariant().TrimEnd('.');
@@ -483,8 +488,9 @@ public sealed class SiteGrabber
         var h = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         if (!string.IsNullOrEmpty(_o.UserAgent)) h["User-Agent"] = _o.UserAgent;
         if (referrer is not null) h["Referer"] = referrer.AbsoluteUri;
-        // Cookies belong to the start page's site only; never send them to other servers.
-        if (!string.IsNullOrEmpty(_o.Cookies) && Site(url) == _startSite) h["Cookie"] = _o.Cookies;
+        // Cookies belong to the start page's origin only (same scheme, host and port): never to other servers,
+        // and never from an https page to plain http on the same host.
+        if (!string.IsNullOrEmpty(_o.Cookies) && Origin(url) == _startOrigin) h["Cookie"] = _o.Cookies;
         return h;
     }
 

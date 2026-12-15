@@ -102,6 +102,26 @@ public class BatchTests
     }
 
     [Fact]
+    public void HugeNumbersGiveAClearErrorNotACrash()
+    {
+        foreach (var p in new[] { "https://x.test/[-9223372036854775808-0]", "https://x.test/[0-9223372036854775807]",
+                                  "https://x.test/[-999999999999999999999-1]", "https://x.test/[1-1234567890123456789]" })
+        {
+            var r = Batch.Expand(p);
+            Assert.Contains("too big", r.Error);
+            Assert.Empty(r.Urls);
+        }
+        Assert.NotNull(Batch.ExpandWildcard("https://x.test/*", "-9223372036854775808", "0").Error);
+        // 18 digits is fine and counts correctly.
+        var big = Batch.Expand("https://x.test/[-999999999999999999-999999999999999999]");
+        Assert.Null(big.Error);
+        Assert.Equal(1_999_999_999_999_999_999, big.Total);
+        Assert.True(big.TooMany);
+        Assert.Equal("https://x.test/-999999999999999999", big.Urls[0]);
+        Assert.Equal(long.MaxValue, Batch.Count("https://x.test/[1-999999999999999999][1-999999999999999999]").Total);
+    }
+
+    [Fact]
     public void WildcardFormLikeIdm()
     {
         var r = Batch.ExpandWildcard("https://x.test/img*.jpg", "1", "3", zeroPad: 3);
@@ -256,7 +276,7 @@ public class BatchTestsLinkLists
     {
         using var f = new AppFixture(s => s.Queues.Add(new QueueSettings { Id = "q-night", Name = "Night" }));
         f.Add("https://x.test/already.zip");
-        string saved = Path.Combine(f.Root, "Saved");
+        string saved = Path.Combine(f.Downloads, "Saved");   // inside the download folder: used without asking
         var links = new List<LinkEntry>
         {
             new() { Url = "https://x.test/already.zip" },
@@ -265,7 +285,7 @@ public class BatchTestsLinkLists
             new() { Url = "https://x.test/c.zip", Queue = "Weekend" },
             new() { Url = "not a link" },
         };
-        var result = LinkLists.AddToStore(f.Store, links, new LinkAddOptions { QueueId = QueueSettings.MainId, Start = false });
+        var result = LinkLists.AddToStore(f.Store, links, new LinkAddOptions { QueueId = QueueSettings.MainId, Start = false, UseSavedFolders = true });
         Assert.Equal(3, result.Added);
         Assert.Equal(1, result.SkippedExisting);
         Assert.Equal(1, result.Invalid);
@@ -288,6 +308,64 @@ public class BatchTestsLinkLists
             new LinkAddOptions { CreateMissingQueues = true });
         var weekend = f.Settings.Current.Queues.Single(q => q.Name == "Weekend");
         Assert.Equal(weekend.Id, r2.Items.Single().QueueId);
+    }
+
+    [Fact]
+    public void SavedFoldersFromAListAreCheckedWithoutTouchingTheNetwork()
+    {
+        using var f = new AppFixture();
+        string outside = Path.Combine(f.Root, "Elsewhere");   // exists, but not a download folder
+        Directory.CreateDirectory(outside);
+        string inside = Path.Combine(f.Downloads, "Sub");
+        var settings = f.Settings.Current;
+        string[] refused =
+        [
+            @"\\attacker\share\x", "//attacker/share", @"\\?\C:\x", @"\\.\pipe\x", "relative\\x", "Downloads",
+            Path.Combine(f.Downloads, "..", "..", "x"), "/Users/me/AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup",
+            @"C:\Users\me\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup",
+        ];
+        foreach (var bad in refused) Assert.Null(LinkLists.SavedFolder(bad, settings, [bad]));
+        Assert.Equal(inside, LinkLists.SavedFolder(inside, settings, []));
+        Assert.Null(LinkLists.SavedFolder(outside, settings, []));                 // outside: only when confirmed
+        Assert.Equal(outside, LinkLists.SavedFolder(outside, settings, [outside]));
+
+        var links = new[]
+        {
+            new LinkEntry { Url = "https://x.test/1", Folder = outside },
+            new LinkEntry { Url = "https://x.test/2", Folder = inside },
+            new LinkEntry { Url = "https://x.test/3", Folder = @"\\attacker\share" },
+            new LinkEntry { Url = "https://x.test/4", Folder = Path.Combine(f.Root, "does-not-exist") },
+        };
+        Assert.Equal([outside], LinkLists.FoldersNeedingConfirmation(links, settings));
+
+        // Off by default: a shared list doesn't choose folders unless asked to.
+        var plain = LinkLists.AddToStore(f.Store, links, new LinkAddOptions());
+        Assert.All(plain.Items, i => Assert.Equal(f.Downloads, i.Folder));
+        using var g = new AppFixture();
+        var used = LinkLists.AddToStore(g.Store, links, new LinkAddOptions { UseSavedFolders = true });
+        Assert.Equal([g.Downloads, g.Downloads, g.Downloads, g.Downloads], used.Items.Select(i => i.Folder));   // g's own download folder differs
+        using var h = new AppFixture();
+        string hInside = Path.Combine(h.Downloads, "Sub");
+        var confirmed = LinkLists.AddToStore(h.Store,
+            [new LinkEntry { Url = "https://x.test/1", Folder = outside }, new LinkEntry { Url = "https://x.test/2", Folder = hInside }],
+            new LinkAddOptions { UseSavedFolders = true, ConfirmedFolders = [outside] });
+        Assert.Equal([outside, hInside], confirmed.Items.Select(i => i.Folder));
+    }
+
+    [Fact]
+    public void ExportsNeverContainPasswords()
+    {
+        using var f = new AppFixture();
+        f.Add("https://user:s3cret@x.test/a.zip", b => b.Start = false);
+        var entries = LinkLists.FromItems(f.Store.Items, f.Settings.Current);
+        Assert.Equal("https://x.test/a.zip", entries[0].Url);
+        var raw = new[] { new LinkEntry { Url = "ftp://me:pa55@x.test/b.iso", Referrer = "https://u:pw2@x.test/page" } };
+        foreach (var text in new[] { LinkLists.ToJson(raw), LinkLists.ToText(raw, true), LinkLists.ToEf2(raw) })
+        {
+            Assert.DoesNotContain("pa55", text);
+            Assert.DoesNotContain("pw2", text);
+            Assert.Contains("ftp://x.test/b.iso", text);
+        }
     }
 
     [Fact]

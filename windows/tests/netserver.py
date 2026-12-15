@@ -12,7 +12,9 @@ usage: netserver.py DIR --port N [--per-conn 1M] [--first-byte-delay 0.6]
   (1 = all; 3 = the probe's and the first download connection answer at once, later ones lag).
 - --auth: files need HTTP Basic or Digest (MD5, qop=auth) login; only paths under --protect (default /) do.
 - /r/NAME answers 302 to BASEURL/NAME when --redirect-to is given ("self": /NAME on this server).
-- --log: one line per request: "<method> <path> auth=<yes|no>" (never the password).
+- --etag: strong (default, changes with the modification time), weak (W/"size"), or none.
+- --log: one line per request: "<method> <path> cookie=<Cookie or -> range=<Range or -> ua=<User-Agent>
+  auth=<yes|no>" (never the password).
 """
 import argparse
 import base64
@@ -39,6 +41,7 @@ ap.add_argument("--password", default="")
 ap.add_argument("--protect", default="/")
 ap.add_argument("--realm", default="haul-test")
 ap.add_argument("--redirect-to")
+ap.add_argument("--etag", choices=["strong", "weak", "none"], default="strong")
 ap.add_argument("--log")
 args = ap.parse_args()
 
@@ -151,7 +154,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 time.sleep(args.first_byte_delay)
         self.first = False
         path = urllib.parse.unquote(urllib.parse.urlsplit(self.path).path)
-        log(f"{self.command} {path} auth={'yes' if self.headers.get('Authorization') else 'no'}")
+        log(f"{self.command} {path} cookie={self.headers.get('Cookie') or '-'} range={self.headers.get('Range') or '-'} "
+            f"ua={(self.headers.get('User-Agent') or '-').replace(' ', '_')} auth={'yes' if self.headers.get('Authorization') else 'no'}")
 
         if args.redirect_to and path.startswith("/r/"):
             self.send_response(302)
@@ -174,7 +178,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         size = os.path.getsize(full)
         mtime = os.path.getmtime(full)
-        etag = f'"{int(mtime)}-{size}"'
+        etag = {"strong": f'"{int(mtime)}-{size}"', "weak": f'W/"{size}"', "none": None}[args.etag]
         start, end = 0, size - 1
         status = 200
         rng = self.headers.get("Range")
@@ -192,7 +196,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "application/octet-stream")
         self.send_header("Accept-Ranges", "bytes")
-        self.send_header("ETag", etag)
+        if etag:
+            self.send_header("ETag", etag)
         self.send_header("Last-Modified", email.utils.formatdate(mtime, usegmt=True))
         length = max(0, end - start + 1)
         self.send_header("Content-Length", str(length))

@@ -121,7 +121,7 @@ catch (HaulException e) when (e.Kind == HaulErrorKind.Paused)
 }
 catch (Exception e) when (e is HaulException or CliError)
 {
-    throw Die((lastLineLength > 0 ? "\n" : "") + "error: " + e.Message);
+    throw Die((lastLineLength > 0 ? "\n" : "") + "error: " + Haul.Core.App.LinkCredentials.Redact(e.Message));
 }
 
 // Downloads one link the normal way: video pages through yt-dlp, everything else with our engine.
@@ -247,7 +247,7 @@ async Task<int> RunBridge()
 async Task FromBrowserAsync(BridgeAddRequest add)
 {
     var link = new Uri(add.Url);
-    Say($"added {link.AbsoluteUri}" + (add.Filename is { } f ? $" as {f}" : "") + (add.Direct ? " (direct)" : ""));
+    Say($"added {WithoutPassword(link)}" + (add.Filename is { } f ? $" as {f}" : "") + (add.Direct ? " (direct)" : ""));
     var settings = new SegmentedDownload.Options
     {
         Connections = options.Connections,
@@ -265,11 +265,11 @@ async Task FromBrowserAsync(BridgeAddRequest add)
     }
     catch (HaulException e) when (e.Kind == HaulErrorKind.Paused)
     {
-        Say($"paused {link.AbsoluteUri}");
+        Say($"paused {WithoutPassword(link)}");
     }
     catch (Exception e)
     {
-        Say($"failed {link.AbsoluteUri}: {e.Message}");
+        Say($"failed {WithoutPassword(link)}: {Haul.Core.App.LinkCredentials.Redact(e.Message)}");
     }
 }
 

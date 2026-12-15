@@ -63,9 +63,11 @@ The signed `.xpi` lands in `dist/firefox-signed/`.
 
 ## Things that behave differently in Firefox
 
-- **Alt-click**: Chrome and Edge download an Alt-clicked link themselves; Firefox normally ignores Alt-click. In
-  Firefox the extension therefore asks Firefox to download the Alt-clicked link (an extension-made download, which
-  Haul never takes over). Holding Alt while a page starts a download works the same in both.
+- **Alt-click** (the default "let the browser download" key): Chrome and Edge download an Alt-clicked link
+  themselves; Firefox normally ignores Alt-click. In Firefox the extension therefore asks Firefox to download the
+  Alt-clicked link (an extension-made download, which Haul never takes over; Firefox's own "ask where to save"
+  setting still applies). Only real clicks count: a page script can't fake one. Shift as the key, and Ctrl/⌘-click
+  ("Haul takes it anyway"), work the same in both browsers.
 - **Private windows**: Firefox runs add-ons in private windows only if allowed (*Add-ons › Haul › Run in Private
   Windows*). Even then Haul leaves private downloads to Firefox unless *Downloads in private windows* is unticked in
   the Haul popup.

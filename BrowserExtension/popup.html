@@ -8,7 +8,8 @@
   body.page { width: auto; max-width: 420px; margin: 20px auto; }
   @media (prefers-color-scheme: dark) {
     body { background: #232325; color: #f2f2f2; }
-    input[type=text], input[type=number], textarea { background: #333; color: #eee; border-color: #555; }
+    select { font: inherit; }
+  input[type=text], input[type=number], textarea { background: #333; color: #eee; border-color: #555; }
     button { background: #3a3a3c; color: #f2f2f2; border-color: #555; }
   }
   h1 { font-size: 15px; margin: 0 0 10px; display: flex; align-items: center; gap: 8px; }
@@ -18,6 +19,7 @@
   .dot.ok { background: #34c759; } .dot.bad { background: #ff3b30; }
   label { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 8px 0; }
   input[type=text] { width: 130px; } input[type=number] { width: 60px; }
+  select { font: inherit; }
   input[type=text], input[type=number], textarea { padding: 3px 5px; border: 1px solid #ccc; border-radius: 5px; font: inherit; }
   textarea { width: 100%; box-sizing: border-box; height: 64px; resize: vertical; }
   button { width: 100%; margin: 3px 0; padding: 5px 8px; border: 1px solid #ccc; border-radius: 6px; background: #f5f5f7; font: inherit; cursor: pointer; text-align: left; }
@@ -43,10 +45,16 @@
   <label>Files smaller than (MB) <input id="minSizeMB" type="number" min="0" step="1"></label>
   <label>These file types <input id="skipExtensions" type="text" placeholder="e.g. jpg, png"></label>
   <label>Downloads in private windows <input id="leavePrivate" type="checkbox"></label>
+  <h2>Keys (hold while clicking a link)</h2>
+  <label>Let the browser download <select id="bypassKey"><option value="alt">Alt</option><option value="shift">Shift</option><option value="none">None</option></select></label>
+  <label>Haul downloads it anyway <select id="forceKey"><option value="ctrl" id="forceCtrl">Ctrl</option><option value="none">None</option></select></label>
+
+  <h2>Leave to the browser: sites</h2>
   <label for="siteExceptions">Downloads on these sites (one per line)</label>
   <textarea id="siteExceptions" placeholder="example.com&#10;*.example.org" spellcheck="false"></textarea>
 
-  <div class="hint">Hold <b>Alt</b> (<b>Option</b> on a Mac) while clicking a link to let the browser download it.
+  <div class="hint">Hold <b>Alt</b> (<b>Option</b> on a Mac) while clicking a link to let the browser download it,
+    or <b>Ctrl</b> (<b>⌘</b> on a Mac) to have Haul take it even if a rule above would leave it to the browser.
     Hover over a video to get a Download button. Right-click a link for “Download with Haul”, or select part of
     a page and right-click for “Download all links”. If Haul is closed, your browser downloads as usual.</div>
   <script src="rules.js"></script>

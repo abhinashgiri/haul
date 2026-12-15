@@ -52,8 +52,9 @@
                    TextChanged="Input_Changed" />
           <TextBlock x:Name="ListHint" Foreground="{DynamicResource SubtleFg}" FontSize="12" Margin="0,4,0,0" TextWrapping="Wrap"
                      Text="Paste links (one per line; lines starting with # are skipped), any text with links in it, or a web page's HTML. Or open a list file." />
-          <CheckBox x:Name="UseSavedBox" Margin="0,6,0,0" IsChecked="True" Checked="Input_Changed" Unchecked="Input_Changed"
-                    Content="Use the name, folder and queue saved with each link (Haul lists and IDM files)" />
+          <CheckBox x:Name="UseSavedBox" Margin="0,6,0,0" IsChecked="False" Checked="Input_Changed" Unchecked="Input_Changed"
+                    Content="Use the folder and queue saved with each link (Haul lists)"
+                    ToolTip="Folders inside your download folders are used as they are; Haul asks before using any other folder. Network folders are never used." />
         </StackPanel>
       </TabItem>
     </TabControl>
@@ -63,6 +64,12 @@
       <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
         <Button Content="Select all" Padding="8,2" Click="SelectAll_Click" />
         <Button Content="Select none" Padding="8,2" Margin="6,0,0,0" Click="SelectNone_Click" />
+      </StackPanel>
+      <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Margin="0,0,0,6">
+        <TextBlock Text="Show" VerticalAlignment="Center" Margin="0,0,6,0" />
+        <ComboBox x:Name="TypeFilterBox" Width="150" SelectionChanged="Filter_Changed" />
+        <TextBox x:Name="FilterTextBox" Width="200" Margin="8,0,0,0" TextChanged="Filter_Changed"
+                 ToolTip="Only links containing one of these words or extensions, e.g. zip, pdf or /downloads/" />
       </StackPanel>
       <TextBlock x:Name="PreviewText" TextWrapping="Wrap" VerticalAlignment="Center" />
     </DockPanel>

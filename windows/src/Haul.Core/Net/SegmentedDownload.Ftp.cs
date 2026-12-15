@@ -27,7 +27,7 @@ public sealed partial class SegmentedDownload
             if (session is null || session.Broken)
             {
                 session?.Dispose();
-                session = await FtpSession.OpenAsync(target, Settings.Timeout, timeout.Token).ConfigureAwait(false);
+                session = await FtpSession.OpenAsync(target, Settings.Timeout, timeout.Token, Settings.Credential).ConfigureAwait(false);
                 lock (_lock)
                 {
                     if (_finished || w.Retired) { session.Dispose(); return new(FetchResult.Stopped); }

@@ -118,6 +118,10 @@ public sealed class DownloadItem
     public SyncInfo? Sync { get; set; }
     /// <summary>Set while a new version is downloading to replace the existing file (atomically, when complete).</summary>
     public ReplaceMode? Replace { get; set; }
+    /// <summary>Automatic tries used since the last success or user action (see <see cref="QueueSettings.RetryCount"/>).</summary>
+    public int RetryCount { get; set; }
+    /// <summary>A failed download that will be tried again by itself at this time; null = not waiting to retry.</summary>
+    public DateTimeOffset? RetryAt { get; set; }
 
     /// <summary>Per-connection progress for the segment bar; kept after pausing so the bar still shows what's done.</summary>
     public List<SegmentSnapshot>? Segments { get; set; }
@@ -134,6 +138,12 @@ public sealed class DownloadItem
     [JsonIgnore] public string DisplayName => SavedPath is { } p ? Path.GetFileName(p) : FileName ?? Title;
     [JsonIgnore] public bool IsActive => State == DownloadState.Running;
     [JsonIgnore] public bool KeepsInSync => Sync is { Enabled: true };
+    [JsonIgnore] public bool WaitingToRetry => State == DownloadState.Failed && RetryAt is not null;
+
+    /// <summary>"Retrying in 25 s (2/5)" while waiting to retry, else null.</summary>
+    public string? RetryText(DateTimeOffset now, int maxTries) =>
+        RetryAt is not { } at || State != DownloadState.Failed ? null
+        : $"Retrying in {RetryPolicy.Wait(at - now)} ({RetryCount}/{Math.Max(maxTries, RetryCount)})";
     /// <summary>Full path of the file: where it was saved, or where it will be.</summary>
     [JsonIgnore] public string TargetPath => SavedPath ?? Path.Combine(Folder, FileName ?? Title);
     [JsonIgnore] public string? Host => Uri.TryCreate(Url, UriKind.Absolute, out var u) ? u.Host.ToLowerInvariant() : null;

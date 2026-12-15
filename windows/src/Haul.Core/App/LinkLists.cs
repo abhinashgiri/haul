@@ -45,8 +45,14 @@ public sealed record LinkAddOptions
     public string? QueueId { get; init; }
     /// <summary>Category for links that name none. Null = by file type.</summary>
     public string? Category { get; init; }
-    /// <summary>Use the folder saved with each link when it exists on this PC (or its drive does).</summary>
-    public bool UseSavedFolders { get; init; } = true;
+    /// <summary>
+    /// Use the folder saved with each link — only when it is inside Haul's download folder or a category folder,
+    /// or listed in <see cref="ConfirmedFolders"/> (the user agreed to it). Off by default: a shared list must not
+    /// choose where files land.
+    /// </summary>
+    public bool UseSavedFolders { get; init; }
+    /// <summary>Folders outside the download folders that the user explicitly accepted (see <see cref="LinkLists.FoldersNeedingConfirmation"/>).</summary>
+    public IReadOnlyCollection<string> ConfirmedFolders { get; init; } = [];
     /// <summary>Use the queue named with each link when this PC has a queue of that name.</summary>
     public bool UseSavedQueues { get; init; } = true;
     /// <summary>Create queues named in the list that this PC doesn't have yet.</summary>
@@ -257,7 +263,7 @@ public static partial class LinkLists
     }
 
     public static string ToJson(IEnumerable<LinkEntry> links, DateTimeOffset? exported = null) =>
-        JsonSerializer.Serialize(new JsonFile { Exported = exported ?? DateTimeOffset.Now, Links = links.ToList() }, JsonOptions);
+        JsonSerializer.Serialize(new JsonFile { Exported = exported ?? DateTimeOffset.Now, Links = links.Select(ForExport).ToList() }, JsonOptions);
 
     // MARK: IDM .ef2
 
@@ -328,7 +334,7 @@ public static partial class LinkLists
     public static string ToEf2(IEnumerable<LinkEntry> links)
     {
         var sb = new StringBuilder();
-        foreach (var l in links)
+        foreach (var l in links.Select(ForExport))
         {
             sb.Append("<\r\n").Append(OneLine(l.Url)).Append("\r\n");
             if (Blank(l.Referrer) is { } r) sb.Append("referer: ").Append(OneLine(r)).Append("\r\n");
@@ -345,7 +351,7 @@ public static partial class LinkLists
     public static string ToText(IEnumerable<LinkEntry> links, bool withDetails = false)
     {
         var sb = new StringBuilder();
-        foreach (var l in links)
+        foreach (var l in links.Select(ForExport))
         {
             sb.Append(OneLine(l.Url));
             if (withDetails && (Blank(l.FileName) is not null || Blank(l.Folder) is not null))
@@ -368,12 +374,12 @@ public static partial class LinkLists
     public static List<LinkEntry> FromItems(IEnumerable<DownloadItem> items, AppSettings settings) =>
         items.Select(i => new LinkEntry
         {
-            Url = i.Url,
+            Url = WithoutUserInfo(i.Url),
             FileName = i.Kind == DownloadKind.File ? i.FileName : null,
             Folder = string.IsNullOrEmpty(i.Folder) ? null : i.Folder,
             Queue = settings.Queue(i.QueueId)?.Name,
             Category = i.Category,
-            Referrer = i.Referrer,
+            Referrer = i.Referrer is null ? null : WithoutUserInfo(i.Referrer),
             UserAgent = i.UserAgent,
             Size = i.Size,
             Kind = i.Kind == DownloadKind.Video ? "video" : null,
@@ -415,7 +421,7 @@ public static partial class LinkLists
             if (!existing.Add(url.AbsoluteUri)) { skipped++; continue; }
             string? queue = options.QueueId;
             if (options.UseSavedQueues && Blank(l.Queue) is { } qn && QueueByName(current, qn) is { } q) queue = q.Id;
-            string? folder = options.UseSavedFolders && UsableFolder(l.Folder) is { } f ? f : options.Folder;
+            string? folder = options.UseSavedFolders && SavedFolder(l.Folder, current, options.ConfirmedFolders) is { } f ? f : options.Folder;
             string? category = Blank(l.Category) is { } c && current.Category(c) is not null ? c : options.Category;
             bool video = string.Equals(l.Kind, "video", StringComparison.OrdinalIgnoreCase);
             try
@@ -446,19 +452,95 @@ public static partial class LinkLists
         s.Queues.FirstOrDefault(q => string.Equals(q.Name, nameOrId.Trim(), StringComparison.OrdinalIgnoreCase))
         ?? s.Queues.FirstOrDefault(q => q.Id == nameOrId.Trim());
 
-    /// <summary>The folder, if it's a full path whose drive exists here (it is created when the download starts).</summary>
-    internal static string? UsableFolder(string? folder)
+    /// <summary>
+    /// A folder from a list as a clean full local path, or null when it must not be used. Checked as text only — the
+    /// disk (or network) is never touched here, so a <c>\\server\share</c> in a shared list can't make Windows
+    /// connect to it (and send the user's login hash). Refused: UNC and device paths (<c>\\…</c>, <c>\\?\</c>,
+    /// <c>\\.\</c>), relative paths, paths without a drive letter (Windows), "..", alternate data streams, and
+    /// Startup folders.
+    /// </summary>
+    internal static string? CleanFolder(string? folder)
     {
         if (Blank(folder) is not { } f) return null;
-        try
+        if (f.Any(char.IsControl) || f.IndexOfAny(Path.GetInvalidPathChars()) >= 0) return null;
+        if (f.StartsWith(@"\\", StringComparison.Ordinal) || f.StartsWith("//", StringComparison.Ordinal) ||
+            f.StartsWith(@"\??\", StringComparison.Ordinal) || f.StartsWith(@"\/", StringComparison.Ordinal) || f.StartsWith(@"/\", StringComparison.Ordinal))
+            return null;
+        if (OperatingSystem.IsWindows())
         {
-            if (!Path.IsPathFullyQualified(f)) return null;
-            if (f.IndexOfAny(Path.GetInvalidPathChars()) >= 0) return null;
-            string? root = Path.GetPathRoot(f);
-            return root is not null && Directory.Exists(root) ? f : null;
+            if (f.Length < 3 || !char.IsAsciiLetter(f[0]) || f[1] != ':' || f[2] is not ('\\' or '/')) return null;
+            if (f.IndexOf(':', 2) >= 0) return null;   // C:\x\file:stream
         }
-        catch (Exception) { return null; }
+        else if (!f.StartsWith('/')) return null;
+        if (f.Split('\\', '/').Any(part => part == "..")) return null;
+        string full;
+        try { full = Path.GetFullPath(f); } catch (Exception) { return null; }
+        full = full.Length > 3 ? full.TrimEnd('\\', '/') : full;
+        string normal = full.Replace('\\', '/');
+        if (normal.Contains("/Start Menu/Programs/Startup", StringComparison.OrdinalIgnoreCase) ||
+            normal.Contains("/Startup/", StringComparison.OrdinalIgnoreCase) && normal.Contains("/Start Menu/", StringComparison.OrdinalIgnoreCase))
+            return null;
+        return full;
     }
+
+    /// <summary>Haul's download folder and every category folder: saved folders inside these are used without asking.</summary>
+    static List<string> SafeRoots(AppSettings s)
+    {
+        var roots = new List<string>();
+        void Add(string? path) { if (CleanFolder(path) is { } p) roots.Add(p); }
+        Add(s.DownloadFolder);
+        foreach (var c in s.Categories)
+        {
+            Add(c.Folder);
+            Add(Path.Combine(s.DownloadFolder, c.Name));
+        }
+        return roots;
+    }
+
+    static bool IsInside(string path, string root)
+    {
+        string p = path.Replace('\\', '/').TrimEnd('/') + "/";
+        string r = root.Replace('\\', '/').TrimEnd('/') + "/";
+        return p.StartsWith(r, StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>The saved folder to use for a link, or null (then the chosen/default folder is used).</summary>
+    internal static string? SavedFolder(string? folder, AppSettings settings, IReadOnlyCollection<string> confirmed)
+    {
+        if (CleanFolder(folder) is not { } f) return null;
+        if (SafeRoots(settings).Any(root => IsInside(f, root))) return f;
+        return confirmed.Any(c => CleanFolder(c) is { } cc && string.Equals(cc, f, StringComparison.OrdinalIgnoreCase)) ? f : null;
+    }
+
+    /// <summary>
+    /// Folders named in the list that are outside Haul's download folders but are existing local folders: the UI
+    /// lists them and asks before using them (pass the accepted ones as <see cref="LinkAddOptions.ConfirmedFolders"/>).
+    /// Only paths that passed the text checks are looked up on disk, so no network path is ever touched.
+    /// </summary>
+    public static IReadOnlyList<string> FoldersNeedingConfirmation(IEnumerable<LinkEntry> links, AppSettings settings)
+    {
+        var roots = SafeRoots(settings);
+        var result = new List<string>();
+        foreach (var f in links.Select(l => CleanFolder(l.Folder)).OfType<string>().Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            if (roots.Any(r => IsInside(f, r))) continue;
+            try { if (Directory.Exists(f)) result.Add(f); } catch (Exception) { }
+        }
+        return result;
+    }
+
+    /// <summary>The link without "user:password@" (exports never carry passwords).</summary>
+    internal static string WithoutUserInfo(string url) =>
+        Uri.TryCreate(url, UriKind.Absolute, out var u) && u.UserInfo.Length > 0
+            ? u.GetComponents(UriComponents.AbsoluteUri & ~UriComponents.UserInfo, UriFormat.UriEscaped)
+            : url;
+
+    static LinkEntry ForExport(LinkEntry e) => e with
+    {
+        Url = WithoutUserInfo(e.Url),
+        Referrer = e.Referrer is null ? null : WithoutUserInfo(e.Referrer),
+        Cookies = null,
+    };
 
     static string? Blank(string? s) => string.IsNullOrWhiteSpace(s) ? null : s.Trim();
     static string OneLine(string s) => s.Replace("\r", " ").Replace("\n", " ").Trim();

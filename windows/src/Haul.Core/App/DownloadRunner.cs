@@ -12,6 +12,8 @@ public sealed class DownloadJob
     public required ConnectionGate Gate { get; init; }
     /// <summary>Connections remembered for a host (HostMemory), or null.</summary>
     public required Func<Uri, int?> RememberedConnections { get; init; }
+    /// <summary>The download's own login (typed into its link as user:password@, kept in the secret store), or null.</summary>
+    public System.Net.NetworkCredential? Credential { get; init; }
     /// <summary>Progress and discoveries (video title, quality…). Safe to call from any thread, as often as wanted.</summary>
     public required Action<RunnerUpdate> Report { get; init; }
 }
@@ -79,6 +81,7 @@ public sealed class EngineRunner : IDownloadRunner
             ConnectionGate = job.Gate,
             ResumeKey = item.ResumeKey,
             StartConnections = job.RememberedConnections(url),
+            Credential = job.Credential,
         };
         foreach (var (k, v) in item.RequestHeaders()) options.Headers[k] = v;
         string name = item.FileName ?? FileNames.Sanitize(url.Segments.LastOrDefault() ?? "download");
@@ -194,10 +197,11 @@ public interface ISystemActions
     void KeepAwake(bool on);
 
     /// <summary>
-    /// Everything finished and Settings say to sleep / hibernate / shut down / close Haul. Never called with
-    /// <see cref="WhenDoneAction.Nothing"/>. The UI may show a short countdown the user can cancel.
+    /// A queue finished and its "when done" says to sleep / hibernate / shut down / close Haul / run a program. Never
+    /// called with <see cref="WhenDoneAction.Nothing"/>, nor when the user stopped the queue. The UI may show a short
+    /// countdown the user can cancel.
     /// </summary>
-    void PerformWhenDone(WhenDoneAction action);
+    void PerformWhenDone(WhenDoneRequest request);
 
     /// <summary>Ask Windows' antivirus to check a finished file (IAttachmentExecute::Save). Fire and forget.</summary>
     void ScanFile(string path, string sourceUrl, string? referrer);
@@ -205,3 +209,6 @@ public interface ISystemActions
     /// <summary>Move a finished file to the Recycle Bin ("Remove and delete file"). Return false if it couldn't.</summary>
     bool RecycleFile(string path);
 }
+
+/// <summary>What a finished queue asks for (see <see cref="ISystemActions.PerformWhenDone"/>).</summary>
+public sealed record WhenDoneRequest(WhenDoneAction Action, string QueueId, string QueueName, string? Program = null, string? Arguments = null);

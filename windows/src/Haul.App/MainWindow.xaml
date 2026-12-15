@@ -21,6 +21,9 @@
         <MenuItem Header="_Import list…" Click="ImportList_Click" />
         <MenuItem Header="_Export list…" Click="ExportList_Click" />
         <MenuItem Header="_Site grabber…" Click="Grabber_Click" />
+        <MenuItem Header="Grabber _projects" x:Name="GrabberProjectsMenu" SubmenuOpened="GrabberProjects_Opened">
+          <MenuItem Header="(none yet)" IsEnabled="False" />
+        </MenuItem>
         <Separator />
         <MenuItem Header="Show _drop box" x:Name="MenuDropBox" Click="DropBox_Click" />
         <MenuItem Header="Set up _browser extension…" Click="Extension_Click" />
@@ -190,12 +193,14 @@
         <ListView.ContextMenu>
           <ContextMenu>
             <MenuItem x:Name="MenuOpen" Header="Open" Click="Open_Click" FontWeight="SemiBold" InputGestureText="Enter" />
+            <MenuItem x:Name="MenuOpenWith" Header="Open with…" Click="OpenWith_Click" />
             <MenuItem x:Name="MenuOpenFolder" Header="Open folder" Click="OpenFolder_Click" />
             <Separator />
             <MenuItem x:Name="MenuResume" Header="Resume" Click="Resume_Click" />
             <MenuItem x:Name="MenuPause" Header="Pause" Click="Pause_Click" />
             <MenuItem x:Name="MenuStartNow" Header="Start now (skip the queue)" Click="StartNow_Click" />
             <MenuItem x:Name="MenuRedownload" Header="Redownload" Click="Redownload_Click" />
+            <MenuItem x:Name="MenuZipPreview" Header="Preview contents…" Click="ZipPreview_Click" ToolTip="See the files inside this ZIP on the server" />
             <MenuItem x:Name="MenuRefresh" Header="Refresh download address…" Click="Refresh_Click" />
             <MenuItem Header="Copy link" Click="CopyLink_Click" />
             <Separator />

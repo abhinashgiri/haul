@@ -61,16 +61,21 @@ public sealed class DownloadRow : INotifyPropertyChanged
             DownloadPhase.Converting => "Converting…",
             _ => Item.Connections > 1 ? $"Downloading ({Item.Connections} connections)" : "Downloading",
         },
+        DownloadState.Queued when Item.Note is { } note => note,   // e.g. "Quota reached, resumes at 14:32"
         DownloadState.Queued when Item.Replace == ReplaceMode.SyncUpdate => "New version found · waiting",
+        DownloadState.Queued when Item.RetryCount > 0 => $"Waiting (try {Item.RetryCount + 1})",
         DownloadState.Queued => "Waiting",
         DownloadState.Paused => "Paused",
         DownloadState.Done when Item.Sync is { Enabled: true, LastResult: { } result } => result,
         DownloadState.Done when Item.KeepsInSync => "Finished · kept up to date",
         DownloadState.Done => "Finished",
+        DownloadState.Failed when Item.WaitingToRetry => Item.RetryText(DateTimeOffset.UtcNow, MaxTries) + " · " + (Item.Error ?? "failed"),
         DownloadState.Failed => "Failed: " + (Item.Error ?? "unknown error"),
         DownloadState.Scheduled => "Waiting for its queue",
         _ => "",
     };
+
+    int MaxTries => (App.Current.Settings.Current.Queue(Item.QueueId) ?? App.Current.Settings.Current.MainQueue).RetryCount;
 
     public string ToolTip => $"{Item.Url}\n{Item.Folder}" + (Item.QualityLabel is { } q ? $"\nQuality: {q}" : "")
         + (Item.Description is { } d ? $"\n{d}" : "")

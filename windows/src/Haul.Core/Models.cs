@@ -17,8 +17,12 @@ public sealed record RemoteInfo
     public string? MimeType { get; init; }
 
     /// <summary>A validator safe to send in If-Range (weak ETags are not allowed there).</summary>
-    internal string? IfRangeValidator =>
-        ETag is { } tag && !tag.StartsWith("W/", StringComparison.Ordinal) ? tag : LastModified;
+    internal string? IfRangeValidator => StrongETag ?? LastModified;
+
+    /// <summary>The ETag if it is a strong one, else null.</summary>
+    internal string? StrongETag => Strong(ETag);
+
+    internal static string? Strong(string? etag) => etag is { Length: > 0 } tag && !tag.StartsWith("W/", StringComparison.Ordinal) ? tag : null;
 }
 
 /// <summary>A byte range of the file and how much of it has arrived. Same JSON as the Mac app.</summary>

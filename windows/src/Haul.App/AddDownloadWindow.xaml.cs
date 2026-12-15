@@ -76,7 +76,9 @@ public partial class AddDownloadWindow : Window
         foreach (var (label, minutes) in SyncSettings.IntervalChoices) SyncIntervalBox.Items.Add(new Choice(label, minutes));
         SyncIntervalBox.SelectedIndex = 0;
 
+        foreach (string recent in s.RecentFolders) FolderBox.Items.Add(recent);
         SetFolder(s.DownloadFolder);
+        if (pending?.Folder is { Length: > 0 } given) { SetFolder(given); _folderTouched = true; }   // command line /p
         if (pending?.Reason is { Length: > 0 } reason) { ReasonText.Text = reason; ReasonText.Visibility = Visibility.Visible; }
 
         string? url = pending?.Url.AbsoluteUri;
@@ -153,7 +155,7 @@ public partial class AddDownloadWindow : Window
 
             var info = _pending?.Probed is { } probed && probed.OriginalUrl == url
                 ? probed
-                : await Prober.ProbeAsync(url, Headers(), cancellationToken: cts.Token);
+                : await Prober.ProbeAsync(LinkCredentials.Strip(url, out var login), Headers(), null, login, cts.Token);
             if (cts.IsCancellationRequested) return;
             if (string.Equals(info.MimeType, "text/html", StringComparison.OrdinalIgnoreCase))
             {
@@ -197,7 +199,7 @@ public partial class AddDownloadWindow : Window
         QualityHint.Text = o.Kind == QualityKind.Video && !o.PlaysInBuiltInPlayer
             ? "Best played in VLC: Windows' own player may need Microsoft's free AV1/VP9 video extensions for this quality."
             : o.EstimatedSize is { } size ? $"About {Format.Bytes(size)}." : "";
-        if (!_folderTouched) SetFolder(_app.Settings.Current.FolderFor(o.Kind == QualityKind.Video ? "Video" : "Music"));
+        if (!_folderTouched) SetFolder(_app.Settings.Current.SuggestedFolder(o.Kind == QualityKind.Video ? "Video" : "Music"));
     }
 
     void ShowFile(RemoteInfo info)
@@ -209,7 +211,8 @@ public partial class AddDownloadWindow : Window
         FileInfoText.Text = info.AcceptsRanges && info.Size is not null
             ? $"{size}  ·  can be split across several connections and resumed"
             : $"{size}  ·  this server sends the file in one piece (can't be split or resumed)";
-        if (!_folderTouched) SetFolder(_app.Settings.Current.FolderFor(_app.Settings.Current.CategoryFor(NameBox.Text).Name));
+        if (!_folderTouched) SetFolder(_app.Settings.Current.SuggestedFolder(_app.Settings.Current.CategoryFor(NameBox.Text, info.FinalUrl.Host).Name));
+        ZipPreviewButton.Visibility = NameBox.Text.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) ? Visibility.Visible : Visibility.Collapsed;
         ShowMode(Mode.File);
     }
 
@@ -259,9 +262,14 @@ public partial class AddDownloadWindow : Window
     {
         if (CategoryBox.SelectedItem is Choice { Value: string name })
         {
-            SetFolder(_app.Settings.Current.FolderFor(name));
+            SetFolder(_app.Settings.Current.SuggestedFolder(name));
             _folderTouched = true; // the chosen category's folder is used as is
         }
+    }
+
+    void ZipPreview_Click(object sender, RoutedEventArgs e)
+    {
+        if (LinkDetection.AsWebLink(UrlBox.Text) is { } url) Extensions.PreviewZip(this, url, Headers(), fileName: NameBox.Text.Trim());
     }
 
     void SelectAll_Click(object sender, RoutedEventArgs e) { foreach (var p in _playlist) p.Selected = true; }
@@ -358,6 +366,16 @@ public partial class AddDownloadWindow : Window
         {
             MessageBox.Show(this, ex.Message, "Haul", MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
+        }
+        // Remember a folder the user chose: offered first next time (recent folders, and per category).
+        if (folder is not null)
+        {
+            string category = ChosenCategory ?? (_mode switch
+            {
+                Mode.File => s.CategoryFor(NameBox.Text.Trim(), url.Host).Name,
+                _ => (QualityBox.SelectedItem as Choice)?.Value is QualityOption { Kind: not QualityKind.Video } ? "Music" : "Video",
+            });
+            _app.Settings.Update(x => x.RememberFolder(category, folder));
         }
         Close();
     }

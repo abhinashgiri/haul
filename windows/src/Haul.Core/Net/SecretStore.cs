@@ -23,6 +23,36 @@ public static class SecretTargets
     public const string Prefix = "Haul:";
     public const string Proxy = Prefix + "proxy";
     public static string Site(string site) => Prefix + SiteLogin.NormalizeSite(site);
+    public static string Download(string downloadId) => Prefix + "download:" + downloadId;
+}
+
+/// <summary>
+/// A login for one download (typed into its link as user:password@), kept in the secret store under
+/// "Haul:download:&lt;id&gt;" instead of in downloads.json. Split it out with <see cref="Http.StripUserInfo"/> and
+/// give it to the engine as <see cref="SegmentedDownload.Options.Credential"/>.
+/// <paramref name="store"/> null = the store Haul is configured with (Windows Credential Manager).
+/// </summary>
+public static class DownloadCredentials
+{
+    public static void Save(string downloadId, System.Net.NetworkCredential credential, ISecretStore? store = null) =>
+        (store ?? NetworkConfig.Current.SecretStore).Write(SecretTargets.Download(downloadId), credential.UserName, credential.Password);
+
+    public static System.Net.NetworkCredential? Load(string downloadId, ISecretStore? store = null)
+    {
+        try
+        {
+            return (store ?? NetworkConfig.Current.SecretStore).Read(SecretTargets.Download(downloadId)) is { } s
+                ? new System.Net.NetworkCredential(s.UserName, s.Secret)
+                : null;
+        }
+        catch (Exception) { return null; }
+    }
+
+    /// <summary>Call when the download is removed from the list.</summary>
+    public static void Delete(string downloadId, ISecretStore? store = null)
+    {
+        try { (store ?? NetworkConfig.Current.SecretStore).Delete(SecretTargets.Download(downloadId)); } catch (Exception) { }
+    }
 }
 
 public static class SecretStores

@@ -15,22 +15,25 @@ public sealed class LoginsWindow : Window
     readonly NetworkSettingsStore _store;
     readonly ListView _list = new() { MinHeight = 180 };
 
-    sealed record Row(string Site, string UserName);
+    sealed record Row(string Site, string UserName, string Connections);
+
+    readonly TextBox _windowsSites = new() { AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, MinHeight = 48, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
 
     public LoginsWindow(NetworkSettingsStore? store = null)
     {
         _store = store ?? NetworkSettingsStore.Shared ?? NetworkSettingsStore.Initialize();
         Theme.Attach(this);
         Title = "Site logins";
-        Width = 560;
-        Height = 420;
+        Width = 620;
+        Height = 560;
         MinWidth = 420;
         MinHeight = 300;
         WindowStartupLocation = WindowStartupLocation.CenterOwner;
 
         var grid = new GridView();
         grid.Columns.Add(new GridViewColumn { Header = "Site", Width = 300, DisplayMemberBinding = new System.Windows.Data.Binding(nameof(Row.Site)) });
-        grid.Columns.Add(new GridViewColumn { Header = "User name", Width = 180, DisplayMemberBinding = new System.Windows.Data.Binding(nameof(Row.UserName)) });
+        grid.Columns.Add(new GridViewColumn { Header = "User name", Width = 150, DisplayMemberBinding = new System.Windows.Data.Binding(nameof(Row.UserName)) });
+        grid.Columns.Add(new GridViewColumn { Header = "Sent over", Width = 110, DisplayMemberBinding = new System.Windows.Data.Binding(nameof(Row.Connections)) });
         _list.View = grid;
         _list.MouseDoubleClick += (_, _) => Edit();
         _list.KeyDown += (_, e) => { if (e.Key == Key.Delete) Remove(); };
@@ -49,6 +52,20 @@ public sealed class LoginsWindow : Window
             Shell.Button("Close", Close, isCancel: true));
         DockPanel.SetDock(buttons, Dock.Bottom);
         root.Children.Add(buttons);
+
+        // Windows (integrated) login: opt-in per site, saved when the window closes.
+        var windows = new StackPanel { Margin = new Thickness(0, 12, 0, 0) };
+        windows.Children.Add(Shell.Text("Use my Windows login for these sites", 13, bold: true));
+        var windowsNote = Shell.Text("For company intranet servers that sign you in automatically in Edge (NTLM / Kerberos). " +
+                                     "One per line or separated by ;. \"intranet.corp\" also covers its subdomains; *.corp and <local> work too. " +
+                                     "Other sites never get it.", 12, subtle: true);
+        windowsNote.Margin = new Thickness(0, 2, 0, 4);
+        windows.Children.Add(windowsNote);
+        _windowsSites.Text = string.Join(Environment.NewLine, _store.Current.IntegratedLoginSites);
+        windows.Children.Add(_windowsSites);
+        DockPanel.SetDock(windows, Dock.Bottom);
+        root.Children.Add(windows);
+        Closing += (_, _) => SaveWindowsSites();
         root.Children.Add(_list);
         Content = root;
         Refresh();
@@ -56,16 +73,17 @@ public sealed class LoginsWindow : Window
 
     void Refresh(string? select = null)
     {
-        var rows = _store.Current.Logins.OrderBy(l => l.Site, StringComparer.OrdinalIgnoreCase).Select(l => new Row(l.Site, l.UserName)).ToList();
+        var rows = _store.Current.Logins.OrderBy(l => l.Site, StringComparer.OrdinalIgnoreCase)
+            .Select(l => new Row(l.Site, l.UserName, l.AllowUnencrypted ? "any connection" : "encrypted only")).ToList();
         _list.ItemsSource = rows;
         if (select is not null) _list.SelectedItem = rows.FirstOrDefault(r => r.Site == select);
     }
 
     void Add()
     {
-        var editor = new LoginEditor(null, null, hasPassword: false) { Owner = this };
+        var editor = new LoginEditor(null, null, hasPassword: false, allowUnencrypted: false) { Owner = this };
         if (editor.ShowDialog() != true) return;
-        Store(null, editor.Site, editor.UserName, editor.Password);
+        Store(null, editor.Site, editor.UserName, editor.Password, editor.AllowUnencrypted);
     }
 
     void Edit()
@@ -73,13 +91,14 @@ public sealed class LoginsWindow : Window
         if (_list.SelectedItem is not Row row) return;
         bool hasPassword;
         try { hasPassword = _store.Secrets.Read(SecretTargets.Site(row.Site)) is not null; } catch (Exception) { hasPassword = false; }
-        var editor = new LoginEditor(row.Site, row.UserName, hasPassword) { Owner = this };
+        bool allow = _store.Current.Logins.FirstOrDefault(l => l.Site == row.Site)?.AllowUnencrypted ?? false;
+        var editor = new LoginEditor(row.Site, row.UserName, hasPassword, allow) { Owner = this };
         if (editor.ShowDialog() != true) return;
-        Store(row.Site, editor.Site, editor.UserName, editor.Password);
+        Store(row.Site, editor.Site, editor.UserName, editor.Password, editor.AllowUnencrypted);
     }
 
     /// <summary>Adds or replaces a login. <paramref name="password"/> null = keep the saved one.</summary>
-    void Store(string? oldSite, string site, string user, string? password)
+    void Store(string? oldSite, string site, string user, string? password, bool allowUnencrypted)
     {
         try
         {
@@ -92,13 +111,25 @@ public sealed class LoginsWindow : Window
             _store.UpdateLogins(list =>
             {
                 list.RemoveAll(l => SiteLogin.NormalizeSite(l.Site) == site || (oldSite is not null && l.Site == oldSite));
-                list.Add(new SiteLogin { Site = site, UserName = user });
+                list.Add(new SiteLogin { Site = site, UserName = user, AllowUnencrypted = allowUnencrypted });
             });
             Refresh(site);
         }
         catch (Exception e)
         {
             MessageBox.Show(this, "The login could not be saved.\n\n" + e.Message, "Haul", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+    }
+
+    void SaveWindowsSites()
+    {
+        var sites = _windowsSites.Text.Split([';', ',', '\n', '\r', ' ', '\t'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        if (sites.SequenceEqual(_store.Current.IntegratedLoginSites)) return;
+        try { _store.Update(s => s.IntegratedLoginSites = sites); }
+        catch (Exception e)
+        {
+            MessageBox.Show(this, "The list could not be saved.\n\n" + e.Message, "Haul", MessageBoxButton.OK, MessageBoxImage.Warning);
         }
     }
 
@@ -125,6 +156,11 @@ public sealed class LoginsWindow : Window
         readonly TextBox _site = new() { MinWidth = 260 };
         readonly TextBox _user = new() { MinWidth = 260 };
         readonly PasswordBox _password = new() { MinWidth = 260 };
+        readonly CheckBox _unencrypted = new()
+        {
+            Content = "Also send it over unencrypted http:// and ftp:// (others on the network could read it)",
+            Margin = new Thickness(0, 0, 0, 6),
+        };
         readonly bool _editing;
         bool _typed;
 
@@ -132,8 +168,9 @@ public sealed class LoginsWindow : Window
         public string UserName { get; private set; } = "";
         /// <summary>Null when editing and the password box was left alone.</summary>
         public string? Password { get; private set; }
+        public bool AllowUnencrypted { get; private set; }
 
-        public LoginEditor(string? site, string? user, bool hasPassword)
+        public LoginEditor(string? site, string? user, bool hasPassword, bool allowUnencrypted)
         {
             Theme.Attach(this);
             _editing = site is not null;
@@ -149,6 +186,8 @@ public sealed class LoginsWindow : Window
             panel.Children.Add(Field("Site (e.g. files.example.com or ftp.example.com:2121/private)", _site));
             panel.Children.Add(Field("User name", _user));
             panel.Children.Add(Field(_editing && hasPassword ? "Password (leave empty to keep the saved one)" : "Password", _password));
+            _unencrypted.IsChecked = allowUnencrypted;
+            panel.Children.Add(_unencrypted);
             panel.Children.Add(Shell.ButtonRow(Shell.Button("Save", Ok, isDefault: true), Shell.Button("Cancel", Close, isCancel: true)));
             Content = panel;
             Loaded += (_, _) => (_editing ? (Control)_user : _site).Focus();
@@ -179,6 +218,7 @@ public sealed class LoginsWindow : Window
             Site = site;
             UserName = _user.Text.Trim();
             Password = _editing && !_typed ? null : _password.Password;
+            AllowUnencrypted = _unencrypted.IsChecked == true;
             DialogResult = true;
         }
 

@@ -11,7 +11,7 @@ like an ordinary web server, plus:
     which is another site than 127.0.0.1 to the grabber);
   * /download.php?f=NAME sends files/NAME as an attachment (application/octet-stream + Content-Disposition);
   * /redirect?to=PATH answers 302 to PATH;
-  * GET /__log lists the requests so far ("METHOD HOST PATH" per line), GET /__reset clears it,
+  * GET /__log lists the requests so far ("METHOD HOST PATH", plus " [cookie]" when a Cookie header came), GET /__reset clears it,
     GET /__stats gives {"max_concurrent": N};
   * --no-head answers HEAD with 405; --delay sleeps before every answer.
 Listens on 127.0.0.1 only.
@@ -63,7 +63,7 @@ class Handler(BaseHTTPRequestHandler):
         if path in ("/__log", "/__reset", "/__stats"):
             return self.control(path)
         with LOCK:
-            LOG.append(f"{self.command} {self.headers.get('Host', '')} {self.path}")
+            LOG.append(f"{self.command} {self.headers.get('Host', '')} {self.path}" + (" [cookie]" if self.headers.get("Cookie") else ""))
             ACTIVE += 1
             MAX_ACTIVE = max(MAX_ACTIVE, ACTIVE)
         try:

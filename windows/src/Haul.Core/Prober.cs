@@ -9,16 +9,21 @@ public static partial class Prober
     /// Asks the server for the first byte only, which tells us the size, whether ranges work, the
     /// validators (ETag / Last-Modified), the final URL after redirects and the file name.
     /// </summary>
-    public static async Task<RemoteInfo> ProbeAsync(Uri url, IReadOnlyDictionary<string, string>? headers = null,
-        TimeSpan? timeout = null, CancellationToken cancellationToken = default)
+    public static Task<RemoteInfo> ProbeAsync(Uri url, IReadOnlyDictionary<string, string>? headers = null,
+        TimeSpan? timeout = null, CancellationToken cancellationToken = default) =>
+        ProbeAsync(url, headers, timeout, credential: null, cancellationToken);
+
+    /// <summary>As above, with a login for this download only (see <see cref="Http.StripUserInfo"/>).</summary>
+    public static async Task<RemoteInfo> ProbeAsync(Uri url, IReadOnlyDictionary<string, string>? headers,
+        TimeSpan? timeout, System.Net.NetworkCredential? credential, CancellationToken cancellationToken = default)
     {
         if (Http.IsFtp(url))
-            return await Net.FtpProber.ProbeAsync(url, timeout ?? TimeSpan.FromSeconds(30), cancellationToken).ConfigureAwait(false);
+            return await Net.FtpProber.ProbeAsync(url, timeout ?? TimeSpan.FromSeconds(30), cancellationToken, credential).ConfigureAwait(false);
         if (!Http.IsHttp(url))
             throw HaulException.NotHttp();
 
         var wait = timeout ?? TimeSpan.FromSeconds(30);
-        using var client = Http.CreateClient(wait);
+        using var client = Http.CreateClient(wait, credential, url);
         using var request = Http.Request(url, headers ?? new Dictionary<string, string>());
         request.Headers.Range = new RangeHeaderValue(0, 0);
 

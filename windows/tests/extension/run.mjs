@@ -8,7 +8,8 @@
 // Checks: the extension pings Haul; a link the browser starts downloading is caught and arrives byte-identical;
 // the video overlay button hands the video to Haul; a web page cannot use the bridge (403, nothing downloaded);
 // what is left to the browser (Tests/extension/page/rules.html): Alt-click, Alt held, site exceptions (page site
-// and file site), "Pause catching"; "Download all links in the selection"; catching works again afterwards.
+// and file site), "Pause catching"; fake (script-made) Alt events change nothing; Ctrl/⌘-click forces Haul;
+// "Download all links on this page" (list + "not supported" answer) and "… in the selection"; the popup.
 // The rules themselves have unit tests: node --test rules.test.mjs
 // Exit code 0 only if every check passes. Ports 17823 (bridge), 8765 and 8780 must be free.
 import { chromium } from "playwright";
@@ -39,7 +40,7 @@ fs.mkdirSync(out);
 const odd = randomBytes(3_333_333);
 fs.writeFileSync(path.join(files, "odd.bin"), odd);
 fs.writeFileSync(path.join(files, "evil.bin"), Buffer.alloc(1000, 1));
-const small = ["alt", "held", "except1", "except2", "paused", "after", "sel1", "sel2"];
+const small = ["alt", "held", "except1", "except2", "paused", "after", "sel1", "sel2", "synthetic", "forced", "refused"];
 for (const name of small) fs.writeFileSync(path.join(files, name + ".bin"), randomBytes(200_000));
 
 const children = [];
@@ -127,6 +128,75 @@ async function rulesChecks(ctx, sw) {
   await tab.click("#after");
   check(await caughtByHaul("after"), "after the exceptions are removed, downloads go to Haul again");
 
+  // 8a. Haul answers the ping but refuses the download: the browser's own download (only paused meanwhile) carries on.
+  await sw.evaluate(() => { self.__send = sendToHaul; sendToHaul = async () => { throw new Error("test: Haul refused"); }; });
+  await tab.goto(page);
+  await tab.evaluate(() => { const a = document.getElementById("after"); a.id = "refused"; a.href = "http://127.0.0.1:8765/refused.bin"; });
+  const refusedKept = await keptByBrowser(tab, "refused", () => tab.click("#refused"));
+  await sw.evaluate(() => { sendToHaul = self.__send; });
+  check(refusedKept, "Haul refuses the download: the browser finishes it itself (nothing lost)");
+
+  // 8b. A page can't fake the bypass key: a script-made Alt keydown and Alt-click change nothing (Haul still catches).
+  await tab.goto(page);
+  await tab.evaluate(() => {
+    for (const target of [window, document]) target.dispatchEvent(new KeyboardEvent("keydown", { key: "Alt", altKey: true, bubbles: true }));
+    const a = document.getElementById("synthetic");
+    a.dispatchEvent(new MouseEvent("mousedown", { altKey: true, bubbles: true, cancelable: true }));
+    a.dispatchEvent(new MouseEvent("click", { altKey: true, bubbles: true, cancelable: true }));   // follows the link
+  });
+  check(await caughtByHaul("synthetic"), "a page's fake Alt key / Alt-click doesn't stop Haul catching");
+
+  // 8c. Force key (Ctrl, ⌘ on a Mac) on a link: Haul takes it although the site is excepted and catching is paused.
+  await setSync({ siteExceptions: "localhost" });
+  await setLocal({ pausedUntil: Date.now() + 5 * 60 * 1000 });
+  await tab.goto(page);
+  const opened = ctx.waitForEvent("page", { timeout: 5000 }).catch(() => null);   // Ctrl-click opens a new tab
+  await tab.click("#forced", { modifiers: ["ControlOrMeta"] });
+  check(await caughtByHaul("forced"), "Ctrl/⌘-click makes Haul take the download despite pause and site exception");
+  (await opened)?.close().catch(() => {});
+  await setSync({ siteExceptions: "" });
+  await setLocal({ pausedUntil: 0 });
+
+  // 8d. "Download all links on this page with Haul": the links the page reports, then the list sent to Haul. haul
+  // --bridge has no list window, so it answers 501 and the user is told to use the selection instead.
+  await tab.goto(page);
+  const listed = await sw.evaluate(async (pageUrl) => {
+    const [t] = await chrome.tabs.query({ url: pageUrl });
+    return chrome.tabs.sendMessage(t.id, { type: "page-links" }, { frameId: 0 });
+  }, page);
+  const urls = listed.links.map((l) => l.url);
+  const pic = listed.links.find((l) => l.url.endsWith("/none.png"));
+  check(urls.includes("http://127.0.0.1:8765/alt.bin") && urls.includes("http://127.0.0.1:8780/clip.mp4") && pic?.text === "A picture" &&
+    urls.filter((u) => u.endsWith("/sel1.bin")).length === 1 && !urls.some((u) => /^(mailto|javascript):|#top$/.test(u)),
+    `page links listed: links, images, media; no repeats, mail or script links (${urls.length})`);
+  const status = await sw.evaluate(async (pageUrl) => {
+    const [t] = await chrome.tabs.query({ url: pageUrl });
+    return onMenuClicked({ menuItemId: "haul-page-links", frameId: 0, pageUrl }, t);
+  }, page);
+  const toastText = await tab.locator(".haul-toast").last().textContent({ timeout: 3000 }).catch(() => "");
+  check([404, 501].includes(status) && /can't pick from page links yet/.test(toastText), `page links: Haul without the list window → the user is told (${status})`);
+
+  // 8e. A Haul with the list window (POST /links answered 200; the request is captured here instead of sent).
+  await tab.goto(page);
+  const sent = await sw.evaluate(async (pageUrl) => {
+    const real = self.fetch;
+    let captured = null;
+    self.fetch = async (url, init) => {
+      if (String(url).endsWith("/links")) { captured = { url: String(url), body: JSON.parse(init.body), type: init.headers["Content-Type"] }; return new Response('{"ok":true}', { status: 200 }); }
+      return real(url, init);
+    };
+    try {
+      const [t] = await chrome.tabs.query({ url: pageUrl });
+      const status = await onMenuClicked({ menuItemId: "haul-page-links", frameId: 0, pageUrl }, t);
+      return { status, captured };
+    } finally { self.fetch = real; }
+  }, page);
+  const b = sent.captured?.body;
+  const okToast = await tab.locator(".haul-toast").last().textContent({ timeout: 3000 }).catch(() => "");
+  check(sent.status === 200 && b && b.pageUrl === page && b.referrer === page && Array.isArray(b.links) && b.links.length === urls.length &&
+    b.links.every((l) => typeof l.url === "string") && typeof b.userAgent === "string" && /Sent \d+ links to Haul/.test(okToast),
+    "page links: the list Haul receives (url/text, pageUrl, referrer, userAgent) and the user is told");
+
   // 9. "Download all links in the selection with Haul" (the menu click itself can't be automated: call its handler).
   await tab.goto(page);
   tab.once("dialog", (d) => d.accept());
@@ -171,10 +241,13 @@ async function rulesChecks(ctx, sw) {
   await popup.fill("#siteExceptions", "example.org\n*.example.net");
   await popup.click("#minSizeMB");   // leave the box: saves at once
   await popup.click("#leavePrivate");
+  await popup.selectOption("#bypassKey", "shift");
+  await popup.selectOption("#forceKey", "none");
   await sleep(300);
   const st = await sync();
-  check(st.siteExceptions === "example.org\n*.example.net" && st.catchPrivate === true && errors.length === 0,
-    "popup: site list and private-window setting saved" + (errors.length ? " (" + errors.join("; ") + ")" : ""));
+  check(st.siteExceptions === "example.org\n*.example.net" && st.catchPrivate === true && st.bypassKey === "shift" &&
+    st.forceKey === "none" && errors.length === 0,
+    "popup: site list, private-window setting and keys saved" + (errors.length ? " (" + errors.join("; ") + ")" : ""));
   await sw.evaluate(() => chrome.storage.sync.clear());
   await popup.close();
   await tab.close();

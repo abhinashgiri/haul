@@ -11,12 +11,17 @@
     skipExtensions: "",
     siteExceptions: "",   // one site per line (or comma separated): example.com, *.example.org, …
     catchPrivate: false,  // private / incognito windows: leave their downloads to the browser unless turned on
+    bypassKey: "alt",     // held while clicking: the browser keeps the download ("alt" | "shift" | "none")
+    forceKey: "ctrl",     // held while clicking: Haul takes it despite the rules above ("ctrl" = ⌘ on a Mac | "none")
   };
+  const BYPASS_KEYS = ["alt", "shift", "none"];
+  const FORCE_KEYS = ["ctrl", "none"];
 
   const PAUSE_MS = 5 * 60 * 1000;   // "Pause catching for 5 minutes"
-  const BYPASS_URL_MS = 15000;      // Alt-click on a link: that address is left to the browser for this long,
-  const BYPASS_ANY_MS = 3000;       // and so is any download that starts this soon after (redirects, script links)
-  const ALT_HELD_MAX_MS = 10000;    // Alt held down (no key-up seen) counts for at most this long
+  const BYPASS_URL_MS = 15000;      // bypass-click on a link: that address is left to the browser for this long,
+  const BYPASS_ANY_MS = 3000;       // and so is any download from the same tab this soon after (redirects, scripts)
+  const KEY_HELD_MAX_MS = 10000;    // a key held down (no key-up seen) counts for at most this long
+  const FORCE_URL_MS = 15000;       // force-click on a link: Haul takes that address for this long
   const POST_URL_MS = 15000;        // a form sent with POST: its answer can't be fetched again with GET
   const POST_ANY_MS = 3000;
 
@@ -106,35 +111,57 @@
 
   const sameUrl = (a, b) => !!a && !!b && a.split("#")[0] === b.split("#")[0];
 
-  // Recent marks (Alt-clicks or POST forms): [{url, at}] with url "" for "no particular link".
-  function recentlyMarked(marks, urls, now, urlMs, anyMs) {
-    return (marks || []).some((m) =>
-      (now - m.at >= -1000 && now - m.at < anyMs) || (now - m.at < urlMs && urls.some((u) => sameUrl(u, m.url))));
+  // Which modifier keys count, for the user's settings. mods: {alt, shift, ctrl, meta}; mac: ⌘ stands in for Ctrl
+  // (Ctrl-click is the right-click on a Mac).
+  function bypassHeld(mods, s) {
+    const key = BYPASS_KEYS.includes(s.bypassKey) ? s.bypassKey : DEFAULTS.bypassKey;
+    return !!mods && key !== "none" && !!mods[key];
+  }
+  function forceHeld(mods, s, mac) {
+    const key = FORCE_KEYS.includes(s.forceKey) ? s.forceKey : DEFAULTS.forceKey;
+    return !!mods && key === "ctrl" && !!(mac ? mods.meta : mods.ctrl) && !bypassHeld(mods, s);
   }
 
   /**
    * Should Haul take over this download? Returns "" to catch it, or the reason it is left to the browser.
    * item: the browser's DownloadItem (url, finalUrl, referrer, filename, totalBytes, fileSize, incognito, state,
-   *       byExtensionId) plus tabUrl (the active tab, used when the browser gives no referrer).
-   * settings: DEFAULTS merged with storage. ctx: {now, pausedUntil, altHeldSince, bypass: [...], posts: [...]}.
+   *       byExtensionId).
+   * settings: DEFAULTS merged with storage.
+   * ctx: { now, pausedUntil, mac,
+   *        tabId, tabUrl: the tab the download came from, when known (null / "" when not: then nothing tab-based counts),
+   *        keys: {[tabId]: {mods, at}}: modifier keys held in each tab (real key presses only),
+   *        clicks: [{tabId, url, mods, at}]: real clicks with a modifier, url = the link ("" if none),
+   *        posts: [{tabId, url, at}]: forms sent with POST }.
    */
   function skipReason(item, settings, ctx) {
     const s = { ...DEFAULTS, ...settings };
     const now = ctx.now ?? Date.now();
     const url = item.finalUrl || item.url || "";
     if (!s.enabled) return "turned off";
-    if (ctx.pausedUntil && ctx.pausedUntil > now) return "paused";
     // blob: and data: downloads are made inside the page (or by script) and only exist in this browser.
     if (!/^https?:/i.test(item.url || "") || !/^https?:/i.test(url)) return "not a web address";
     if (item.state && item.state !== "in_progress") return "not in progress";
     if (item.byExtensionId) return "started by an extension";
     if (item.incognito && !s.catchPrivate) return "private window";
+
     const urls = [item.url, item.finalUrl].filter(Boolean);
-    if (ctx.altHeldSince && now - ctx.altHeldSince < ALT_HELD_MAX_MS) return "Alt key held";
-    if (recentlyMarked(ctx.bypass, urls, now, BYPASS_URL_MS, BYPASS_ANY_MS)) return "Alt-click";
-    if (recentlyMarked(ctx.posts, urls, now, POST_URL_MS, POST_ANY_MS)) return "form sent with POST";
-    const hosts = [hostOf(item.url), hostOf(item.finalUrl), hostOf(item.referrer)];
-    if (!item.referrer && item.tabUrl) hosts.push(hostOf(item.tabUrl));
+    const tabId = ctx.tabId ?? null;
+    const age = (m) => now - m.at;
+    const forUrl = (m, ms) => age(m) >= -1000 && age(m) < ms && urls.some((u) => sameUrl(u, m.url));
+    const fromTab = (m, ms) => tabId !== null && m.tabId === tabId && age(m) >= -1000 && age(m) < ms;
+
+    // A form sent with POST: Haul could only send a GET, which isn't the same request.
+    if ((ctx.posts || []).some((m) => forUrl(m, POST_URL_MS) || fromTab(m, POST_ANY_MS))) return "form sent with POST";
+    // Force key (Ctrl / ⌘) on this very link: Haul takes it whatever the rules below say.
+    if ((ctx.clicks || []).some((c) => forceHeld(c.mods, s, ctx.mac) && forUrl(c, FORCE_URL_MS))) return "";
+
+    if (ctx.pausedUntil && ctx.pausedUntil > now) return "paused";
+    const held = tabId !== null ? ctx.keys?.[tabId] : null;
+    if (held && age(held) < KEY_HELD_MAX_MS && bypassHeld(held.mods, s)) return "bypass key held";
+    if ((ctx.clicks || []).some((c) => bypassHeld(c.mods, s) && (forUrl(c, BYPASS_URL_MS) || fromTab(c, BYPASS_ANY_MS))))
+      return "bypass-key click";
+
+    const hosts = [hostOf(item.url), hostOf(item.finalUrl), hostOf(item.referrer), hostOf(ctx.tabUrl || "")];
     const site = matchingSite(hosts.filter(Boolean), s.siteExceptions);
     if (site) return "site exception " + site;
     const skip = String(s.skipExtensions).split(/[\s,]+/).filter(Boolean).map((e) => e.replace(/^\./, "").toLowerCase());
@@ -146,7 +173,7 @@
 
   const api = {
     DEFAULTS, PAUSE_MS, hostOf, normalizeSite, parseSites, removeSites, siteMatches, matchingSite, siteForUrl,
-    fileName, extensionOf, skipReason,
+    fileName, extensionOf, skipReason, bypassHeld, forceHeld, sameUrl, BYPASS_KEYS, FORCE_KEYS,
   };
   root.HaulRules = api;
   if (typeof module === "object" && module.exports) module.exports = api;

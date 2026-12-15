@@ -132,7 +132,7 @@ internal static class ProxyTunnel
     static async Task HttpConnectAsync(Stream s, string host, int port, NetworkCredential? credential, CancellationToken ct)
     {
         string authority = host.Contains(':') ? $"[{host}]:{port}" : $"{host}:{port}";
-        var text = new StringBuilder($"CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: {Http.DefaultUserAgent}\r\n");
+        var text = new StringBuilder($"CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: {Http.UserAgent}\r\n");
         if (credential is { UserName.Length: > 0 })
             text.Append("Proxy-Authorization: Basic ")
                 .Append(Convert.ToBase64String(Encoding.UTF8.GetBytes($"{credential.UserName}:{credential.Password}"))).Append("\r\n");

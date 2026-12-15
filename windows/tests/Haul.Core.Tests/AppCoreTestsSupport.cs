@@ -58,17 +58,19 @@ public sealed class FakeRunner : IDownloadRunner
         run.Result.TrySetResult(new DownloadResult(path));
     }
 
-    public void Fail(Guid id, string message = "The server answered with HTTP 404 (not found).") =>
-        Active(id).Result.TrySetException(HaulException.Network(message));
+    /// <summary>Fails the run. Not <paramref name="retryable"/> (default): a permanent error, so no automatic retry.</summary>
+    public void Fail(Guid id, string message = "The server answered with HTTP 404 (not found).", bool retryable = false) =>
+        Active(id).Result.TrySetException(retryable ? HaulException.Network(message) : new InvalidOperationException(message));
 }
 
 public sealed class FakeSystem : ISystemActions
 {
     public readonly ConcurrentQueue<WhenDoneAction> WhenDone = new();
+    public readonly ConcurrentQueue<WhenDoneRequest> WhenDoneRequests = new();
     public readonly ConcurrentQueue<bool> Awake = new();
     public readonly ConcurrentQueue<string> Scanned = new();
     public void KeepAwake(bool on) => Awake.Enqueue(on);
-    public void PerformWhenDone(WhenDoneAction action) => WhenDone.Enqueue(action);
+    public void PerformWhenDone(WhenDoneRequest request) { WhenDoneRequests.Enqueue(request); WhenDone.Enqueue(request.Action); }
     public void ScanFile(string path, string sourceUrl, string? referrer) => Scanned.Enqueue(path);
     public bool RecycleFile(string path) { File.Delete(path); return true; }
 }
@@ -108,8 +110,11 @@ public sealed class AppFixture : IDisposable
         Store = NewStore();
     }
 
+    /// <summary>Passwords from links (shared by every store this fixture makes, like Credential Manager).</summary>
+    public Haul.Core.Net.InMemorySecretStore Secrets { get; } = new();
+
     public DownloadStore NewStore(IDownloadRunner? runner = null) =>
-        new(Settings, runner ?? Runner, ListPath, System, Time) { SaveDelay = TimeSpan.FromMilliseconds(50) };
+        new(Settings, runner ?? Runner, ListPath, System, Time, secrets: Secrets) { SaveDelay = TimeSpan.FromMilliseconds(50) };
 
     public DownloadItem Add(string url, Action<AddRequestBuilder>? build = null)
     {

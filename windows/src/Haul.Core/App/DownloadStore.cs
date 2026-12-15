@@ -1,4 +1,6 @@
+using System.Net;
 using System.Text.Json;
+using Haul.Core.Net;
 
 namespace Haul.Core.App;
 
@@ -22,6 +24,7 @@ public sealed class DownloadStore : IDisposable
         public bool Removed;
         public bool DeleteFile;
         public long LastEmit;
+        public long LastReceived;   // for the download quota
         public Task? Task;
     }
 
@@ -30,12 +33,21 @@ public sealed class DownloadStore : IDisposable
     readonly SettingsStore _settings;
     readonly IDownloadRunner _runner;
     readonly ISystemActions? _system;
+    readonly ISecretStore _secrets;
     readonly TimeProvider _time;
     readonly List<DownloadItem> _items = [];
     readonly Dictionary<Guid, Job> _jobs = [];
     readonly SpeedLimiter _totalLimiter = new();
     readonly List<Action> _pending = [];
     ITimer? _saveTimer;
+    ITimer? _wakeTimer;   // next automatic retry or end of the quota wait
+    DateTimeOffset? _wakeAt;
+    // Download quota: bytes counted in the current window; downloads wait until QuotaResumesAt.
+    DateTimeOffset? _quotaWindowStart;
+    long _quotaBytes;
+    DateTimeOffset? _quotaUntil;
+    // Per queue: something finished since the queue was last idle (its "when done" fires when it runs empty).
+    readonly HashSet<string> _queueCompleted = [];
     bool _hadWork, _completedSinceIdle, _awake, _started, _disposed;
     long _nextOrder;
 
@@ -62,13 +74,21 @@ public sealed class DownloadStore : IDisposable
     public event EventHandler<DownloadItem>? DownloadFailed;
     /// <summary>A file kept up to date was changed on the server and its new version replaced the old one.</summary>
     public event EventHandler<DownloadItem>? Synchronized;
-    /// <summary>The queue ran empty after finishing work. The when-done action (if any) has been passed to <see cref="ISystemActions"/>.</summary>
+    /// <summary>Every queue ran empty after finishing work (for the "all done" sound).</summary>
     public event EventHandler<WhenDoneAction>? AllDone;
+    /// <summary>
+    /// A queue ran empty after finishing work (not because the user stopped it). Its when-done action, if any, has been
+    /// passed to <see cref="ISystemActions.PerformWhenDone"/>.
+    /// </summary>
+    public event EventHandler<WhenDoneRequest>? QueueDone;
+    /// <summary>The download quota was reached (downloads wait until the time given) or lifted (null).</summary>
+    public event EventHandler<DateTimeOffset?>? QuotaChanged;
 
     public DownloadStore(SettingsStore settings, IDownloadRunner runner, string? filePath = null,
-        ISystemActions? system = null, TimeProvider? time = null, ConnectionGate? gate = null)
+        ISystemActions? system = null, TimeProvider? time = null, ConnectionGate? gate = null, ISecretStore? secrets = null)
     {
         _settings = settings;
+        _secrets = secrets ?? new InMemorySecretStore();
         _runner = runner;
         _system = system;
         _time = time ?? TimeProvider.System;
@@ -82,7 +102,7 @@ public sealed class DownloadStore : IDisposable
     public SettingsStore Settings => _settings;
 
     /// <summary>Starts queued downloads. Call once, after subscribing to the events.</summary>
-    public void Start() => Run(() => { _started = true; Pump(false); });
+    public void Start() => Run(() => { _started = true; ScheduleWake(); Pump(false); });
 
     // MARK: Reading
 
@@ -99,6 +119,12 @@ public sealed class DownloadStore : IDisposable
 
     public int RunningCount { get { lock (_lock) return _jobs.Count; } }
 
+    /// <summary>While the download quota holds: when downloads start again. Null = no quota wait.</summary>
+    public DateTimeOffset? QuotaResumesAt { get { lock (_lock) return _quotaUntil; } }
+
+    /// <summary>"Quota reached, resumes at 14:32" (the status of waiting downloads while the quota holds).</summary>
+    public static string QuotaNote(DateTimeOffset until) => $"Quota reached, resumes at {until.ToLocalTime():HH:mm}";
+
     // MARK: Adding
 
     /// <summary>Adds a download (the name is cleaned and made unique in its folder) and starts it when a slot is free.</summary>
@@ -109,12 +135,17 @@ public sealed class DownloadStore : IDisposable
         // FTP links are always files (no video pages there).
         var kind = Http.IsFtp(url) ? DownloadKind.File : request.Kind;
         request = request with { Kind = kind };
+        // A password in the link goes to the secret store, never into the list or downloads.json.
+        var id = Guid.NewGuid();
+        url = LinkCredentials.Strip(url, out var credential);
+        if (credential is not null) SaveCredential(id, credential);
         DownloadItem? added = null;
         Run(() =>
         {
             var s = _settings.Current;
             var item = new DownloadItem
             {
+                Id = id,
                 Kind = request.Kind,
                 Url = url.AbsoluteUri,
                 Size = request.Size,
@@ -141,7 +172,7 @@ public sealed class DownloadStore : IDisposable
             if (request.Kind == DownloadKind.File)
             {
                 string name = FileNames.Sanitize(string.IsNullOrWhiteSpace(request.FileName) ? NameFromUrl(url) : request.FileName);
-                item.Category = request.Category is { } chosen && s.Category(chosen) is not null ? chosen : s.CategoryFor(name).Name;
+                item.Category = request.Category is { } chosen && s.Category(chosen) is not null ? chosen : s.CategoryFor(name, url.Host).Name;
                 item.Folder = request.Folder ?? s.FolderFor(item.Category);
                 item.FileName = UniqueName(name, item.Folder, overwrite: request.Overwrite);
                 if (request.Overwrite && File.Exists(Path.Combine(item.Folder, item.FileName)))
@@ -206,7 +237,9 @@ public sealed class DownloadStore : IDisposable
     {
         lock (_lock)
         {
-            string normalized = Uri.TryCreate(url, UriKind.Absolute, out var u) ? u.AbsoluteUri : url;
+            if (Uri.TryCreate(url, UriKind.Absolute, out var parsed)) parsed = LinkCredentials.Strip(parsed, out _);
+            var u = parsed;
+            string normalized = u?.AbsoluteUri ?? url;
             var same = _items.Where(i => string.Equals(i.Url, normalized, StringComparison.Ordinal)).OrderByDescending(i => i.Order).FirstOrDefault();
             string path = Path.Combine(folder, FileNames.Sanitize(fileName ?? (u is null ? "download" : NameFromUrl(u))));
             bool exists = File.Exists(path) || TakenNames(folder).Contains(Path.GetFileName(path));
@@ -224,8 +257,10 @@ public sealed class DownloadStore : IDisposable
 
     public void Pause(Guid id) => Run(() =>
     {
-        if (Find(id) is not { } item || item.State is DownloadState.Done or DownloadState.Paused or DownloadState.Failed) return;
+        if (Find(id) is not { } item || item.State is DownloadState.Done or DownloadState.Paused) return;
+        if (item.State == DownloadState.Failed && item.RetryAt is null) return;
         item.State = DownloadState.Paused;
+        item.RetryAt = null;
         StopJob(id);
         ClearLive(item);
         Emit(Event.Changed, item);
@@ -238,6 +273,7 @@ public sealed class DownloadStore : IDisposable
         if (Find(id) is not { } item || item.State is not (DownloadState.Paused or DownloadState.Failed or DownloadState.Scheduled)) return;
         item.State = DownloadState.Queued;
         item.Error = null;
+        ResetRetries(item);
         Emit(Event.Changed, item);
         MarkDirty();
         Pump(false);
@@ -252,6 +288,7 @@ public sealed class DownloadStore : IDisposable
         if (Find(id) is not { } item || item.State == DownloadState.Done) return;
         item.State = DownloadState.Queued;
         item.Error = null;
+        ResetRetries(item);
         if (!_jobs.ContainsKey(id)) StartJob(item);
         else Emit(Event.Changed, item);   // still stopping; Pump restarts it when it has
         MarkDirty();
@@ -262,6 +299,7 @@ public sealed class DownloadStore : IDisposable
     {
         if (Find(id) is not { } item) return;
         _items.Remove(item);
+        _pending.Add(() => DeleteCredential(id));
         if (_jobs.TryGetValue(id, out var job))
         {
             job.Removed = true;
@@ -357,6 +395,9 @@ public sealed class DownloadStore : IDisposable
     {
         if (!Uri.TryCreate(newUrl, UriKind.Absolute, out var url) || !Http.IsSupported(url))
             throw new ArgumentException(LinkDetection.UnsupportedMessage, nameof(newUrl));
+        // A new password replaces the old one; a link without one keeps the saved one (same server, usually).
+        url = LinkCredentials.Strip(url, out var credential);
+        if (credential is not null) SaveCredential(id, credential);
         Run(() =>
         {
             if (Find(id) is not { } item || item.State == DownloadState.Done) return;
@@ -378,6 +419,7 @@ public sealed class DownloadStore : IDisposable
         {
             i.State = DownloadState.Queued;
             i.Error = null;
+            ResetRetries(i);
             Emit(Event.Changed, i);
         }
         MarkDirty();
@@ -394,6 +436,14 @@ public sealed class DownloadStore : IDisposable
             ClearLive(i);
             Emit(Event.Changed, i);
         }
+        // Stopped by the user: no more automatic tries, and its "when done" doesn't fire.
+        foreach (var i in _items.Where(i => i.QueueId == queueId && i.RetryAt is not null))
+        {
+            i.RetryAt = null;
+            Emit(Event.Changed, i);
+        }
+        _queueCompleted.Remove(queueId);
+        ScheduleWake();
         MarkDirty();
     });
 
@@ -439,6 +489,7 @@ public sealed class DownloadStore : IDisposable
         item.ResumeKey = $"haul-{Guid.NewGuid():N}";
         item.State = DownloadState.Queued;
         item.Error = null;
+        ResetRetries(item);
         item.Received = 0;
         item.Segments = null;
         item.Finished = null;
@@ -524,6 +575,18 @@ public sealed class DownloadStore : IDisposable
     {
         if (!_started || _disposed) { UpdateIdle(false); return; }
         var s = _settings.Current;
+        if (QuotaHolds(s))
+        {
+            // Waiting for the quota: say so on every waiting download.
+            string note = QuotaNote(_quotaUntil!.Value);
+            foreach (var w in _items.Where(i => i.State == DownloadState.Queued && !_jobs.ContainsKey(i.Id) && i.Note != note))
+            {
+                w.Note = note;
+                Emit(Event.Changed, w);
+            }
+            UpdateIdle(afterCompletion);
+            return;
+        }
         // Queues with their own "downloads at a time" have their own slots; the others share "files at a time".
         int OwnCap(string queueId) => s.Queue(queueId)?.MaxSimultaneous ?? 0;
         int slots = s.MaxSimultaneous - _jobs.Values.Count(j => OwnCap(j.Item.QueueId) <= 0);
@@ -562,15 +625,37 @@ public sealed class DownloadStore : IDisposable
             _awake = busy;
             _pending.Add(() => sys.KeepAwake(busy));
         }
+        CheckQueuesDone(afterCompletion);
         if (busy) { _hadWork = true; return; }
-        if (!_hadWork || _items.Any(i => i.State == DownloadState.Queued)) return;
+        if (!_hadWork || _items.Any(i => i.State == DownloadState.Queued || i.WaitingToRetry)) return;
         _hadWork = false;
         bool fire = afterCompletion && _completedSinceIdle;
         _completedSinceIdle = false;
         if (!fire) return;
-        var action = _settings.Current.WhenDone;
+        var action = _settings.Current.WhenDoneFor(_settings.Current.MainQueue);
         _pending.Add(() => AllDone?.Invoke(this, action));
-        if (action != WhenDoneAction.Nothing && _system is { } system) _pending.Add(() => system.PerformWhenDone(action));
+    }
+
+    /// <summary>
+    /// A queue that finished something and now has nothing running, waiting or about to be retried is done: run its
+    /// "when done". A queue that went idle because the user paused or stopped its downloads only forgets.
+    /// </summary>
+    void CheckQueuesDone(bool afterCompletion)
+    {
+        foreach (string queueId in _queueCompleted.ToList())
+        {
+            bool busy = _items.Any(i => i.QueueId == queueId &&
+                (_jobs.ContainsKey(i.Id) || i.State == DownloadState.Queued || i.WaitingToRetry));
+            if (busy) continue;
+            _queueCompleted.Remove(queueId);
+            if (!afterCompletion) continue;
+            var s = _settings.Current;
+            if (s.Queue(queueId) is not { } queue) continue;
+            var request = new WhenDoneRequest(s.WhenDoneFor(queue), queue.Id, queue.Name, queue.WhenDoneProgram, queue.WhenDoneArguments);
+            _pending.Add(() => QueueDone?.Invoke(this, request));
+            if (request.Action == WhenDoneAction.RunProgram && request.Program is null) continue;
+            if (request.Action != WhenDoneAction.Nothing && _system is { } system) _pending.Add(() => system.PerformWhenDone(request));
+        }
     }
 
     long SpeedLimitFor(DownloadItem item) => Math.Max(0, item.SpeedLimitKB ?? _settings.Current.SpeedLimitKB) * 1000L;
@@ -585,7 +670,7 @@ public sealed class DownloadStore : IDisposable
     {
         var s = _settings.Current;
         var runItem = RunCopy(item);
-        var job = new Job { Cts = new CancellationTokenSource(), Limiter = new SpeedLimiter(SpeedLimitFor(item)), Item = item, RunItem = runItem };
+        var job = new Job { Cts = new CancellationTokenSource(), Limiter = new SpeedLimiter(SpeedLimitFor(item)), Item = item, RunItem = runItem, LastReceived = item.Received };
         _jobs[item.Id] = job;
         item.State = DownloadState.Running;
         item.Error = null;
@@ -599,6 +684,7 @@ public sealed class DownloadStore : IDisposable
             Limiters = [job.Limiter, _totalLimiter],
             Gate = Gate,
             RememberedConnections = RememberedConnections,
+            Credential = CredentialFor(item.Id),
             Report = update => OnReport(item.Id, job, update),
         };
         var token = job.Cts.Token;
@@ -625,9 +711,11 @@ public sealed class DownloadStore : IDisposable
     /// The copy of an item the runner works on. While a new version replaces an existing file it downloads as
     /// "name.ext.haul-update" (own resume key) next to it, so the old file stays usable until the new one is complete.
     /// </summary>
-    static DownloadItem RunCopy(DownloadItem item)
+    DownloadItem RunCopy(DownloadItem item)
     {
         var copy = item.Clone();
+        // Videos: yt-dlp reads a login from the link itself. Files: the engine gets it as Options.Credential (DownloadJob.Credential).
+        if (item.Kind == DownloadKind.Video) copy.Url = LinkForRunning(item);
         if (item.Replace is not null && item.Kind == DownloadKind.File && item.FileName is { } name)
         {
             copy.FileName = name + UpdateSuffix;
@@ -714,6 +802,11 @@ public sealed class DownloadStore : IDisposable
             item.Eta = null;
             item.Connections = 0;
         }
+        if (u.Phase == DownloadPhase.Downloading)
+        {
+            CountForQuota(job, u.Received);
+            if (item.State != DownloadState.Running) { MarkDirty(); return; }   // the quota just stopped it
+        }
         long now = _time.GetTimestamp();
         if (important || job.LastEmit == 0 || _time.GetElapsedTime(job.LastEmit, now) >= ProgressInterval)
         {
@@ -745,6 +838,8 @@ public sealed class DownloadStore : IDisposable
             item.Replace = null;
             item.State = DownloadState.Done;
             item.Error = null;
+            ResetRetries(item);
+            _queueCompleted.Add(item.QueueId);
             item.SavedPath = result.SavedPath;
             item.FileName = Path.GetFileName(result.SavedPath);
             item.Finished = _time.GetLocalNow();
@@ -792,10 +887,24 @@ public sealed class DownloadStore : IDisposable
             else
             {
                 item.State = DownloadState.Failed;
-                item.Error = error?.Message ?? "The download failed.";
-                if (item.Replace == ReplaceMode.SyncUpdate && item.Sync is { } sync)
-                    item.Sync = sync with { LastResult = "New version found, but downloading it failed: " + item.Error, LastCheckFailed = true };
-                failed = true;
+                item.Error = LinkCredentials.Redact(error?.Message ?? "The download failed.", CredentialFor(item.Id)?.Password);
+                var queue = _settings.Current.Queue(item.QueueId) ?? _settings.Current.MainQueue;
+                bool isFtp = Uri.TryCreate(item.Url, UriKind.Absolute, out var link) && Http.IsFtp(link);
+                if (RetryPolicy.IsRetryable(error, isFtp) && item.RetryCount < queue.RetryCount)
+                {
+                    // Try again by itself after a while (shown as "Retrying in 25 s (2/5)").
+                    item.RetryCount++;
+                    item.RetryAt = _time.GetUtcNow() + TimeSpan.FromSeconds(queue.RetryDelaySeconds);
+                    ScheduleWake();
+                }
+                else
+                {
+                    item.RetryAt = null;
+                    if (item.Replace == ReplaceMode.SyncUpdate && item.Sync is { } sync)
+                        item.Sync = sync with { LastResult = "New version found, but downloading it failed: " + item.Error, LastCheckFailed = true };
+                    failed = true;
+                    _queueCompleted.Add(item.QueueId);   // a queue that ends with failures is still done
+                }
             }
         }
         Emit(Event.Changed, item);
@@ -803,6 +912,105 @@ public sealed class DownloadStore : IDisposable
         MarkDirty();
         Pump(failed);
     });
+
+    static void ResetRetries(DownloadItem item)
+    {
+        item.RetryCount = 0;
+        item.RetryAt = null;
+    }
+
+    // MARK: Automatic retries and the download quota
+
+    /// <summary>Arms one timer for the earliest thing waiting on the clock: a retry, or the end of a quota wait. Lock held.</summary>
+    void ScheduleWake()
+    {
+        if (_disposed) return;
+        DateTimeOffset? next = _quotaUntil;
+        foreach (var i in _items)
+            if (i.WaitingToRetry && (next is null || i.RetryAt < next)) next = i.RetryAt;
+        if (next == _wakeAt && (_wakeTimer is not null || next is null)) return;
+        _wakeTimer?.Dispose();
+        _wakeTimer = null;
+        _wakeAt = next;
+        if (next is not { } at) return;
+        var due = at - _time.GetUtcNow();
+        if (due < TimeSpan.Zero) due = TimeSpan.Zero;
+        _wakeTimer = _time.CreateTimer(_ => Wake(), null, due, Timeout.InfiniteTimeSpan);
+    }
+
+    /// <summary>Time's up for some retries or the quota wait (tests call it after moving a fake clock).</summary>
+    public void Wake() => Run(() =>
+    {
+        if (_disposed) return;
+        _wakeTimer?.Dispose();
+        _wakeTimer = null;
+        _wakeAt = null;
+        var now = _time.GetUtcNow();
+        if (_quotaUntil is { } until && now >= until) LiftQuota();
+        foreach (var i in _items.Where(i => i.WaitingToRetry && i.RetryAt <= now).ToList())
+        {
+            i.RetryAt = null;
+            i.State = DownloadState.Queued;   // RetryCount stays, so the next failure counts on (3/5…)
+            Emit(Event.Changed, i);
+        }
+        MarkDirty();
+        ScheduleWake();
+        Pump(false);
+    });
+
+    bool QuotaHolds(AppSettings s)
+    {
+        if (_quotaUntil is not { } until) return false;
+        if (!s.Quota.Enabled || _time.GetUtcNow() >= until) { LiftQuota(); return false; }
+        return true;
+    }
+
+    void LiftQuota()
+    {
+        if (_quotaUntil is null) return;
+        _quotaUntil = null;
+        _quotaWindowStart = null;
+        _quotaBytes = 0;
+        foreach (var i in _items.Where(i => i.State == DownloadState.Queued && i.Note is not null))
+        {
+            i.Note = null;
+            Emit(Event.Changed, i);
+        }
+        _pending.Add(() => QuotaChanged?.Invoke(this, null));
+    }
+
+    /// <summary>Counts what arrived since the last report; reaching the quota stops every download until the window ends.</summary>
+    void CountForQuota(Job job, long received)
+    {
+        long delta = received - job.LastReceived;
+        job.LastReceived = received;
+        var quota = _settings.Current.Quota;
+        if (!quota.Enabled || delta <= 0 || _quotaUntil is not null) return;
+        var now = _time.GetUtcNow();
+        var window = TimeSpan.FromMinutes(quota.Minutes);
+        if (_quotaWindowStart is not { } start || now - start >= window)
+        {
+            _quotaWindowStart = start = now;
+            _quotaBytes = 0;
+        }
+        _quotaBytes += delta;
+        if (_quotaBytes < quota.Bytes) return;
+        var until = start + window;
+        _quotaUntil = until;
+        string note = QuotaNote(until);
+        foreach (var (id, running) in _jobs.ToList())
+        {
+            if (Find(id) is not { } item) continue;
+            item.State = DownloadState.Queued;   // starts again by itself when the window ends
+            running.Cts.Cancel();
+            ClearLive(item);
+            item.Note = note;
+            Emit(Event.Changed, item);
+        }
+        _pending.Add(() => QuotaChanged?.Invoke(this, until));
+        ScheduleWake();
+        MarkDirty();
+    }
 
     void DeleteFinished(string path)
     {
@@ -935,11 +1143,55 @@ public sealed class DownloadStore : IDisposable
             item.Title ??= item.FileName ?? item.Url;
             item.Folder ??= _settings.Current.DownloadFolder;
             if (item.Kind == DownloadKind.File && item.ResumeKey is null) item.ResumeKey = $"haul-{item.Id:N}";
+            // Lists saved by older versions may hold a password in the link: move it to the secret store.
+            if (Uri.TryCreate(item.Url, UriKind.Absolute, out var saved))
+            {
+                var clean = LinkCredentials.Strip(saved, out var credential);
+                if (credential is not null)
+                {
+                    SaveCredential(item.Id, credential);
+                    item.Url = clean.AbsoluteUri;
+                    item.Error = item.Error is null ? null : LinkCredentials.Redact(item.Error, credential.Password);
+                    _migratedCredentials = true;
+                }
+            }
             _items.Add(item);
         }
         long order = 0;
         foreach (var item in _items.OrderBy(i => i.Order)) item.Order = ++order;   // unique and dense
         _nextOrder = order;
+        if (_migratedCredentials) SaveNow();   // the old file still has the passwords: rewrite it at once
+    }
+
+    bool _migratedCredentials;
+
+    // MARK: Passwords in links
+
+    void SaveCredential(Guid id, NetworkCredential credential)
+    {
+        try { DownloadCredentials.Save(id.ToString("N"), credential, _secrets); }
+        catch (Exception) { /* Credential Manager unavailable: the download then needs a site login */ }
+    }
+
+    void DeleteCredential(Guid id)
+    {
+        DownloadCredentials.Delete(id.ToString("N"), _secrets);
+    }
+
+    /// <summary>The login kept for a download (from its link), for the engine or a probe. Never store or show it.</summary>
+    public NetworkCredential? CredentialFor(Guid id)
+    {
+        return DownloadCredentials.Load(id.ToString("N"), _secrets);
+    }
+
+    /// <summary>
+    /// The link to give the engine (or a probe): the stored link plus the password kept for this download, if any.
+    /// Never store or show the result.
+    /// </summary>
+    public string LinkForRunning(DownloadItem item)
+    {
+        if (CredentialFor(item.Id) is not { } credential || !Uri.TryCreate(item.Url, UriKind.Absolute, out var url)) return item.Url;
+        return LinkCredentials.WithCredential(url, credential).AbsoluteUri;
     }
 
     public void Dispose()
@@ -955,6 +1207,8 @@ public sealed class DownloadStore : IDisposable
             _disposed = true;
             _saveTimer?.Dispose();
             _saveTimer = null;
+            _wakeTimer?.Dispose();
+            _wakeTimer = null;
             foreach (var job in _jobs.Values) job.Cts.Cancel();
         }
     }

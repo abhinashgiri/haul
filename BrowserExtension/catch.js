@@ -1,8 +1,10 @@
-// Tells the extension what the user is doing on the page, so it knows which downloads to leave to the browser:
-//  - Alt (Option on a Mac) held while clicking a link: the browser downloads it itself (like IDM's Alt-click).
-//  - A form sent with POST: Haul can't send the form again, so its download stays in the browser.
-// Also lists the links in the selection for "Download all links in the selection with Haul".
-// Runs in every frame; sends nothing else and reads nothing from the page.
+// Tells the extension what the user does on the page, so it knows which downloads to take or leave:
+//  - modifier keys held, and clicks made with them (the bypass key, Alt by default: the browser keeps the download;
+//    the force key, Ctrl / ⌘: Haul takes it even if a rule would leave it), and plain clicks on links (so a download
+//    can be traced to the tab it came from);
+//  - forms sent with POST (Haul can't send the form again, so their downloads stay in the browser).
+// Only real key presses and clicks count (event.isTrusted): a page can't fake them to steer the extension.
+// Also lists links for "Download all links in the selection / on this page with Haul". Runs in every frame.
 (() => {
   if (window.__haulCatchInjected) return;
   window.__haulCatchInjected = true;
@@ -14,33 +16,52 @@
     } catch {}   // extension reloaded: this old copy of the script can't talk to it any more
   };
 
-  let altDown = false;
-  function setAlt(down) {
-    if (down === altDown) return;
-    altDown = down;
-    send({ type: "alt", down });
+  const modsOf = (e) => ({ alt: e.altKey, shift: e.shiftKey, ctrl: e.ctrlKey, meta: e.metaKey });
+  const anyMod = (m) => m.alt || m.shift || m.ctrl || m.meta;
+  let last = { alt: false, shift: false, ctrl: false, meta: false };
+  function report(mods) {
+    if (mods.alt === last.alt && mods.shift === last.shift && mods.ctrl === last.ctrl && mods.meta === last.meta) return;
+    last = mods;
+    send({ type: "keys", mods });
   }
-  addEventListener("keydown", (e) => { if (e.key === "Alt" && !e.repeat) setAlt(true); }, true);
-  addEventListener("keyup", (e) => { if (e.key === "Alt" || !e.altKey) setAlt(false); }, true);
-  addEventListener("blur", () => setAlt(false));   // Alt-Tab: the key-up goes to another window
-  document.addEventListener("visibilitychange", () => { if (document.hidden) setAlt(false); });
+  const MOD_KEYS = ["Alt", "Shift", "Control", "Meta"];
+  function onKey(e) {
+    if (!e.isTrusted || !MOD_KEYS.includes(e.key)) return;
+    const mods = modsOf(e);
+    // On keyup the released key may still be reported as held.
+    if (e.type === "keyup") mods[{ Alt: "alt", Shift: "shift", Control: "ctrl", Meta: "meta" }[e.key]] = false;
+    report(mods);
+  }
+  addEventListener("keydown", onKey, true);
+  addEventListener("keyup", onKey, true);
+  const released = () => report({ alt: false, shift: false, ctrl: false, meta: false });
+  addEventListener("blur", released);   // Alt-Tab: the key-up goes to another window
+  document.addEventListener("visibilitychange", () => { if (document.hidden) released(); });
 
   function linkUrl(target) {
     const a = target?.closest?.("a[href], area[href]");
-    return a ? a.href : "";
+    return a && /^https?:/i.test(a.href) ? a.href : "";
   }
   function onPointer(e) {
-    if (e.altKey) {
-      const url = linkUrl(e.target);
-      // A plain Alt-click on a link: Chrome/Edge download the link themselves; Firefox does nothing, so there the
-      // extension asks Firefox to download it (background.js), which gives the same result.
-      send({ type: "bypass", url, download: e.type === "click" && e.button === 0 && !!url && !e.defaultPrevented });
-    } else if (altDown) setAlt(false);
+    if (!e.isTrusted) return;
+    const mods = modsOf(e);
+    const url = linkUrl(e.target);
+    if (!anyMod(mods)) {
+      if (anyMod(last)) released();
+      // A plain click on a link: only to know which tab a download comes from.
+      if (e.type === "click" && url) send({ type: "click", url, mods });
+      return;
+    }
+    if (e.type === "mousedown" || (e.type === "click" && !url)) report(mods);
+    // A plain-left-button click on a link (not one the page already handled) is what may start a download.
+    const link = e.type !== "mousedown" && !!url && !e.defaultPrevented;
+    send({ type: "click", url, mods, button: e.button, link: link && e.button === 0 && e.type === "click" });
   }
   addEventListener("mousedown", onPointer, true);
   addEventListener("click", onPointer, true);
   addEventListener("auxclick", onPointer, true);
 
+  // Forms sent with POST. Also untrusted ones (script-sent forms): that only ever leaves a download to the browser.
   addEventListener("submit", (e) => {
     const form = e.target;
     if (!(form instanceof HTMLFormElement)) return;
@@ -54,24 +75,45 @@
     send({ type: "form-post", url });
   }, true);
 
-  // Links (http/https, no repeats, not just "#section" of this page) touched by the current selection.
+  // --- Links for "Download all links …" ----------------------------------------------------------------------
+  const MAX_LINKS = 5000;
+  const clean = (t) => String(t || "").replace(/\s+/g, " ").trim().slice(0, 300);
+
+  // Links (a/area), plus images, videos and sounds; http(s) only, no repeats, not "#section" jumps on this page.
+  function collect(filter) {
+    const here = location.href.split("#")[0];
+    const seen = new Map();
+    const add = (url, text) => {
+      if (!url || !/^https?:/i.test(url) || seen.size >= MAX_LINKS) return;
+      if (url.includes("#") && url.split("#")[0] === here) return;
+      if (!seen.has(url)) seen.set(url, clean(text));
+      else if (!seen.get(url) && text) seen.set(url, clean(text));
+    };
+    for (const el of document.querySelectorAll("a[href], area[href], img, video, audio, source[src]")) {
+      if (filter && !filter(el)) continue;
+      switch (el.tagName) {
+        case "A": case "AREA": add(el.href, el.textContent || el.getAttribute("title") || el.getAttribute("alt")); break;
+        case "IMG": add(el.currentSrc || el.src, el.alt || el.title); break;
+        case "SOURCE": add(el.src, el.parentElement?.title); break;
+        default: add(el.currentSrc || el.src, el.title); break;   // VIDEO, AUDIO
+      }
+    }
+    return [...seen].map(([url, text]) => (text ? { url, text } : { url }));
+  }
+
   function selectionLinks() {
     const sel = getSelection();
     if (!sel || sel.isCollapsed || !sel.rangeCount) return [];
-    const here = location.href.split("#")[0];
-    const seen = new Set();
-    for (const a of document.querySelectorAll("a[href], area[href]")) {
-      let hit = false;
-      for (let i = 0; i < sel.rangeCount && !hit; i++) hit = sel.getRangeAt(i).intersectsNode(a);
-      if (!hit || !/^https?:/i.test(a.href)) continue;
-      const url = a.href;
-      if (url.split("#")[0] === here && url.includes("#")) continue;
-      seen.add(url);
-    }
-    return [...seen];
+    const ranges = Array.from({ length: sel.rangeCount }, (_, i) => sel.getRangeAt(i));
+    return collect((el) => (el.tagName === "A" || el.tagName === "AREA") && ranges.some((r) => r.intersectsNode(el)))
+      .map((l) => l.url);
   }
 
   chrome.runtime.onMessage.addListener((msg, sender, reply) => {
+    if (msg.type === "page-links") {
+      reply({ links: collect(), pageUrl: location.href, pageTitle: document.title });
+      return;
+    }
     if (msg.type !== "selection-links") return;
     const links = selectionLinks();
     const max = 200;

@@ -11,6 +11,24 @@
     </Grid.RowDefinitions>
 
     <StackPanel>
+      <!-- Saved projects -->
+      <Border BorderThickness="0,0,0,1" BorderBrush="{DynamicResource Line}" Padding="0,0,0,10" Margin="0,0,0,12">
+        <StackPanel>
+          <DockPanel>
+            <TextBlock Text="Project" VerticalAlignment="Center" Margin="0,0,8,0" FontWeight="SemiBold" />
+            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+              <Button Content="New" Padding="10,2" Margin="6,0,0,0" Click="ProjectNew_Click" ToolTip="Start a new, empty grab" />
+              <Button Content="Save" Padding="10,2" Margin="6,0,0,0" Click="ProjectSave_Click" ToolTip="Save these choices (and schedule) in this project" />
+              <Button Content="Save as…" Padding="10,2" Margin="6,0,0,0" Click="ProjectSaveAs_Click" ToolTip="Save these choices as a new project" />
+              <Button Content="Rename…" Padding="10,2" Margin="6,0,0,0" Click="ProjectRename_Click" />
+              <Button Content="Delete" Padding="10,2" Margin="6,0,0,0" Click="ProjectDelete_Click" />
+            </StackPanel>
+            <ComboBox x:Name="ProjectBox" DisplayMemberPath="Label" SelectionChanged="ProjectBox_SelectionChanged"
+                      ToolTip="Open a saved grabber project" />
+          </DockPanel>
+          <TextBlock x:Name="ProjectInfo" Foreground="{DynamicResource SubtleFg}" FontSize="12" Margin="0,4,0,0" TextWrapping="Wrap" />
+        </StackPanel>
+      </Border>
       <TextBlock x:Name="StepTitle" FontSize="18" FontWeight="SemiBold" />
       <TextBlock x:Name="StepHint" Foreground="{DynamicResource SubtleFg}" TextWrapping="Wrap" Margin="0,4,0,12" />
     </StackPanel>
@@ -31,7 +49,22 @@
                   Content="Include files stored on other sites (for example pictures on a CDN)" />
         <CheckBox x:Name="RobotsBox" Margin="0,6,0,0" IsChecked="True"
                   Content="Follow the site's robots.txt (pages it asks programs not to read are skipped)" />
-        <Expander Header="Pages behind a login" Margin="0,14,0,0">
+        <Expander Header="Run on a schedule" Margin="0,14,0,0" x:Name="ScheduleExpander">
+          <StackPanel Margin="0,6,0,0">
+            <TextBlock TextWrapping="Wrap" Foreground="{DynamicResource SubtleFg}" FontSize="12"
+                       Text="Haul runs a saved project by itself while it is running and adds only files it hasn't found before, to the folder, category and queue chosen on the last page. Save the project after changing this." />
+            <WrapPanel Margin="0,6,0,0">
+              <ComboBox x:Name="ScheduleKindBox" Width="170" SelectionChanged="ScheduleKind_Changed" />
+              <TextBlock x:Name="ScheduleAtLabel" Text="at" VerticalAlignment="Center" Margin="10,0,6,0" />
+              <TextBox x:Name="ScheduleTimeBox" Width="60" Text="03:00" ToolTip="Time of day, 24-hour, e.g. 21:30" />
+              <TextBlock x:Name="ScheduleHoursLabel" Text="hours between runs" VerticalAlignment="Center" Margin="10,0,6,0" />
+              <TextBox x:Name="ScheduleHoursBox" Width="50" Text="24" />
+            </WrapPanel>
+            <WrapPanel x:Name="ScheduleDaysPanel" Margin="0,6,0,0" />
+            <CheckBox x:Name="ScheduleStartBox" Margin="0,6,0,0" Content="Start downloading new files right away (otherwise they wait in the queue)" />
+          </StackPanel>
+        </Expander>
+        <Expander Header="Pages behind a login" Margin="0,10,0,0">
           <StackPanel Margin="0,6,0,0">
             <TextBlock TextWrapping="Wrap" Foreground="{DynamicResource SubtleFg}" FontSize="12"
                        Text="If the site needs you to be signed in, paste the cookies from your browser here (the value of the Cookie header). They are only sent to the start page's site and are not saved." />

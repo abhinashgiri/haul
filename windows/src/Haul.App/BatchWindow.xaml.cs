@@ -9,13 +9,17 @@ using Microsoft.Win32;
 namespace Haul.App;
 
 /// <summary>A link in the batch preview, with its tick box.</summary>
-public sealed class BatchPick(LinkEntry entry) : INotifyPropertyChanged
+public sealed class BatchPick(LinkEntry entry, string? text = null) : INotifyPropertyChanged
 {
     public event PropertyChangedEventHandler? PropertyChanged;
     public LinkEntry Entry { get; } = entry;
-    public string Label { get; } = entry.FileName is { Length: > 0 } name ? $"{entry.Url}   →  {name}" : entry.Url;
+    public string Label { get; } =
+        (entry.FileName is { Length: > 0 } name ? $"{entry.Url}   →  {name}" : entry.Url) + (text is { Length: > 0 } t ? $"   ({t})" : "");
+    public string Extension { get; } = Haul.Core.Grabber.FileTypes.ExtensionOf(
+        entry.FileName is { Length: > 0 } fn ? fn : Uri.TryCreate(entry.Url, UriKind.Absolute, out var u) ? Uri.UnescapeDataString(u.AbsolutePath.Split('/')[^1]) : "");
     public string Detail { get; } = string.Join("\n", new[]
     {
+        text is { Length: > 0 } tx ? tx : null,
         entry.Url,
         entry.FileName is { Length: > 0 } n ? "Save as: " + n : null,
         entry.Folder is { Length: > 0 } f ? "Folder: " + f : null,
@@ -39,7 +43,11 @@ public partial class BatchWindow : Window
     readonly bool _ready;
     /// <summary>Links read from a file (kept apart from the text box, which then only shows a summary).</summary>
     LinkImport? _fileImport;
+    /// <summary>Where the list came from, for messages: a file name or a page title.</summary>
     string? _fileName;
+    /// <summary>Link texts from a web page (PickLinks), by address.</summary>
+    readonly Dictionary<string, string> _linkTexts = new(StringComparer.Ordinal);
+    System.ComponentModel.ICollectionView? _view;
 
     /// <param name="importFile">Open on the list tab with this file already read.</param>
     /// <param name="listTab">Open on the list tab.</param>
@@ -57,7 +65,11 @@ public partial class BatchWindow : Window
         PadBox.Items.Add(new Choice("None", 0));
         for (int n = 2; n <= 8; n++) PadBox.Items.Add(new Choice($"{n} digits", n));
         PadBox.SelectedIndex = 0;
-        PreviewList.ItemsSource = _picks;
+        _view = System.Windows.Data.CollectionViewSource.GetDefaultView(_picks);
+        _view.Filter = o => o is BatchPick p && Shown(p);
+        PreviewList.ItemsSource = _view;
+        foreach (var (label, list) in TypeFilters) TypeFilterBox.Items.Add(new Choice(label, list));
+        TypeFilterBox.SelectedIndex = 0;
 
         _debounce.Tick += (_, _) => { _debounce.Stop(); Refresh(); };
         _ready = true;
@@ -141,14 +153,16 @@ public partial class BatchWindow : Window
         else
         {
             LinkImport import = _fileImport ?? LinkLists.ParseText(ListBoxText.Text);
-            foreach (var l in import.Links) _picks.Add(new BatchPick(l));
+            foreach (var l in import.Links) _picks.Add(new BatchPick(l, _linkTexts.GetValueOrDefault(l.Url)));
             message = import.Links.Count == 0
                 ? (ListBoxText.Text.Trim().Length == 0 ? "Paste links above or open a list file." : "No links found. Links must start with http://, https://, ftp:// or ftps://.")
-                : $"{Count(import.Links.Count)} links{(_fileName is not null ? " from " + System.IO.Path.GetFileName(_fileName) : "")}.";
+                : $"{Count(import.Links.Count)} links{(_fileName is not null ? " from " + _fileName : "")}.";
             if (import.Warnings.Count > 0)
                 message += "\n" + string.Join("\n", import.Warnings.Take(4)) + (import.Warnings.Count > 4 ? $"\n…and {import.Warnings.Count - 4} more notes." : "");
         }
-        PreviewList.Items.Refresh();
+        _view?.Refresh();
+        int shown = _picks.Count(Shown);
+        if (shown < _picks.Count) message += $" {shown:N0} shown by the filter; only those are added.";
         PreviewText.Text = message;
         if (bad) PreviewText.SetResourceReference(TextBlock.ForegroundProperty, "Bad");
         else PreviewText.ClearValue(TextBlock.ForegroundProperty);
@@ -180,7 +194,7 @@ public partial class BatchWindow : Window
                 return;
             }
             _fileImport = LinkLists.ReadFile(path);
-            _fileName = path;
+            _fileName = System.IO.Path.GetFileName(path);
             ListBoxText.Text = FileSummary();
             Refresh();
         }
@@ -191,7 +205,7 @@ public partial class BatchWindow : Window
     }
 
     string FileSummary() => _fileImport is null || _fileName is null ? "" :
-        $"# {System.IO.Path.GetFileName(_fileName)}: {_fileImport.Links.Count:N0} links (edit this text to type your own links instead)\r\n" +
+        $"# {_fileName}: {_fileImport.Links.Count:N0} links (edit this text to type your own links instead)\r\n" +
         string.Join("\r\n", _fileImport.Links.Take(200).Select(l => l.Url)) + (_fileImport.Links.Count > 200 ? "\r\n# …" : "");
 
     void Paste_Click(object sender, RoutedEventArgs e)
@@ -235,8 +249,32 @@ public partial class BatchWindow : Window
 
     // MARK: Selecting, folder
 
-    void SelectAll_Click(object sender, RoutedEventArgs e) { foreach (var p in _picks) p.Selected = true; }
-    void SelectNone_Click(object sender, RoutedEventArgs e) { foreach (var p in _picks) p.Selected = false; }
+    void SelectAll_Click(object sender, RoutedEventArgs e) { foreach (var p in _picks.Where(Shown)) p.Selected = true; }
+    void SelectNone_Click(object sender, RoutedEventArgs e) { foreach (var p in _picks.Where(Shown)) p.Selected = false; }
+
+    // MARK: Filter
+
+    static readonly (string, string[]?)[] TypeFilters =
+    [
+        ("All types", null), ("Pictures", Haul.Core.Grabber.FileTypes.Images), ("Music and audio", Haul.Core.Grabber.FileTypes.Audio),
+        ("Video", Haul.Core.Grabber.FileTypes.Video), ("Documents", Haul.Core.Grabber.FileTypes.Documents),
+        ("Archives", Haul.Core.Grabber.FileTypes.Archives), ("Programs", Haul.Core.Grabber.FileTypes.Programs),
+    ];
+
+    /// <summary>Passes the type drop-down and the text box (any of its words, e.g. "zip, pdf" or "/files/").</summary>
+    bool Shown(BatchPick p)
+    {
+        if ((TypeFilterBox.SelectedItem as Choice)?.Value is string[] types && !types.Contains(p.Extension, StringComparer.OrdinalIgnoreCase)) return false;
+        var words = FilterTextBox.Text.Split([',', ';', ' '], StringSplitOptions.RemoveEmptyEntries);
+        return words.Length == 0 || words.Any(w =>
+            p.Label.Contains(w, StringComparison.OrdinalIgnoreCase) || string.Equals(p.Extension, w.TrimStart('*').TrimStart('.'), StringComparison.OrdinalIgnoreCase));
+    }
+
+    void Filter_Changed(object sender, RoutedEventArgs e)
+    {
+        if (!_ready) return;
+        Refresh();
+    }
 
     void Browse_Click(object sender, RoutedEventArgs e)
     {
@@ -251,7 +289,7 @@ public partial class BatchWindow : Window
 
     void Add(bool start)
     {
-        var chosen = _picks.Where(p => p.Selected).Select(p => p.Entry).ToList();
+        var chosen = _picks.Where(p => p.Selected && Shown(p)).Select(p => p.Entry).ToList();
         if (chosen.Count == 0)
         {
             MessageBox.Show(this, "Tick at least one link.", "Haul", MessageBoxButton.OK, MessageBoxImage.Information);
@@ -268,8 +306,20 @@ public partial class BatchWindow : Window
             }
         }
         bool useSaved = Tabs.SelectedIndex == 1 && UseSavedBox.IsChecked == true;
+        IReadOnlyCollection<string> confirmed = [];
+        if (useSaved && folder is null && LinkLists.FoldersNeedingConfirmation(chosen, _app.Settings.Current) is { Count: > 0 } outside)
+        {
+            string list = string.Join("\n", outside.Take(10).Select(f => "  • " + f)) + (outside.Count > 10 ? $"\n  …and {outside.Count - 10} more" : "");
+            var answer = MessageBox.Show(this,
+                $"This list wants to save files in folders outside your download folders:\n\n{list}\n\n" +
+                "Only say Yes if you trust where this list came from. No saves those files in your download folder instead.",
+                "Haul", MessageBoxButton.YesNoCancel, MessageBoxImage.Warning, MessageBoxResult.No);
+            if (answer == MessageBoxResult.Cancel) return;
+            if (answer == MessageBoxResult.Yes) confirmed = outside;
+        }
         var options = new LinkAddOptions
         {
+            ConfirmedFolders = confirmed,
             Folder = folder,
             QueueId = (QueueBox.SelectedItem as QueueSettings)?.Id ?? QueueSettings.MainId,
             Category = (CategoryBox.SelectedItem as Choice)?.Value as string,

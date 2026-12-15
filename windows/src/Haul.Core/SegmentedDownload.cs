@@ -44,6 +44,16 @@ public sealed partial class SegmentedDownload
         public string? ResumeKey { get; set; }
         /// <summary>With Adaptive, the connection count to start at (what worked last time on this site).</summary>
         public int? StartConnections { get; set; }
+        /// <summary>
+        /// A login for this download only (from its link; see <see cref="Http.StripUserInfo"/> and
+        /// <see cref="Net.DownloadCredentials"/>): FTP login, and HTTP Basic/Digest on the link's own site only.
+        /// </summary>
+        public System.Net.NetworkCredential? Credential { get; set; }
+        /// <summary>
+        /// Resume check ignores Last-Modified (strong ETag if any, else size only). Null = the network setting
+        /// <see cref="App.NetworkSettings.IgnoreModifiedTimeOnResume"/>.
+        /// </summary>
+        public bool? IgnoreModifiedTime { get; set; }
     }
 
     public Uri Url { get; }
@@ -138,7 +148,7 @@ public sealed partial class SegmentedDownload
         await using var registration = cancellationToken.Register(Pause).ConfigureAwait(false);
         if (info is null)
         {
-            try { info = await Prober.ProbeAsync(Url, Settings.Headers, Settings.Timeout, cancellationToken).ConfigureAwait(false); }
+            try { info = await Prober.ProbeAsync(Url, Settings.Headers, Settings.Timeout, Settings.Credential, cancellationToken).ConfigureAwait(false); }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw HaulException.Paused(); }
         }
         Info = info;
@@ -312,7 +322,7 @@ public sealed partial class SegmentedDownload
                     }
                     w.RequestEnd = end;
                     target = Info!.FinalUrl;
-                    validator = Info.IfRangeValidator;
+                    validator = IgnoreModifiedTime ? Info.StrongETag : Info.IfRangeValidator;
                 }
 
                 await WaitWhileThrottled(w).ConfigureAwait(false);
@@ -392,7 +402,9 @@ public sealed partial class SegmentedDownload
     async Task<FetchOutcome> FetchAsync(Worker w, Uri target, int index, long start, long end, string? validator, byte[] buffer)
     {
         if (_isFtp) return await FetchFtpAsync(w, target, index, start, buffer).ConfigureAwait(false);
-        using var request = Http.Request(target, Settings.Headers);
+        // Ranges go straight to the final URL found by the probe; if a redirect led to another site, the browser's
+        // Cookie/Authorization must not go there (same rule as RedirectHandler).
+        using var request = Http.Request(target, Http.HeadersFor(Url, target, Settings.Headers));
         if (_rangeMode)
         {
             request.Headers.Range = new System.Net.Http.Headers.RangeHeaderValue(start, end);
@@ -586,7 +598,7 @@ public sealed partial class SegmentedDownload
     {
         var gate = Settings.ConnectionGate;
         if (gate is not null && !gate.Acquire(_host, force)) return null;
-        var worker = new Worker(_nextWorkerId++, _isFtp ? null : Http.CreateClient(Settings.Timeout)) { HoldsGateSlot = gate is not null };
+        var worker = new Worker(_nextWorkerId++, _isFtp ? null : Http.CreateClient(Settings.Timeout, Settings.Credential, Url)) { HoldsGateSlot = gate is not null };
         _workers.Add(worker);
         return worker;
     }
@@ -761,14 +773,24 @@ public sealed partial class SegmentedDownload
             // swaps the link); the file must still be unchanged on the server, or old and new bytes would mix.
             if (Settings.ResumeKey is { } key) { if (state.Key != key) return null; }
             else if (!SameUrl(state.Url, info.OriginalUrl)) return null;
-            if (state.ETag is { } oldTag && info.ETag is { } newTag && oldTag != newTag) return null;
-            if (state.ETag is null && state.LastModified is { } oldDate && info.LastModified is { } newDate && oldDate != newDate) return null;
+            if (IgnoreModifiedTime)
+            {
+                // IDM's "ignore modification time": only a strong ETag on both sides can veto; else the size decides.
+                if (RemoteInfo.Strong(state.ETag) is { } oldStrong && info.StrongETag is { } newStrong && oldStrong != newStrong) return null;
+            }
+            else
+            {
+                if (state.ETag is { } oldTag && info.ETag is { } newTag && oldTag != newTag) return null;
+                if (state.ETag is null && state.LastModified is { } oldDate && info.LastModified is { } newDate && oldDate != newDate) return null;
+            }
             // Never trust a state that doesn't describe this file exactly.
             if (state.Segments.Any(s => s.Start < 0 || s.Received < 0 || s.End >= info.Size || s.Start + s.Received > s.End + 1)) return null;
             return state.Segments;
         }
         catch (Exception) { return null; }
     }
+
+    bool IgnoreModifiedTime => Settings.IgnoreModifiedTime ?? Net.NetworkConfig.Current.Settings.IgnoreModifiedTimeOnResume;
 
     /// <summary>The link without "user:password@", so a password in an ftp:// link never lands in the state file.</summary>
     internal static string SafeUrl(Uri url) =>

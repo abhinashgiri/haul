@@ -27,6 +27,11 @@ public sealed class SiteLogin
     /// <summary>"host", "host:port" or "host[:port]/path/prefix". Case-insensitive host; path prefix is case-sensitive.</summary>
     public string Site { get; set; } = "";
     public string UserName { get; set; } = "";
+    /// <summary>
+    /// Also send this login over unencrypted http:// and ftp:// (anyone on the way could read it). Default off:
+    /// then it is used only for https:// and ftps://.
+    /// </summary>
+    public bool AllowUnencrypted { get; set; }
 
     [JsonIgnore] public string Target => SecretTargets.Site(Site);
 
@@ -83,6 +88,26 @@ public sealed class NetworkSettings
     public List<string> Bypass { get; set; } = ["<local>"];
     public List<SiteLogin> Logins { get; set; } = [];
 
+    /// <summary>
+    /// User-Agent sent when a request doesn't carry the browser's own (downloads, probes, grabber, yt-dlp).
+    /// Empty = Haul's default ("Haul/x.y.z").
+    /// </summary>
+    public string UserAgent { get; set; } = "";
+
+    /// <summary>
+    /// Sites that get the Windows login of the person using Haul (NTLM / Negotiate / Kerberos), for intranet servers.
+    /// Same patterns as <see cref="Bypass"/>: "intranet.corp" (and subdomains), "*.corp", "host:8080", "&lt;local&gt;".
+    /// Empty = never (the default). Never used for other sites, also not after a redirect to one.
+    /// </summary>
+    public List<string> IntegratedLoginSites { get; set; } = [];
+
+    /// <summary>
+    /// IDM's "ignore the file's modification time when resuming": a resume is checked against a strong ETag if the
+    /// server sends one, otherwise only against the size. For servers whose Last-Modified changes although the file
+    /// doesn't (generated or mirrored downloads). Default off.
+    /// </summary>
+    public bool IgnoreModifiedTimeOnResume { get; set; }
+
     public NetworkSettings Clone() =>
         JsonSerializer.Deserialize(JsonSerializer.SerializeToUtf8Bytes(this, NetworkJson.Default.NetworkSettings), NetworkJson.Default.NetworkSettings)!;
 
@@ -96,6 +121,18 @@ public sealed class NetworkSettings
         if (ProxyPort is < 1 or > 65535) return "The proxy port must be a number from 1 to 65535.";
         if (Kind == ProxyKind.Socks4 && ProxyUserName.Contains(':')) return "A SOCKS4 user ID can't contain ':'.";
         return null;
+    }
+
+    /// <summary>A message if the user agent can't be sent (control characters), else null.</summary>
+    public string? ValidateUserAgent() =>
+        UserAgent.Any(c => char.IsControl(c)) ? "The user agent must be a single line of text." : null;
+
+    /// <summary>
+    /// Settings checks in one place: the proxy (only when manual) and the user agent.
+    /// </summary>
+    public string? ValidateAll()
+    {
+        return Validate() ?? ValidateUserAgent();
     }
 
     /// <summary>The login that applies to <paramref name="url"/>: same host (and port, if given), longest matching path prefix.</summary>
@@ -153,11 +190,14 @@ public sealed class NetworkSettingsStore
     public static NetworkSettingsStore? Shared { get; private set; }
 
     /// <summary>Changes only the site logins (the logins window saves each change at once).</summary>
-    public void UpdateLogins(Action<List<SiteLogin>> change)
+    public void UpdateLogins(Action<List<SiteLogin>> change) => Update(s => change(s.Logins));
+
+    /// <summary>Changes some settings, keeping the rest as they are now; saves and applies.</summary>
+    public void Update(Action<NetworkSettings> change)
     {
         NetworkSettings copy;
         lock (_lock) copy = _current.Clone();
-        change(copy.Logins);
+        change(copy);
         Replace(copy);
     }
 

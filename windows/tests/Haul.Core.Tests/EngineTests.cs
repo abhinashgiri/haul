@@ -15,6 +15,21 @@ public class EngineTests : IDisposable
 
     static SegmentedDownload.Options Fixed(int connections) => new() { Connections = connections, Adaptive = false };
 
+    /// <summary>
+    /// Waits until the download has received at least <paramref name="bytes"/> (so a pause or cancel lands mid-file on
+    /// fast and slow machines alike, instead of after a fixed time). Fails if the download ends first.
+    /// </summary>
+    static async Task WaitForBytes(Func<long> received, Task run, long bytes)
+    {
+        var clock = Stopwatch.StartNew();
+        while (received() < bytes)
+        {
+            if (run.IsCompleted) throw new Xunit.Sdk.XunitException($"the download ended before {bytes} bytes arrived");
+            if (clock.Elapsed > TimeSpan.FromSeconds(60)) throw new Xunit.Sdk.XunitException($"{bytes} bytes did not arrive in 60 s");
+            await Task.Delay(20);
+        }
+    }
+
     async Task<string> Download(RangeServer server, string name, SegmentedDownload.Options? options = null, string? saveAs = null)
     {
         var d = new SegmentedDownload(server.Url(name), Path.Combine(_files.Out, saveAs ?? name), options);
@@ -117,21 +132,23 @@ public class EngineTests : IDisposable
     [Fact]
     public async Task PauseThenResumeContinuesWhereItStopped()
     {
+        // Paused once 2 MB arrived (not after a fixed time: a fast machine finished the whole file in 1.5 s).
         string source = _files.Make("big.bin", 16_000_000);
-        using var server = new RangeServer(_files.Served, "--per-conn", "2M");
+        using var server = new RangeServer(_files.Served, "--per-conn", "1M");
         string destination = Path.Combine(_files.Out, "big.bin");
 
         var first = new SegmentedDownload(server.Url("big.bin"), destination, Fixed(4));
         long receivedAtPause = 0;
-        first.OnProgress = p => receivedAtPause = p.Received;
+        first.OnProgress = p => Interlocked.Exchange(ref receivedAtPause, p.Received);
         var run = first.RunAsync();
-        await Task.Delay(1500);
+        await WaitForBytes(() => Interlocked.Read(ref receivedAtPause), run, 2_000_000);
         first.Pause();
         var paused = await Assert.ThrowsAsync<HaulException>(() => run);
         Assert.Equal(HaulErrorKind.Paused, paused.Kind);
         Assert.True(File.Exists(first.PartPath), "partial file kept");
         Assert.True(File.Exists(first.StatePath), "progress saved");
-        Assert.InRange(receivedAtPause, 1_000_000, 15_000_000);
+        receivedAtPause = Interlocked.Read(ref receivedAtPause);
+        Assert.InRange(receivedAtPause, 2_000_000, 15_000_000);
 
         var second = new SegmentedDownload(server.Url("big.bin"), destination, Fixed(4));
         long firstReport = -1;
@@ -152,8 +169,10 @@ public class EngineTests : IDisposable
         string destination = Path.Combine(_files.Out, "doc.bin");
 
         var first = new SegmentedDownload(server.Url("doc.bin"), destination, Fixed(2));
+        long got = 0;
+        first.OnProgress = p => Interlocked.Exchange(ref got, p.Received);
         var run = first.RunAsync();
-        await Task.Delay(1200);
+        await WaitForBytes(() => Interlocked.Read(ref got), run, 1_000_000);
         first.Pause();
         await Assert.ThrowsAsync<HaulException>(() => run);
 
@@ -174,8 +193,10 @@ public class EngineTests : IDisposable
         string destination = Path.Combine(_files.Out, "doc.bin");
         var options = Fixed(2); options.ResumeKey = "haul-test";
         var first = new SegmentedDownload(server.Url("doc.bin"), destination, options);
+        long got = 0;
+        first.OnProgress = p => Interlocked.Exchange(ref got, p.Received);
         var run = first.RunAsync();
-        await Task.Delay(1200);
+        await WaitForBytes(() => Interlocked.Read(ref got), run, 1_000_000);
         first.Pause();
         await Assert.ThrowsAsync<HaulException>(() => run);
 
@@ -192,8 +213,10 @@ public class EngineTests : IDisposable
         _files.Make("big.bin", 8_000_000);
         using var server = new RangeServer(_files.Served, "--per-conn", "1M");
         var d = new SegmentedDownload(server.Url("big.bin"), Path.Combine(_files.Out, "big.bin"), Fixed(2));
+        long got = 0;
+        d.OnProgress = p => Interlocked.Exchange(ref got, p.Received);
         var run = d.RunAsync();
-        await Task.Delay(800);
+        await WaitForBytes(() => Interlocked.Read(ref got), run, 500_000);
         d.Cancel();
         var e = await Assert.ThrowsAsync<HaulException>(() => run);
         Assert.Equal(HaulErrorKind.Cancelled, e.Kind);
@@ -269,8 +292,10 @@ public class EngineTests : IDisposable
         _files.Make("big.bin", 8_000_000);
         using var server = new RangeServer(_files.Served, "--per-conn", "1M");
         var d = new SegmentedDownload(server.Url("big.bin"), Path.Combine(_files.Out, "big.bin"), Fixed(2));
+        long got = 0;
+        d.OnProgress = p => Interlocked.Exchange(ref got, p.Received);
         var run = d.RunAsync();
-        await Task.Delay(800);
+        await WaitForBytes(() => Interlocked.Read(ref got), run, 500_000);
         bool sparse = File.GetAttributes(d.PartPath).HasFlag(FileAttributes.SparseFile);
         d.Cancel();
         await Assert.ThrowsAsync<HaulException>(() => run);

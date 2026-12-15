@@ -10,7 +10,7 @@ context are described in [../AGENTS.md](../AGENTS.md).
 | `src/Haul.Core/` | Engine (port of the Mac `SegmentedDownload`), prober, resume state (same JSON as the Mac), speed limits, per-server connection cap, Windows file-system bits (sparse files, Mark of the Web, safe names) |
 | `src/Haul.Core/Media*.cs`, `Tools.cs` | Video pipeline (port of the Mac `Media*.swift`): yt-dlp lookup, quality picker, streams through the engine, ffmpeg join, yt-dlp fallback for HLS; helpers run without a window and die with Haul (job object) |
 | `src/Haul.Core/Bridge/` | Browser bridge for the extension (127.0.0.1:17823) and extension setup (browser detection) |
-| `src/Haul.Core/App/` | App logic without UI: download queue, settings, scheduler, synchronization ("keep this file up to date", `Sync.cs`), links (unit-tested on any OS) |
+| `src/Haul.Core/App/` | App logic without UI: download queue, settings, scheduler, synchronization ("keep this file up to date", `Sync.cs`), IDM command line (`CommandLine.cs`), retries (`Retry.cs`), custom antivirus arguments (`Antivirus.cs`), update check (`Updates.cs`), passwords kept out of saved links (`LinkCredentials.cs`), links (unit-tested on any OS) |
 | `src/Haul.App/` | `Haul.exe`, the WPF app: window, Add dialog, Settings, tray, extension setup. `Extensions.cs` is where batch/grabber/import/export/network/site-login features plug into the Tasks menu and Settings |
 | `src/Haul.Cli/` | `haul.exe`, same options as the Mac `haul` |
 | `scripts/build-tools.sh` | Builds our own small LGPL ffmpeg/ffprobe (with LAME for MP3) and QuickJS for x64, ARM64 and 32-bit x86, cross-compiled on Linux (GitHub Actions) with pinned, checksummed sources |

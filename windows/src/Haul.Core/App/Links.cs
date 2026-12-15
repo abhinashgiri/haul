@@ -155,6 +155,8 @@ public sealed record PendingAdd
     public string? Reason { get; init; }
     /// <summary>What the probe found, if the link was already checked.</summary>
     public RemoteInfo? Probed { get; init; }
+    /// <summary>Folder to save in (command line /p); null = the usual one.</summary>
+    public string? Folder { get; init; }
 
     public static PendingAdd From(Uri url, IncomingLink? link = null, bool fromBrowser = false, string? reason = null, RemoteInfo? probed = null) => new()
     {
@@ -238,7 +240,11 @@ public sealed class AppActions(DownloadStore store, SettingsStore settings,
     Func<Uri, IReadOnlyDictionary<string, string>, CancellationToken, Task<RemoteInfo>>? probe = null)
 {
     readonly Func<Uri, IReadOnlyDictionary<string, string>, CancellationToken, Task<RemoteInfo>> _probe =
-        probe ?? ((url, headers, ct) => Prober.ProbeAsync(url, headers, cancellationToken: ct));
+        probe ?? ((url, headers, ct) =>
+        {
+            var clean = LinkCredentials.Strip(url, out var login);   // a password in the link goes as a credential
+            return Prober.ProbeAsync(clean, headers, null, login, ct);
+        });
 
     /// <summary>
     /// A download caught by the browser extension. If "ask before" is off (or the link is <c>Direct</c>) and it isn't a
@@ -280,6 +286,47 @@ public sealed class AppActions(DownloadStore store, SettingsStore settings,
         return new IncomingResult(IncomingAction.Started, Item: item);
     }
 
+    /// <summary>
+    /// <c>Haul.exe /d URL [/p folder] [/f name] [/a] [/n]</c>. Without /n or /a the Add dialog opens (with the folder and
+    /// name filled in). With them the download is added without questions: /a adds it to the main queue without
+    /// starting (it waits for the queue), /n starts it. Video pages get the default quality; files get the server's
+    /// name unless /f gives one.
+    /// </summary>
+    public async Task<IncomingResult> FromCommandLineAsync(AppCommand command, CancellationToken cancellationToken = default)
+    {
+        if (command.Url is null) return new IncomingResult(IncomingAction.Ignored, Reason: "No link given with /d.");
+        if (LinkDetection.AsWebLink(command.Url, allowSpaces: true) is not { } url)
+            return new IncomingResult(IncomingAction.Ignored, Reason: LinkDetection.UnsupportedMessage);
+        string? folder = string.IsNullOrWhiteSpace(command.Folder) ? null : command.Folder.Trim();
+        string? name = string.IsNullOrWhiteSpace(command.FileName) ? null : FileNames.Sanitize(command.FileName.Trim());
+        if (!command.Silent && !command.AddToQueue)
+            return new IncomingResult(IncomingAction.ShowAddDialog, PendingAdd.From(url) with { SuggestedName = name, Folder = folder });
+
+        var s = settings.Current;
+        bool video = VideoSites.IsVideoPage(url);
+        RemoteInfo? info = null;
+        if (!video && name is null)
+        {
+            try { info = await _probe(url, new Dictionary<string, string>(), cancellationToken).ConfigureAwait(false); }
+            catch (Exception e) when (e is not OperationCanceledException || !cancellationToken.IsCancellationRequested) { /* the download reports it */ }
+            // A web page rather than a file: look for a video on it, like the command-line tool does.
+            if (info is not null && string.Equals(info.MimeType, "text/html", StringComparison.OrdinalIgnoreCase) && !Http.IsFtp(url)) video = true;
+        }
+        var item = store.Add(new AddRequest
+        {
+            Url = url.AbsoluteUri,
+            Kind = video ? DownloadKind.Video : DownloadKind.File,
+            QualityId = video ? s.DefaultQuality : null,
+            FileName = video ? null : name ?? (info is null ? null : FileNames.Sanitize(info.SuggestedFilename)),
+            Size = video ? null : info?.Size,
+            Resumable = video ? null : info?.AcceptsRanges,
+            Folder = folder,
+            QueueId = QueueSettings.MainId,
+            Start = !command.AddToQueue,
+        });
+        return new IncomingResult(IncomingAction.Started, Item: item);
+    }
+
     /// <summary>A haul:// link: opens the Add dialog for its link (or returns Ignored).</summary>
     public IncomingResult OpenHaulUrl(string text) =>
         HaulUrl.Parse(text) is { } link && LinkDetection.AsWebLink(link.Url) is { } url
@@ -302,5 +349,36 @@ public sealed class AppActions(DownloadStore store, SettingsStore settings,
         if (!string.IsNullOrEmpty(link.Cookies)) h["Cookie"] = link.Cookies;
         if (!string.IsNullOrEmpty(link.UserAgent)) h["User-Agent"] = link.UserAgent;
         return h;
+    }
+}
+
+/// <summary>The links of a web page sent by the browser extension ("Download all links"), ready for the pick list.</summary>
+public static class PageLinks
+{
+    /// <summary>
+    /// Downloadable links in page order without duplicates (fragments dropped), each with the page as referrer and
+    /// only its own cookies: <paramref name="cookiesFor"/> (the bridge's <see cref="BridgeLinksRequest.CookiesFor"/>)
+    /// gives the page's cookies to links on the page's own site and nothing to others. Texts are trimmed to 120 characters.
+    /// </summary>
+    public static (List<LinkEntry> Entries, Dictionary<string, string> Texts, int Skipped) Entries(
+        IReadOnlyList<(string Url, string? Text)> links, string? referrer, Func<string, string?>? cookiesFor = null, string? userAgent = null)
+    {
+        string? page = LinkDetection.AsWebLink(referrer) is { } r ? r.AbsoluteUri : null;
+        string? ua = string.IsNullOrWhiteSpace(userAgent) || userAgent.Any(char.IsControl) ? null : userAgent.Trim();
+        var entries = new List<LinkEntry>();
+        var texts = new Dictionary<string, string>(StringComparer.Ordinal);
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        int skipped = 0;
+        foreach (var (raw, text) in links)
+        {
+            if (LinkDetection.AsWebLink(raw?.Trim(), allowSpaces: true) is not { } url) { skipped++; continue; }
+            string clean = Haul.Core.Grabber.HtmlLinks.WithoutFragment(url).AbsoluteUri;
+            if (!seen.Add(clean)) continue;
+            string? cookies = cookiesFor?.Invoke(clean);
+            if (cookies is not null && cookies.Any(char.IsControl)) cookies = null;
+            entries.Add(new LinkEntry { Url = clean, Referrer = page, Cookies = cookies, UserAgent = ua });
+            if (!string.IsNullOrWhiteSpace(text)) texts[clean] = text.Trim().Length > 120 ? text.Trim()[..117] + "…" : text.Trim();
+        }
+        return (entries, texts, skipped);
     }
 }

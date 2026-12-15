@@ -4,8 +4,8 @@ using System.Text.Json.Serialization;
 
 namespace Haul.Core.App;
 
-/// <summary>What to do once every download has finished (IDM's "when done").</summary>
-public enum WhenDoneAction { Nothing, Sleep, Hibernate, Shutdown, Exit }
+/// <summary>What to do once a queue has finished (IDM's "when done"). RunProgram runs the queue's program.</summary>
+public enum WhenDoneAction { Nothing, Sleep, Hibernate, Shutdown, Exit, RunProgram }
 
 /// <summary>A named download queue with its own schedule. The main queue (<see cref="MainId"/>) always exists.</summary>
 public sealed class QueueSettings
@@ -20,6 +20,30 @@ public sealed class QueueSettings
     /// </summary>
     public int MaxSimultaneous { get; set; }
     public QueueSchedule Schedule { get; set; } = new();
+    /// <summary>
+    /// How often a download that failed for a reason that may pass (network, timeouts, server errors) is tried again
+    /// by itself; 0 = never. IDM tries queue files again too.
+    /// </summary>
+    public int RetryCount { get; set; } = 5;
+    /// <summary>Seconds between those tries.</summary>
+    public int RetryDelaySeconds { get; set; } = 30;
+    /// <summary>
+    /// What to do when this queue has finished. Null = the main queue uses <see cref="AppSettings.WhenDone"/> (the
+    /// setting from before queues had their own), other queues do nothing.
+    /// </summary>
+    public WhenDoneAction? WhenDone { get; set; }
+    /// <summary>For <see cref="WhenDoneAction.RunProgram"/>: the program and its arguments.</summary>
+    public string? WhenDoneProgram { get; set; }
+    public string? WhenDoneArguments { get; set; }
+}
+
+/// <summary>IDM's download quota: at most <see cref="MegaBytes"/> in each <see cref="Minutes"/>; then wait.</summary>
+public sealed class QuotaSettings
+{
+    public bool Enabled { get; set; }
+    public int MegaBytes { get; set; } = 500;
+    public int Minutes { get; set; } = 60;
+    public long Bytes => MegaBytes * 1_000_000L;
 }
 
 /// <summary>Start (and optionally stop) a queue at set times on chosen days.</summary>
@@ -44,6 +68,8 @@ public sealed class CategoryDefinition
     public string? Folder { get; set; }
     /// <summary>Lower-case extensions without the dot.</summary>
     public List<string> Extensions { get; set; } = [];
+    /// <summary>Sites whose files always go to this category ("example.com" covers its subdomains); checked before extensions.</summary>
+    public List<string> Sites { get; set; } = [];
 }
 
 /// <summary>Links Haul leaves alone (IDM's "don't catch" rules). Applied to copied links and browser downloads.</summary>
@@ -145,6 +171,18 @@ public sealed class AppSettings
     public SyncSettings Sync { get; set; } = new();
     /// <summary>The total limit the tray's "Speed limiter" toggle turns back on (KB/s).</summary>
     public int LastTotalSpeedLimitKB { get; set; } = 1000;
+    public QuotaSettings Quota { get; set; } = new();
+    /// <summary>Antivirus program to check finished files with; empty = Windows' own check (Attachment Services).</summary>
+    public string? AntivirusProgram { get; set; }
+    /// <summary>Its arguments; "[File]" is replaced by the file's path (quoted when needed).</summary>
+    public string AntivirusArguments { get; set; } = "[File]";
+    /// <summary>Folders recently saved into (newest first, at most 10), offered in the Add dialog.</summary>
+    public List<string> RecentFolders { get; set; } = [];
+    /// <summary>The folder last chosen per category in the Add dialog.</summary>
+    public Dictionary<string, string> LastFolders { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>Look for a newer Haul once a week (never installs anything by itself).</summary>
+    public bool CheckForUpdates { get; set; } = true;
+    public DateTimeOffset? LastUpdateCheck { get; set; }
 
     // Window state (remembered between runs)
     public WindowBounds? MainWindowBounds { get; set; }
@@ -155,6 +193,8 @@ public sealed class AppSettings
     public bool SortDescending { get; set; }
     /// <summary>Show videos of one playlist as a collapsible group in the list.</summary>
     public bool GroupPlaylists { get; set; } = true;
+    /// <summary>List columns the user hid (by column key).</summary>
+    public List<string> HiddenColumns { get; set; } = [];
     /// <summary>"system", "light" or "dark".</summary>
     public string Theme { get; set; } = "system";
     public List<QueueSettings> Queues { get; set; } = [new()];
@@ -185,15 +225,54 @@ public sealed class AppSettings
     public QueueSettings MainQueue => Queues.First(q => q.Id == QueueSettings.MainId);
     public QueueSettings? Queue(string? id) => Queues.FirstOrDefault(q => q.Id == id);
 
-    /// <summary>The category for a file name ("Other" when no extension matches).</summary>
-    public CategoryDefinition CategoryFor(string fileName)
+    /// <summary>
+    /// The category for a file: a category listing the link's site wins, then the extension decides
+    /// ("Other" when nothing matches).
+    /// </summary>
+    public CategoryDefinition CategoryFor(string fileName, string? host = null)
     {
+        if (!string.IsNullOrEmpty(host))
+        {
+            host = host.ToLowerInvariant();
+            foreach (var c in Categories)
+                if (c.Sites.Any(site => SiteMatches(host, site))) return c;
+        }
         string ext = Path.GetExtension(fileName).TrimStart('.').ToLowerInvariant();
         if (ext.Length > 0)
             foreach (var c in Categories)
                 if (c.Extensions.Any(e => string.Equals(e.TrimStart('.'), ext, StringComparison.OrdinalIgnoreCase))) return c;
         return Categories.FirstOrDefault(c => c.Name == "Other") ?? new CategoryDefinition { Name = "Other" };
     }
+
+    static bool SiteMatches(string host, string site)
+    {
+        site = site.Trim().ToLowerInvariant();
+        if (site.Contains("://") && Uri.TryCreate(site, UriKind.Absolute, out var u)) site = u.Host;
+        site = site.Trim('/', '.');
+        if (site.StartsWith("www.")) site = site[4..];
+        return site.Length > 0 && (host == site || host.EndsWith("." + site, StringComparison.Ordinal));
+    }
+
+    /// <summary>What a queue does when it has finished (see <see cref="QueueSettings.WhenDone"/>).</summary>
+    public WhenDoneAction WhenDoneFor(QueueSettings queue) =>
+        queue.WhenDone ?? (queue.Id == QueueSettings.MainId ? WhenDone : WhenDoneAction.Nothing);
+
+    /// <summary>The Add dialog saved into <paramref name="folder"/>: remember it for the category and as a recent folder.</summary>
+    public void RememberFolder(string? category, string folder)
+    {
+        if (string.IsNullOrWhiteSpace(folder)) return;
+        folder = folder.Trim();
+        RecentFolders.RemoveAll(f => string.Equals(f.TrimEnd('\\', '/'), folder.TrimEnd('\\', '/'), StringComparison.OrdinalIgnoreCase));
+        RecentFolders.Insert(0, folder);
+        if (RecentFolders.Count > MaxRecentFolders) RecentFolders.RemoveRange(MaxRecentFolders, RecentFolders.Count - MaxRecentFolders);
+        if (!string.IsNullOrEmpty(category)) LastFolders[category] = folder;
+    }
+
+    public const int MaxRecentFolders = 10;
+
+    /// <summary>Where the Add dialog suggests saving a category: the folder last chosen for it, else <see cref="FolderFor"/>.</summary>
+    public string SuggestedFolder(string categoryName) =>
+        LastFolders.TryGetValue(categoryName, out var last) && !string.IsNullOrWhiteSpace(last) ? last : FolderFor(categoryName);
 
     public CategoryDefinition? Category(string name) =>
         Categories.FirstOrDefault(c => string.Equals(c.Name, name, StringComparison.OrdinalIgnoreCase));
@@ -225,10 +304,14 @@ public sealed class AppSettings
             q.MaxSimultaneous = Math.Max(0, q.MaxSimultaneous);
             q.Schedule ??= new QueueSchedule();
             q.Schedule.Days ??= [];
+            q.RetryCount = Math.Clamp(q.RetryCount, 0, 100);
+            q.RetryDelaySeconds = Math.Clamp(q.RetryDelaySeconds, 1, 24 * 3600);
+            if (string.IsNullOrWhiteSpace(q.WhenDoneProgram)) q.WhenDoneProgram = null;
+            if (string.IsNullOrWhiteSpace(q.WhenDoneArguments)) q.WhenDoneArguments = null;
         }
         Categories = (Categories ?? []).Where(c => c is not null && !string.IsNullOrWhiteSpace(c.Name)).ToList();
         if (Categories.Count == 0) Categories = DefaultCategories();
-        foreach (var c in Categories) c.Extensions ??= [];
+        foreach (var c in Categories) { c.Extensions ??= []; c.Sites ??= []; }
         if (!Categories.Any(c => c.Name == "Other")) Categories.Add(new CategoryDefinition { Name = "Other" });
         Skip ??= new SkipRules();
         Skip.Extensions ??= [];
@@ -243,6 +326,15 @@ public sealed class AppSettings
         if (string.IsNullOrWhiteSpace(TempFolder)) TempFolder = null;
         LastTotalSpeedLimitKB = LastTotalSpeedLimitKB > 0 ? LastTotalSpeedLimitKB : 1000;
         ColumnWidths ??= [];
+        HiddenColumns ??= [];
+        Quota ??= new QuotaSettings();
+        Quota.MegaBytes = Math.Clamp(Quota.MegaBytes, 1, 10_000_000);
+        Quota.Minutes = Math.Clamp(Quota.Minutes, 1, 60 * 24 * 31);
+        if (string.IsNullOrWhiteSpace(AntivirusProgram)) AntivirusProgram = null;
+        if (string.IsNullOrWhiteSpace(AntivirusArguments)) AntivirusArguments = "[File]";
+        RecentFolders = (RecentFolders ?? []).Where(f => !string.IsNullOrWhiteSpace(f)).Take(MaxRecentFolders).ToList();
+        if (LastFolders is null || LastFolders.Comparer != StringComparer.OrdinalIgnoreCase)
+            LastFolders = new Dictionary<string, string>(LastFolders ?? [], StringComparer.OrdinalIgnoreCase);
         if (HostConnections is null || HostConnections.Comparer != StringComparer.OrdinalIgnoreCase)
             HostConnections = new Dictionary<string, int>(HostConnections ?? [], StringComparer.OrdinalIgnoreCase);
     }

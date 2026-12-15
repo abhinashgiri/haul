@@ -380,6 +380,21 @@ public class GrabberTests
     }
 
     [Fact]
+    public void CookiesOnlyGoToTheStartOrigin()
+    {
+        Assert.NotEqual(SiteGrabber.Origin(new Uri("https://x.test/a")), SiteGrabber.Origin(new Uri("http://x.test/a")));
+        Assert.NotEqual(SiteGrabber.Origin(new Uri("https://x.test/a")), SiteGrabber.Origin(new Uri("https://x.test:8443/a")));
+        Assert.Equal(SiteGrabber.Origin(new Uri("https://X.test/a")), SiteGrabber.Origin(new Uri("https://x.test:443/b")));
+
+        using var site = new SiteServer();
+        Grab(site.Url(), o => o with { Depth = 1, ExternalPagesOneLevel = true, Cookies = "sid=1" });
+        var log = site.Log();
+        Assert.Contains(log, l => l.Contains("127.0.0.1") && l.Contains("/about.html") && l.EndsWith("[cookie]"));
+        Assert.Contains(log, l => l.Contains("localhost") && l.Contains("/ext.html"));
+        Assert.DoesNotContain(log, l => l.Contains("localhost") && l.EndsWith("[cookie]"));
+    }
+
+    [Fact]
     public void RejectsNonWebStartPage()
     {
         Assert.Throws<ArgumentException>(() => new SiteGrabber(new GrabberOptions { StartUrl = new Uri("ftp://x.test/") }));

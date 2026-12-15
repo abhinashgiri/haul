@@ -8,6 +8,29 @@ namespace Haul.Core;
 /// <summary>A download handed over by the browser extension (<c>POST /add</c>). Empty strings arrive as null.</summary>
 public sealed record BridgeAddRequest(string Url, string? Filename, string? Referrer, string? Cookies, string? UserAgent, string? PageTitle, bool Direct);
 
+/// <summary>One link from a page: its http(s) address and the link's text (or alt/title), if any.</summary>
+public sealed record BridgeLink(string Url, string? Text);
+
+/// <summary>
+/// "Download all links on this page" (<c>POST /links</c>): every link the extension found on a page, for the user to
+/// pick from (IDM's import list). Links are http(s) only, without repeats, at most <see cref="BrowserBridge.MaxLinks"/>.
+/// Cookies/UserAgent/Referrer are those of the page, to send with the downloads the user picks.
+/// </summary>
+public sealed record BridgeLinksRequest(IReadOnlyList<BridgeLink> Links, string? PageUrl, string? PageTitle, string? Referrer,
+    string? Cookies, string? UserAgent)
+{
+    /// <summary>
+    /// The Cookie header to send with a picked link: the page's cookies, but only to links on the page's own host and
+    /// scheme (they are that site's cookies; sending them to other sites, or over http from an https page, would leak
+    /// them). Null otherwise.
+    /// </summary>
+    public string? CookiesFor(string url) =>
+        Cookies is not null && PageUrl is not null
+        && Uri.TryCreate(url, UriKind.Absolute, out var link) && Uri.TryCreate(PageUrl, UriKind.Absolute, out var page)
+        && link.Scheme == page.Scheme && string.Equals(link.IdnHost, page.IdnHost, StringComparison.OrdinalIgnoreCase)
+            ? Cookies : null;
+}
+
 /// <summary>
 /// The tiny local web server the browser extension talks to (only on this PC, 127.0.0.1:17823).
 /// Port of the Mac's BrowserBridge.swift with the same protocol, so the extension works unchanged.
@@ -26,6 +49,10 @@ public sealed class BrowserBridge : IDisposable
     public const int DefaultPort = 17823;
     internal const int MaxHeaderBytes = 64 * 1024;
     internal const int MaxBodyBytes = 1024 * 1024;
+    internal const int MaxLinksBodyBytes = 2 * 1024 * 1024;
+    /// <summary>Most links one /links request may carry; more are dropped (the extension sends no more than this).</summary>
+    public const int MaxLinks = 5000;
+    const int MaxLinkText = 300;
     internal const int MaxConnections = 64;
     internal static readonly TimeSpan ReadTimeout = TimeSpan.FromSeconds(10);
     static readonly string[] ExtensionOrigins = ["chrome-extension://", "moz-extension://", "safari-web-extension://"];
@@ -41,6 +68,14 @@ public sealed class BrowserBridge : IDisposable
 
     /// <summary>Raised (on a background thread) whenever the extension pings, so the app can show that setup worked.</summary>
     public event Action? ExtensionSeen;
+
+    /// <summary>
+    /// Raised (on a background thread) for every valid <c>POST /links</c>: show the list of links to pick from.
+    /// Return quickly (dispatch to the UI). With no handler attached, /links answers 501 and the extension tells the
+    /// user this Haul can't pick from page links (the same as older Haul versions, which answer 404).
+    /// If the handler throws, the extension gets a 500.
+    /// </summary>
+    public event Action<BridgeLinksRequest>? LinksReceived;
 
     /// <summary>The port actually listened on (useful with port 0 in tests).</summary>
     public int Port { get; private set; }
@@ -175,6 +210,14 @@ public sealed class BrowserBridge : IDisposable
                 try { await _onAdd(add); }
                 catch (Exception) { return new Response(500, Error("Haul could not take the download")) { AllowOrigin = origin }; }
                 return new Response(200, """{"ok":true}""") { AllowOrigin = origin };
+            case ("POST", "/links"):
+                if (LinksReceived is not { } onLinks)
+                    return new Response(501, Error("this Haul can't pick from page links")) { AllowOrigin = origin };
+                if (ParseLinks(request.Body) is not { } links)
+                    return new Response(400, Error("bad request")) { AllowOrigin = origin };
+                try { onLinks(links); }
+                catch (Exception) { return new Response(500, Error("Haul could not take the links")) { AllowOrigin = origin }; }
+                return new Response(200, $$"""{"ok":true,"count":{{links.Links.Count}}}""") { AllowOrigin = origin };
             default:
                 return new Response(404, Error("not found")) { AllowOrigin = origin };
         }
@@ -205,6 +248,72 @@ public sealed class BrowserBridge : IDisposable
             return new BridgeAddRequest(url, Text("filename"), Text("referrer"), Text("cookies"), Text("userAgent"), Text("pageTitle"), direct);
         }
         catch (Exception e) when (e is JsonException or FormatException or ArgumentException) { return null; }
+    }
+
+    static bool IsWebUrl(string? url) =>
+        url is not null && Uri.TryCreate(url, UriKind.Absolute, out var parsed)
+        && (parsed.Scheme == Uri.UriSchemeHttp || parsed.Scheme == Uri.UriSchemeHttps) && !string.IsNullOrEmpty(parsed.Host);
+
+    /// <summary>
+    /// Reads the /links JSON. Null when it isn't an object with a "links" array holding at least one usable link.
+    /// Entries that aren't http(s) links are skipped (not an error); repeats are dropped (first text wins);
+    /// texts are trimmed, whitespace collapsed, cut to 300 characters; at most <see cref="MaxLinks"/> links.
+    /// </summary>
+    internal static BridgeLinksRequest? ParseLinks(ReadOnlyMemory<byte> body)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(body, new JsonDocumentOptions { MaxDepth = 16 });
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object) return null;
+            if (!root.TryGetProperty("links", out var array) || array.ValueKind != JsonValueKind.Array) return null;
+
+            static string? Text(JsonElement obj, string name)
+            {
+                if (!obj.TryGetProperty(name, out var v) || v.ValueKind == JsonValueKind.Null) return null;
+                if (v.ValueKind != JsonValueKind.String) throw new FormatException(name);
+                return v.GetString() is { Length: > 0 } s ? s : null;
+            }
+
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            var links = new List<BridgeLink>();
+            foreach (var entry in array.EnumerateArray())
+            {
+                if (links.Count >= MaxLinks) break;
+                string? url;
+                string? text = null;
+                if (entry.ValueKind == JsonValueKind.String) url = entry.GetString();
+                else if (entry.ValueKind == JsonValueKind.Object)
+                {
+                    url = entry.TryGetProperty("url", out var u) && u.ValueKind == JsonValueKind.String ? u.GetString() : null;
+                    if (entry.TryGetProperty("text", out var t) && t.ValueKind == JsonValueKind.String) text = CleanText(t.GetString());
+                }
+                else continue;
+                if (!IsWebUrl(url) || !seen.Add(url!)) continue;
+                links.Add(new BridgeLink(url!, text));
+            }
+            if (links.Count == 0) return null;
+            string? pageUrl = Text(root, "pageUrl");
+            return new BridgeLinksRequest(links, IsWebUrl(pageUrl) ? pageUrl : null, Text(root, "pageTitle"), Text(root, "referrer"),
+                Text(root, "cookies"), Text(root, "userAgent"));
+        }
+        catch (Exception e) when (e is JsonException or FormatException or ArgumentException) { return null; }
+    }
+
+    static string? CleanText(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return null;
+        var sb = new StringBuilder();
+        bool space = false;
+        foreach (char c in text.Trim())
+        {
+            if (char.IsWhiteSpace(c) || char.IsControl(c)) { space = true; continue; }
+            if (space && sb.Length > 0) sb.Append(' ');
+            space = false;
+            sb.Append(c);
+            if (sb.Length >= MaxLinkText) break;
+        }
+        return sb.Length > 0 ? sb.ToString() : null;
     }
 
     static string Error(string message) => $$"""{"error":{{JsonSerializer.Serialize(message)}}}""";
@@ -314,7 +423,10 @@ public sealed class BrowserBridge : IDisposable
             if (headers.TryGetValue("content-length", out string? lengthText)
                 && (!long.TryParse(lengthText, System.Globalization.NumberStyles.None, null, out length)))
                 throw new BadRequest(400, "bad Content-Length");
-            if (length > MaxBodyBytes) throw new BadRequest(413, "request too large");
+            string target = first[1];
+            int query = target.IndexOfAny(['?', '#']);
+            string path = query < 0 ? target : target[..query];
+            if (length > (path == "/links" ? MaxLinksBodyBytes : MaxBodyBytes)) throw new BadRequest(413, "request too large");
 
             var body = new byte[length];
             int bodyStart = headerEnd + HeaderEnd.Length;
@@ -328,12 +440,10 @@ public sealed class BrowserBridge : IDisposable
                 got += read;
             }
 
-            string target = first[1];
-            int query = target.IndexOfAny(['?', '#']);
             return new HttpRequest
             {
                 Method = first[0],
-                Path = query < 0 ? target : target[..query],
+                Path = path,
                 Headers = headers,
                 Body = body,
             };

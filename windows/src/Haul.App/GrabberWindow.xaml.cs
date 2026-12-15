@@ -37,7 +37,11 @@ public partial class GrabberWindow : Window
     GrabberOptions? _options;
     int _step = 1;
 
-    public GrabberWindow(string? startUrl = null)
+    GrabberResult? _lastResult;
+
+    /// <param name="startUrl">Start page to fill in (default: a link on the clipboard).</param>
+    /// <param name="projectId">Open this saved project.</param>
+    public GrabberWindow(string? startUrl = null, string? projectId = null)
     {
         InitializeComponent();
         Theme.Attach(this);
@@ -66,6 +70,7 @@ public partial class GrabberWindow : Window
             catch (Exception) { }
         }
         UrlBox.Text = url ?? "";
+        InitProjects(projectId);
         ShowStep(1);
         Loaded += (_, _) => { UrlBox.Focus(); UrlBox.SelectAll(); };
         Closing += (_, _) => _run?.Cancel();
@@ -217,6 +222,7 @@ public partial class GrabberWindow : Window
 
     void ShowResults(GrabberResult result)
     {
+        _lastResult = result;
         _results.Clear();
         _results.AddRange(result.Files.Select(f => new GrabberPick(f)));
         ResultList.ItemsSource = null;
@@ -280,15 +286,15 @@ public partial class GrabberWindow : Window
             }
         }
         string? cookies = _options?.Cookies;
-        string startHost = SiteOf(_options?.StartUrl);
+        string? startOrigin = _options is null ? null : SiteGrabber.Origin(_options.StartUrl);
         var entries = chosen.Select(file => new LinkEntry
         {
             Url = file.Url.AbsoluteUri,
             FileName = file.FileName,
             Size = file.Size,
             Referrer = file.FoundOn.AbsoluteUri,
-            // Cookies only go back to the site they came from.
-            Cookies = cookies is not null && SiteOf(file.Url) == startHost ? cookies : null,
+            // Cookies only go back to the exact origin they are for (scheme, host and port).
+            Cookies = cookies is not null && SiteGrabber.Origin(file.Url) == startOrigin ? cookies : null,
         }).ToList();
         var options = new LinkAddOptions
         {
@@ -304,15 +310,10 @@ public partial class GrabberWindow : Window
         Mouse.OverrideCursor = Cursors.Wait;
         try { result = LinkLists.AddToStore(_app.Store, entries, options); }
         finally { Mouse.OverrideCursor = null; }
+        RecordRunInProject(_lastResult, result.Added);
         if (result.SkippedExisting > 0)
             MessageBox.Show(this, $"Added {result.Added:N0} download{(result.Added == 1 ? "" : "s")}. {result.SkippedExisting:N0} were already in the list and were left out.",
                 "Haul", MessageBoxButton.OK, MessageBoxImage.Information);
         Close();
-    }
-
-    static string SiteOf(Uri? url)
-    {
-        string host = url?.Host.ToLowerInvariant() ?? "";
-        return host.StartsWith("www.", StringComparison.Ordinal) ? host[4..] : host;
     }
 }

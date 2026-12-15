@@ -20,7 +20,10 @@ public sealed class NetworkConfig
     public NetworkSettings Settings { get; }
     readonly ISecretStore? _explicitSecrets;
     ISecretStore Secrets => _explicitSecrets ?? SecretStores.Default;
+    /// <summary>Where passwords are kept with the current settings.</summary>
+    internal ISecretStore SecretStore => Secrets;
     readonly BypassList _bypass;
+    readonly BypassList _integrated;
     readonly Lock _cacheLock = new();
     readonly Dictionary<string, StoredSecret?> _secretCache = new(StringComparer.OrdinalIgnoreCase);
 
@@ -29,7 +32,8 @@ public sealed class NetworkConfig
         Settings = settings;
         _explicitSecrets = secrets;
         _bypass = new BypassList(settings.Bypass);
-        Credentials = new SiteCredentials(this);
+        _integrated = new BypassList(settings.IntegratedLoginSites);
+        Credentials = new SiteCredentials(this, null, null);
     }
 
     internal bool IsManual => Settings.Mode == ProxyMode.Manual && Settings.Validate() is null;
@@ -96,13 +100,31 @@ public sealed class NetworkConfig
             string user = Uri.UnescapeDataString(colon >= 0 ? info[..colon] : info);
             string pass = colon >= 0 ? Uri.UnescapeDataString(info[(colon + 1)..]) : "";
             // "ftp://user@host" with a saved password for the same user and site.
-            if (colon < 0 && Settings.FindLogin(url) is { } saved && saved.UserName == user)
+            if (colon < 0 && SavedLoginFor(url) is { } saved && saved.UserName == user)
                 pass = Secret(saved.Target)?.Secret ?? "";
             return new NetworkCredential(user, pass);
         }
-        if (Settings.FindLogin(url) is not { } login || login.UserName.Length == 0) return null;
+        if (SavedLoginFor(url) is not { } login || login.UserName.Length == 0) return null;
         return new NetworkCredential(login.UserName, Secret(login.Target)?.Secret ?? "");
     }
+
+    /// <summary>
+    /// The saved login for <paramref name="url"/>, but over http:// or ftp:// only if the entry allows unencrypted
+    /// connections (a password sent in the clear can be read on the way).
+    /// </summary>
+    SiteLogin? SavedLoginFor(Uri url)
+    {
+        if (Settings.FindLogin(url) is not { } login) return null;
+        return IsEncrypted(url) || login.AllowUnencrypted ? login : null;
+    }
+
+    internal static bool IsEncrypted(Uri url) => url.Scheme == Uri.UriSchemeHttps || url.Scheme == "ftps";
+
+    /// <summary>Credentials that also answer for one download's own login (from its link), on that link's origin only.</summary>
+    internal ICredentials CredentialsWith(NetworkCredential login, Uri loginUrl) => new SiteCredentials(this, login, loginUrl);
+
+    /// <summary>True when <paramref name="url"/>'s site is on the "use my Windows login" list.</summary>
+    public bool UsesWindowsLogin(Uri url) => _integrated.Matches(url);
 
     StoredSecret? Secret(string target)
     {
@@ -139,19 +161,25 @@ public sealed class NetworkConfig
     }
 
     /// <summary>
-    /// Hands out site logins to .NET's HTTP authentication (Basic and Digest), looked up per request URL.
-    /// It derives from CredentialCache because .NET only authenticates after a redirect when the credentials are
-    /// a CredentialCache (URL-scoped); the lookup below is URL-scoped the same way (host, port, path prefix), so a
-    /// redirect to another site never gets the password. ICredentials is re-implemented, so .NET calls this lookup.
+    /// Hands out logins to .NET's HTTP authentication, looked up per request URL (each redirect hop is a new
+    /// request, see RedirectHandler), so another site never gets them:
+    /// Basic/Digest: the download's own login on its origin, else a saved site login.
+    /// NTLM/Negotiate/Kerberos: the Windows login of the person using Haul, only for sites on the
+    /// "use my Windows login" list; never a saved password.
     /// </summary>
-    sealed class SiteCredentials(NetworkConfig config) : CredentialCache, ICredentials
+    sealed class SiteCredentials(NetworkConfig config, NetworkCredential? login, Uri? loginUrl) : ICredentials
     {
-        NetworkCredential? ICredentials.GetCredential(Uri uri, string authType)
+        public NetworkCredential? GetCredential(Uri uri, string authType)
         {
-            // Only these two: never hand a password to NTLM/Negotiate exchanges the user didn't ask for.
-            if (!authType.Equals("Basic", StringComparison.OrdinalIgnoreCase) && !authType.Equals("Digest", StringComparison.OrdinalIgnoreCase))
-                return null;
-            return config.LoginFor(uri);
+            if (authType.Equals("Basic", StringComparison.OrdinalIgnoreCase) || authType.Equals("Digest", StringComparison.OrdinalIgnoreCase))
+            {
+                if (login is not null && loginUrl is not null && RedirectHandler.SameOrigin(loginUrl, uri)) return login;
+                return config.LoginFor(uri);
+            }
+            if (authType.Equals("NTLM", StringComparison.OrdinalIgnoreCase) || authType.Equals("Negotiate", StringComparison.OrdinalIgnoreCase)
+                || authType.Equals("Kerberos", StringComparison.OrdinalIgnoreCase))
+                return config.UsesWindowsLogin(uri) ? CredentialCache.DefaultNetworkCredentials : null;
+            return null;
         }
     }
 }

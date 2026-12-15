@@ -5,6 +5,7 @@ if (typeof HaulRules === "undefined" && typeof importScripts === "function") imp
 
 const HAUL = "http://127.0.0.1:17823";
 const { DEFAULTS } = HaulRules;
+const isFirefox = chrome.runtime.getURL("").startsWith("moz-extension:");
 let appUp = { ok: false, at: 0 };
 
 async function settings() {
@@ -68,67 +69,91 @@ async function sendToHaul({ url, filename, referrer, pageTitle, direct = false, 
   if (!r.ok) throw new Error("Haul refused the download (" + r.status + ")");
 }
 
-// --- Hints from the pages (catch.js): Alt held / Alt-click, forms sent with POST. ----------------------------
+// --- What happens on the pages (catch.js): modifier keys, clicks, forms sent with POST; and which tab loads what.
+// Only real key presses and clicks reach here (catch.js ignores events a page script makes up). Key state is kept
+// per tab, so a key held in one tab never changes what happens to a download from another.
 // Kept in memory and mirrored to storage.session so a service worker that restarts in between still knows them.
-const marks = { bypass: [], posts: [], altHeldSince: 0 };
-const MARK_TTL = 20000;
+const MARK_TTL = 30000;
+const MAX_MARKS = 300;
+const hints = { keys: {}, clicks: [], posts: [], requests: [] };
 const session = chrome.storage.session;
+const mac = /Mac/i.test(navigator.userAgent);
 
-async function loadMarks() {
+function trim(list) {
   const now = Date.now();
+  return list.filter((m) => now - m.at < MARK_TTL).slice(-MAX_MARKS);
+}
+
+function saveHints() {
+  hints.clicks = trim(hints.clicks);
+  hints.posts = trim(hints.posts);
+  hints.requests = trim(hints.requests);
+  session?.set({ hints }).catch(() => {});
+}
+
+async function loadHints() {
   let saved = {};
-  try { saved = (await session?.get("marks"))?.marks || {}; } catch {}
-  const merge = (a = [], b = []) => [...a, ...b].filter((m) => now - m.at < MARK_TTL);
+  try { saved = (await session?.get("hints"))?.hints || {}; } catch {}
+  const merge = (a = [], b = []) => trim([...new Map([...b, ...a].map((m) => [m.at + "|" + m.url + "|" + m.tabId, m])).values()]);
   return {
-    bypass: merge(marks.bypass, saved.bypass),
-    posts: merge(marks.posts, saved.posts),
-    altHeldSince: marks.altHeldSince || saved.altHeldSince || 0,
+    keys: { ...(saved.keys || {}), ...hints.keys },
+    clicks: merge(hints.clicks, saved.clicks),
+    posts: merge(hints.posts, saved.posts),
+    requests: merge(hints.requests, saved.requests),
   };
 }
 
-function saveMarks() {
-  const now = Date.now();
-  marks.bypass = marks.bypass.filter((m) => now - m.at < MARK_TTL);
-  marks.posts = marks.posts.filter((m) => now - m.at < MARK_TTL);
-  session?.set({ marks }).catch(() => {});
-}
+// Pages and frames loading, per tab: a download that starts as a navigation shows up here with its tab.
+chrome.webRequest.onBeforeRequest.addListener((details) => {
+  if (details.tabId < 0) return;
+  hints.requests.push({ tabId: details.tabId, url: details.url, at: Date.now() });
+  saveHints();
+}, { urls: ["http://*/*", "https://*/*"], types: ["main_frame", "sub_frame", "other"] });
 
-// --- Catch downloads the moment the browser starts them and give them to Haul instead. ----------------------
-const ignoreOnce = new Set();   // URLs Haul handed back to the browser, so we don't catch them again
+chrome.tabs.onRemoved.addListener((tabId) => {
+  delete hints.keys[tabId];
+  saveHints();
+});
 
-async function activeTabUrl() {
-  try {
-    const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-    return tab?.url || "";
-  } catch {
-    return "";
-  }
+// The tab a download came from: the newest page load or link click for its address. Unknown → null, and then
+// nothing tab-based (keys held, the tab's site) is used for it.
+async function tabOf(item, h) {
+  const urls = [item.url, item.finalUrl].filter(Boolean);
+  const seen = [...h.requests, ...h.clicks].filter((m) => m.tabId != null && urls.some((u) => HaulRules.sameUrl(u, m.url)));
+  if (!seen.length) return { tabId: null, tabUrl: "" };
+  const tabId = seen.sort((a, b) => b.at - a.at)[0].tabId;
+  let tabUrl = "";
+  try { tabUrl = (await chrome.tabs.get(tabId))?.url || ""; } catch {}
+  return { tabId, tabUrl };
 }
 
 async function reasonToSkip(item, s) {
-  const ctx = { now: Date.now(), pausedUntil: await pausedUntil(), ...(await loadMarks()) };
-  const tabUrl = item.referrer ? "" : await activeTabUrl();
-  return HaulRules.skipReason({ ...item, tabUrl }, s, ctx);
+  const h = await loadHints();
+  const ctx = { now: Date.now(), pausedUntil: await pausedUntil(), mac, ...h, ...(await tabOf(item, h)) };
+  return HaulRules.skipReason(item, s, ctx);
 }
 
+// --- Catch downloads the moment the browser starts them and give them to Haul instead. ----------------------
+// The browser's download is only paused while Haul is asked; it is removed once Haul has accepted it, and resumed
+// if Haul can't take it, so no download is ever lost and it keeps its cookies, referrer and private/container profile.
 chrome.downloads.onCreated.addListener(async (item) => {
   const url = item.finalUrl || item.url;
-  if (ignoreOnce.delete(url) || ignoreOnce.delete(item.url)) return;
   const s = await settings();
   let why = await reasonToSkip(item, s);
   if (why) return console.debug("Haul: left to the browser (" + why + "):", url);
+  appUp.at = 0;   // ask afresh: a stale "running" would pause downloads for nothing
   if (!(await haulRunning())) return;   // Haul closed: the browser downloads as usual
-  // The Alt-click note from the page may arrive just after the download starts: look once more.
+  // The click note from the page may arrive just after the download starts: look once more.
   why = await reasonToSkip(item, s);
   if (why) return console.debug("Haul: left to the browser (" + why + "):", url);
 
   try {
-    await chrome.downloads.cancel(item.id);
+    await chrome.downloads.pause(item.id);
   } catch {
-    return;   // couldn't stop it: the browser keeps it
+    return;   // couldn't hold it (finished already, or not pausable): the browser keeps it
   }
-  const [after] = await chrome.downloads.search({ id: item.id }).catch(() => []);
-  if (after?.state === "complete") return;   // it finished before we could stop it: keep the browser's copy
+  const [held] = await chrome.downloads.search({ id: item.id }).catch(() => []);
+  if (held?.state === "complete") return;   // finished before we could hold it: keep the browser's copy
 
   const name = HaulRules.fileName(item);
   try {
@@ -137,13 +162,38 @@ chrome.downloads.onCreated.addListener(async (item) => {
       storeId: await cookieStoreFor(item),
     });
   } catch (e) {
-    console.warn("Haul: could not hand over the download, letting the browser do it", e);
-    ignoreOnce.add(url);
-    chrome.downloads.download({ url }).catch(() => ignoreOnce.delete(url));
+    console.warn("Haul: could not hand over the download, the browser continues it", e);
+    giveBack(item);
     return;
   }
+  await chrome.downloads.cancel(item.id).catch(() => {});
   chrome.downloads.erase({ id: item.id }).catch(() => {});
 });
+
+// Haul couldn't take it: let the browser carry on with its own download (same request, same profile). Only if
+// that is impossible, start it again in the browser with as much of the original context as the API allows.
+async function giveBack(item) {
+  try {
+    await chrome.downloads.resume(item.id);
+    return;
+  } catch {}
+  const [now] = await chrome.downloads.search({ id: item.id }).catch(() => []);
+  if (now && (now.state === "in_progress" || now.state === "complete")) return;
+  restartInBrowser(item.finalUrl || item.url, { cookieStoreId: item.cookieStoreId, incognito: item.incognito, referrer: item.referrer });
+}
+
+// A download made by the extension (onCreated leaves those alone). Firefox takes the cookie store and private
+// flag; Chrome refuses a Referer header (then it goes without) and has no way to aim at an incognito window.
+function restartInBrowser(url, { cookieStoreId, incognito, referrer } = {}) {
+  const options = { url };
+  if (isFirefox && cookieStoreId) options.cookieStoreId = cookieStoreId;
+  if (isFirefox && incognito) options.incognito = true;
+  const withReferrer = referrer && /^https?:/i.test(referrer)
+    ? { ...options, headers: [{ name: "Referer", value: referrer }] } : options;
+  return chrome.downloads.download(withReferrer)
+    .catch(() => chrome.downloads.download(options))
+    .catch((e) => console.warn("Haul: the browser could not download", url, e));
+}
 
 // --- Right-click menus. ----------------------------------------------------------------------------------
 function createMenus() {
@@ -151,6 +201,7 @@ function createMenus() {
     chrome.contextMenus.create({ id: "haul-link", title: "Download with Haul", contexts: ["link"] });
     chrome.contextMenus.create({ id: "haul-media", title: "Download with Haul", contexts: ["video", "audio", "image"] });
     chrome.contextMenus.create({ id: "haul-links", title: "Download all links in the selection with Haul", contexts: ["selection"] });
+    chrome.contextMenus.create({ id: "haul-page-links", title: "Download all links on this page with Haul", contexts: ["page"] });
     chrome.contextMenus.create({ id: "haul-page", title: "Download video on this page with Haul", contexts: ["page"] });
   });
 }
@@ -165,6 +216,7 @@ chrome.runtime.onStartup.addListener(() => haulRunning());
 async function onMenuClicked(info, tab) {
   const storeId = await cookieStoreFor(tab);
   if (info.menuItemId === "haul-links") return downloadSelectionLinks(info, tab, storeId);
+  if (info.menuItemId === "haul-page-links") return sendPageLinks(info, tab, storeId);
   const url = info.menuItemId === "haul-page" ? info.pageUrl : info.linkUrl || info.srcUrl;
   if (!url || !/^https?:/i.test(url)) return;
   try {
@@ -198,21 +250,79 @@ async function downloadSelectionLinks(info, tab, storeId) {
   if (links.length) toast(tab, sent ? `Sent ${sent} link${sent === 1 ? "" : "s"} to Haul.` : "Haul isn't running. Open the Haul app and try again.");
 }
 
+// "Download all links on this page": the page (catch.js) lists its links, images, videos and sounds; Haul shows them
+// as a list to pick from (POST /links). Haul versions without that list answer 404/501 (or drop the large request).
+const NOT_YET = "Your Haul version can't pick from page links yet. Select part of the page, then right-click › " +
+  "“Download all links in the selection with Haul”.";
+const MAX_LINKS_BYTES = 2 * 1024 * 1024 - 64 * 1024;
+
+async function sendPageLinks(info, tab, storeId) {
+  if (!tab?.id) return;
+  if (!(await haulRunning())) return notifyNotRunning(tab);
+  let page;
+  try {
+    page = await chrome.tabs.sendMessage(tab.id, { type: "page-links" }, { frameId: info.frameId ?? 0 });
+  } catch {
+    return toast(tab, "Haul can't read this page. Reload it and try again.");
+  }
+  let links = (page?.links || []).slice(0, 5000);
+  if (!links.length) return toast(tab, "There are no links on this page.");
+  const pageUrl = page.pageUrl || info.pageUrl || tab.url;
+  const body = {
+    links, pageUrl, pageTitle: page.pageTitle || tab.title, referrer: pageUrl,
+    // The page's own cookies: Haul sends them only to links on the page's site.
+    cookies: (await cookieHeader(pageUrl, storeId)) || undefined,
+    userAgent: navigator.userAgent,
+  };
+  let json = JSON.stringify(body);
+  if (json.length > MAX_LINKS_BYTES) {   // too much text: keep the addresses
+    body.links = links = links.map(({ url }) => ({ url }));
+    while ((json = JSON.stringify(body)).length > MAX_LINKS_BYTES) body.links = links = links.slice(0, Math.floor(links.length * 0.9));
+  }
+  let status = 0;
+  try {
+    const r = await fetch(HAUL + "/links", { method: "POST", headers: { "Content-Type": "application/json" }, body: json });
+    status = r.status;
+  } catch {}
+  if (status >= 200 && status < 300) {
+    toast(tab, `Sent ${links.length} link${links.length === 1 ? "" : "s"} to Haul: pick the ones to download there.`);
+  } else if (status === 0 && !(await haulRunning())) {
+    notifyNotRunning(tab);
+  } else {
+    toast(tab, NOT_YET);   // 404 (older Haul), 501 (no list window), 413, or the request was dropped
+  }
+  return status;
+}
+
 // --- Messages from the pages and the popup. ---------------------------------------------------------------
 chrome.runtime.onMessage.addListener((msg, sender, reply) => {
   switch (msg.type) {
-    case "alt":   // Alt pressed or released on a page
-      marks.altHeldSince = msg.down ? Date.now() : 0;
-      saveMarks();
+    case "keys": {   // modifier keys pressed or released (real key presses only)
+      const tabId = sender.tab?.id;
+      if (tabId == null) return;
+      const mods = msg.mods || {};
+      if (mods.alt || mods.shift || mods.ctrl || mods.meta) hints.keys[tabId] = { mods, at: Date.now() };
+      else delete hints.keys[tabId];
+      saveHints();
       return;
-    case "bypass":   // mouse down / click with Alt held
-      marks.bypass.push({ url: msg.url || "", at: Date.now() });
-      saveMarks();
-      if (msg.download && isFirefox && /^https?:/i.test(msg.url)) browserDownload(msg.url, sender);
+    }
+    case "click": {   // a real click on a link, or with a modifier key
+      const tabId = sender.tab?.id ?? null;
+      hints.clicks.push({ tabId, url: msg.url || "", mods: msg.mods || {}, at: Date.now() });
+      saveHints();
+      // Firefox ignores Alt-click on links (Chrome and Edge download the link): do what they do.
+      if (isFirefox && msg.link && msg.mods?.alt && /^https?:/i.test(msg.url || "")) {
+        settings().then((s) => {
+          if (s.bypassKey === "alt" && HaulRules.bypassHeld(msg.mods, s)) {
+            restartInBrowser(msg.url, { cookieStoreId: sender.tab?.cookieStoreId, incognito: sender.tab?.incognito, referrer: sender.url });
+          }
+        });
+      }
       return;
+    }
     case "form-post":
-      marks.posts.push({ url: msg.url || "", at: Date.now() });
-      saveMarks();
+      hints.posts.push({ tabId: sender.tab?.id ?? null, url: msg.url || "", at: Date.now() });
+      saveHints();
       return;
     case "download-page":
       cookieStoreFor(sender.tab)
@@ -226,20 +336,6 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
       return true;
   }
 });
-
-// Firefox ignores Alt-click on links (Chrome downloads the link). Do what Chrome does: a download by the extension,
-// which onCreated leaves alone ("started by an extension"), in the tab's cookie store (containers, private windows).
-const isFirefox = chrome.runtime.getURL("").startsWith("moz-extension:");
-function browserDownload(url, sender) {
-  const options = { url, saveAs: false };
-  if (sender.tab?.cookieStoreId) options.cookieStoreId = sender.tab.cookieStoreId;
-  if (sender.tab?.incognito) options.incognito = true;
-  const referrer = sender.url && /^https?:/i.test(sender.url) ? sender.url : "";
-  const withReferrer = referrer ? { ...options, headers: [{ name: "Referer", value: referrer }] } : options;
-  chrome.downloads.download(withReferrer)
-    .catch(() => chrome.downloads.download(options))
-    .catch((e) => console.warn("Haul: Firefox could not download the Alt-clicked link", e));
-}
 
 function toast(tab, text) {
   if (!tab?.id) return;

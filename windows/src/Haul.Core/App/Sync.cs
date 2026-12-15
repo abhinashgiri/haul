@@ -47,7 +47,12 @@ public sealed class SyncManager : IDisposable
         _store = store;
         _settings = settings;
         _time = time ?? TimeProvider.System;
-        _probe = probe ?? ((url, headers, ct) => Prober.ProbeAsync(url, headers, cancellationToken: ct));
+        _probe = probe ?? ((url, headers, ct) =>
+        {
+            // The download's own login travels as a credential, not in the link.
+            var clean = LinkCredentials.Strip(url, out var login);
+            return Prober.ProbeAsync(clean, headers, null, login, ct);
+        });
     }
 
     /// <summary>Checks due items every <paramref name="interval"/> (default 30 seconds).</summary>
@@ -100,7 +105,7 @@ public sealed class SyncManager : IDisposable
             RemoteInfo? remote = null;
             try
             {
-                var url = new Uri(item.Url);
+                var url = new Uri(_store.LinkForRunning(item));   // with the download's saved password, if any
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
                 timeout.CancelAfter(TimeSpan.FromSeconds(60));
                 remote = await _probe(url, item.RequestHeaders(), timeout.Token).ConfigureAwait(false);
