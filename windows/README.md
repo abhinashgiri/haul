@@ -3,18 +3,23 @@
 Work in progress. The plan, decisions and milestones are in [PLAN.md](PLAN.md); the Mac app and shared
 context are described in [../AGENTS.md](../AGENTS.md).
 
-**Status: M1 (download engine + `haul.exe`) done; M2 (video downloads) in progress.** No window or installer yet.
+**Status: M1 engine, M2 video, M3 browser bridge done; M4 app built and start-up tested on Windows CI.** No installer yet (M5).
 
 | Path | What it is |
 |---|---|
 | `src/Haul.Core/` | Engine (port of the Mac `SegmentedDownload`), prober, resume state (same JSON as the Mac), speed limits, per-server connection cap, Windows file-system bits (sparse files, Mark of the Web, safe names) |
 | `src/Haul.Core/Media*.cs`, `Tools.cs` | Video pipeline (port of the Mac `Media*.swift`): yt-dlp lookup, quality picker, streams through the engine, ffmpeg join, yt-dlp fallback for HLS; helpers run without a window and die with Haul (job object) |
+| `src/Haul.Core/Bridge/` | Browser bridge for the extension (127.0.0.1:17823) and extension setup (browser detection) |
+| `src/Haul.Core/App/` | App logic without UI: download queue, settings, scheduler, links (unit-tested on any OS) |
+| `src/Haul.App/` | `Haul.exe`, the WPF app: window, Add dialog, Settings, tray, extension setup |
 | `src/Haul.Cli/` | `haul.exe`, same options as the Mac `haul` |
 | `scripts/build-tools.sh` | Builds our own small LGPL ffmpeg/ffprobe (with LAME for MP3) and QuickJS for x64, ARM64 and 32-bit x86, cross-compiled on Linux (GitHub Actions) with pinned, checksummed sources |
 | `scripts/fetch-tools.py` | Downloads the bundled helpers (yt-dlp, QuickJS, ffmpeg) into `vendor/win-ARCH/`, refusing any file whose sha256 doesn't match |
 | `tests/Haul.Core.Tests/` | xUnit: unit tests + engine tests against `../Tests/rangeserver.py` |
 | `tests/cli_e2e.py` | End-to-end test of a published `haul.exe` (crash + resume, limits, errors, non-ASCII names) |
 | `tests/media_e2e.py`, `tests/media/` | Video end to end without YouTube: tiny synthetic DASH and HLS pages (quality list, video+audio join, M4A, MP3, crash + resume, speed limit, helpers die with haul.exe) |
+| `tests/app_smoke.py` | Starts the real Haul.exe and downloads through its bridge (Windows CI) |
+| `tests/extension/` | Playwright: the unchanged extension in Chromium against `haul.exe --bridge` |
 | `../.github/workflows/windows.yml` | CI on GitHub's Windows computers |
 
 ## Build and test

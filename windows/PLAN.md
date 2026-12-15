@@ -234,7 +234,13 @@ Mac app code, the extension's protocol and behaviour, the no-DRM/public-videos-o
   download's sha256, that the programs only use Windows' own DLLs, and the CPU type. CI tests use these builds;
   `fetch-tools.py --built` takes them (ARM64 also gets a native qjs). The BtbN pins stay only for local dev.
 - **M3** — bridge + setup window logic; Playwright extension test green in CI.
+  Done 2026-12-15: `Haul.Core/Bridge` (TcpListener on 127.0.0.1:17823, no admin rights), browser detection,
+  `haul.exe --bridge`; the unchanged extension catches downloads in Chromium on Windows CI, web pages refused.
 - **M4** — WPF app (window, add dialog, settings, tray, notifications).
+  Built 2026-12-15: `Haul.Core/App` (queue with named queues/priority, settings, scheduler with days, when-done,
+  skip rules, categories, links; unit-tested on the Mac) and `src/Haul.App` (WPF). CI's `tests/app_smoke.py`
+  starts the real Haul.exe on x64/x86/ARM64 and downloads through its bridge. Not yet clicked through by a person.
+  Known gaps: playlist grouping in the list; moving the Main queue vs named queues in the toolbar.
 - **M5** — installer + install test in CI; manual pass in the UTM VM.
 - **M6** — Haul for Windows 0.1.0: installer attached to a GitHub Release **only after the owner says so**; add a
   Windows section to `AGENTS.md`.
