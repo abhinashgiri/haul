@@ -8,14 +8,49 @@ const { DEFAULTS } = HaulRules;
 const isFirefox = chrome.runtime.getURL("").startsWith("moz-extension:");
 let appUp = { ok: false, at: 0, why: "not asked yet" };
 
+// Settings and the pause, kept in memory: read once when the background starts and updated on every change, so a
+// new download never waits for storage (Firefox's storage can take seconds on first use on a busy PC, and Firefox
+// can't pause a download while we wait). null = not read yet.
+let settingsNow = null;
+let pausedNow = null;
+// storage.sync can be slow to answer the first time (Firefox opens its sync database then): a copy in storage.local
+// answers if sync hasn't within a second. No copy yet means the settings were never read in this profile: defaults.
+function keepSettingsCopy() { chrome.storage.local.set({ settingsCopy: settingsNow }).catch(() => {}); }
+function settingsFromCopy() {
+  return chrome.storage.local.get("settingsCopy")
+    .then((v) => { settingsNow ||= { ...DEFAULTS, ...(v.settingsCopy || {}) }; })
+    .catch(() => {});
+}
+const settingsReady = new Promise((resolve) => {
+  const fromSync = chrome.storage.sync.get(Object.keys(DEFAULTS))
+    .then((v) => { settingsNow = { ...DEFAULTS, ...v }; keepSettingsCopy(); });
+  fromSync.then(resolve, () => settingsFromCopy().then(resolve));
+  setTimeout(() => { if (!settingsNow) settingsFromCopy().then(() => { if (settingsNow) resolve(); }); }, 1000);
+});
+const pausedReady = chrome.storage.local.get("pausedUntil")
+  .then((v) => { pausedNow ??= v.pausedUntil || 0; })
+  .catch(() => { pausedNow ??= 0; });
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === "sync") {
+    const changed = {};
+    for (const key of Object.keys(DEFAULTS)) if (key in changes) changed[key] = changes[key].newValue ?? DEFAULTS[key];
+    if (settingsNow) { Object.assign(settingsNow, changed); keepSettingsCopy(); }
+  }
+  if (area === "local" && "pausedUntil" in changes) pausedNow = changes.pausedUntil.newValue || 0;
+});
+
 async function settings() {
-  return { ...DEFAULTS, ...(await chrome.storage.sync.get(Object.keys(DEFAULTS))) };
+  if (!settingsNow) await settingsReady;
+  return { ...DEFAULTS, ...settingsNow };
 }
 
-async function pausedUntil() {
-  const { pausedUntil = 0 } = await chrome.storage.local.get("pausedUntil");
-  return pausedUntil;
+// Waits at most `ms` for `promise`; then gives `fallback` instead.
+function within(promise, ms, fallback) {
+  let timer;
+  return Promise.race([promise, new Promise((resolve) => { timer = setTimeout(() => resolve(fallback), ms); })])
+    .finally(() => clearTimeout(timer));
 }
+const LATE = Symbol("too slow");
 
 // Is the Haul app running? Kept warm (a ping at start-up and every 30 s by an alarm, which also wakes Firefox's
 // event page), so a new download almost never waits for a check: Firefox can't pause downloads, and a small file
@@ -144,8 +179,9 @@ function note(tabId, kind, entry) {
 }
 
 // The notes as rules.js wants them (flat lists).
-async function hintsNow() {
-  await hintsReady;
+let hintsLoaded = false;
+hintsReady.then(() => { hintsLoaded = true; });
+function hintsNow() {
   pruneHints();
   const flat = { keys: {}, clicks: [], posts: [], requests: [] };
   for (const [tabId, t] of Object.entries(hintTabs)) {
@@ -178,15 +214,36 @@ async function tabOf(item, h) {
   const seen = [...h.requests, ...h.clicks].filter((m) => m.tabId != null && urls.some((u) => HaulRules.sameUrl(u, m.url)));
   if (!seen.length) return { tabId: null, tabUrl: "" };
   const tabId = seen.sort((a, b) => b.at - a.at)[0].tabId;
-  let tabUrl = "";
-  try { tabUrl = (await chrome.tabs.get(tabId))?.url || ""; } catch {}
+  let tabUrl = null;   // null: couldn't be read in time
+  try {
+    const tab = await within(chrome.tabs.get(tabId), 500, LATE);
+    tabUrl = tab === LATE ? null : tab?.url || "";
+  } catch { tabUrl = ""; }
   return { tabId, tabUrl };
 }
 
-async function reasonToSkip(item, s) {
-  const [h, paused] = await Promise.all([hintsNow(), pausedUntil()]);
-  const ctx = { now: Date.now(), pausedUntil: paused, mac, ...h, ...(await tabOf(item, h)) };
-  return HaulRules.skipReason(item, s, ctx);
+// Why the download stays in the browser ("" = Haul takes it). Every step is bounded; whatever can't be known in
+// time gives the safe answer (the browser keeps the download). `stages` collects how long each step took.
+async function reasonToSkip(item, stages) {
+  const timed = async (name, promise, ms) => {
+    const t = Date.now();
+    const value = await within(promise, ms, LATE);
+    stages.push(`${name} ${Date.now() - t}ms${value === LATE ? " (too slow)" : ""}`);
+    return value;
+  };
+  const s = settingsNow ? { ...settingsNow } : await timed("settings", settingsReady.then(() => ({ ...settingsNow })), 1500);
+  if (s === LATE) return "the settings couldn't be read in time";
+  const paused = pausedNow ?? await timed("pause", pausedReady.then(() => pausedNow), 1000);
+  if (paused === LATE) return "the pause setting couldn't be read in time";
+  // Notes from pages arrive in memory at once; storage only adds the ones from before a restart of the background.
+  if (!hintsLoaded) await timed("saved notes", hintsReady, 1000);   // too slow: go on with the notes in memory
+  const h = hintsNow();
+  const tab = await timed("tab", tabOf(item, h), 800);
+  if (tab === LATE || tab.tabUrl === null) {
+    if (String(s.siteExceptions || "").trim()) return "the download's tab couldn't be read in time (site exceptions)";
+  }
+  const where = tab === LATE ? { tabId: null, tabUrl: "" } : { tabId: tab.tabId, tabUrl: tab.tabUrl || "" };
+  return HaulRules.skipReason(item, s, { now: Date.now(), pausedUntil: paused, mac, ...h, ...where });
 }
 
 // --- Catch downloads the moment the browser starts them and give them to Haul instead. ----------------------
@@ -214,22 +271,30 @@ chrome.downloads.onCreated.addListener(async (item) => {
   log(`new download (${item.state}${item.byExtensionId ? ", by an extension" : ""})`);
   const known = haulStatusKnown();
   const running = haulRunning();   // answered from the warm status, or a ping in parallel with the rules
-  const s = await settings();
-  let why = await reasonToSkip(item, s);
-  if (why) return log("left to the browser: " + why);
-  if (!(await running)) return log(`left to the browser: Haul isn't running (${appUp.why})`);
+  // Every wait before the browser lets go of the download is bounded; `stages` names the slow one if any.
+  const stages = [];
+  const took = () => (stages.length ? ` [${stages.join(", ")}]` : "");
+  let why = await reasonToSkip(item, stages);
+  if (why) return log("left to the browser: " + why + took());
+  const t = Date.now();
+  const up = await within(running, 3500, false);
+  stages.push(`Haul ${Date.now() - t}ms`);
+  if (!up) return log(`left to the browser: Haul isn't running (${appUp.why})` + took());
   // The click note from the page may arrive just after the download starts: look once more.
-  why = await reasonToSkip(item, s);
-  if (why) return log("left to the browser: " + why);
+  why = await reasonToSkip(item, stages);
+  if (why) return log("left to the browser: " + why + took());
 
+  const t2 = Date.now();
   try {
     await (isFirefox ? chrome.downloads.cancel(item.id) : chrome.downloads.pause(item.id));
   } catch (e) {
-    return log(`left to the browser: couldn't ${isFirefox ? "cancel" : "pause"} it (${e?.message || e})`);
+    stages.push(`${isFirefox ? "cancel" : "pause"} ${Date.now() - t2}ms (failed)`);
+    return log(`left to the browser: couldn't ${isFirefox ? "cancel" : "pause"} it (${e?.message || e})` + took());
   }
+  stages.push(`${isFirefox ? "cancel" : "pause"} ${Date.now() - t2}ms`);
   const [held] = await chrome.downloads.search({ id: item.id }).catch(() => []);
   if (held?.state === "complete") return log("left to the browser: it finished before Haul could take it");
-  log(`${isFirefox ? "cancelled in Firefox" : "paused"}, asking Haul (Haul status ${known ? "known" : "checked now"}: ${appUp.why})`);
+  log(`${isFirefox ? "cancelled in Firefox" : "paused"}, asking Haul (Haul status ${known ? "known" : "checked now"}: ${appUp.why})${took()}`);
 
   const name = HaulRules.fileName(item);
   try {
