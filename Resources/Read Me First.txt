@@ -46,6 +46,11 @@ Note: leave the "Browser Extension" folder where it is. Chrome
 loads the extension from it each time it starts. Chrome may remind
 you that a "developer mode" extension is on. That's fine; keep it.
 
+Firefox: the same window has a Firefox part. Firefox only keeps
+add-ons signed by Mozilla. Until Haul's is signed, Firefox can load
+it only until you quit Firefox, so you repeat those steps after each
+Firefox restart. (Or just copy links: Haul offers to download them.)
+
 
 USING HAUL
 ----------
@@ -58,3 +63,10 @@ USING HAUL
 - The arrow icon in the menu bar shows your downloads and speed.
 
 If Haul is closed, your browser simply downloads things itself as usual.
+
+
+LICENCES
+--------
+Haul includes FFmpeg and LAME (LGPL), QuickJS-ng (MIT) and yt-dlp
+(Unlicense). Their licences, and how they were built, are in the
+"Licenses" folder in this window.
