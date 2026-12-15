@@ -14,6 +14,7 @@ namespace Haul.App;
 public static partial class Theme
 {
     public static bool IsDark { get; private set; }
+    static ResourceDictionary? _colors;
 
     /// <summary>Reads Windows' "apps use light theme" switch (missing on old Windows 10 = light).</summary>
     public static bool WindowsPrefersDark()
@@ -53,8 +54,12 @@ public static partial class Theme
             Brush("Line", "#DDDDDD"); Brush("Accent", "#0067C0"); Brush("AccentDim", "#6FA8DC"); Brush("Track", "#E3E3E3");
             Brush("Good", "#0F7B0F"); Brush("Bad", "#C42B1C"); Brush("DropBg", "#FFFFFF");
         }
+        // Swap only our own colours. Setting ThemeMode adds WPF's Fluent styles to the same list; replacing
+        // "slot 0" removed them, and every BasedOn="{StaticResource {x:Type ...}}" then failed to load.
         var merged = Application.Current.Resources.MergedDictionaries;
-        if (merged.Count == 0) merged.Add(d); else merged[0] = d;
+        if (_colors is not null) merged.Remove(_colors);
+        merged.Add(d);
+        _colors = d;
         foreach (Window w in Application.Current.Windows) SetTitleBar(w);
     }
 

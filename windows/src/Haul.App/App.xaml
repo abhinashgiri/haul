@@ -3,11 +3,7 @@
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              ShutdownMode="OnExplicitShutdown">
   <Application.Resources>
-    <ResourceDictionary>
-      <ResourceDictionary.MergedDictionaries>
-        <!-- Slot 0: colours, replaced by Theme.Apply (light or dark). -->
-        <ResourceDictionary />
-      </ResourceDictionary.MergedDictionaries>
-    </ResourceDictionary>
+    <!-- Colours (light/dark) are added by Theme.Apply at start-up. -->
+    <ResourceDictionary />
   </Application.Resources>
 </Application>

@@ -83,7 +83,6 @@ public partial class App : Application
         });
         Settings.Changed += (_, _) => Dispatcher.BeginInvoke(OnSettingsChanged);
 
-        _main = new MainWindow();
         Store.Start();
         Scheduler.Start();
         UpdateBridge();
@@ -95,6 +94,8 @@ public partial class App : Application
             WindowsIntegration.InstallBundledTools();
             try { ExtensionSetup.Sync(); } catch (Exception) { }
         });
+        // The window comes last: catching browser downloads and the queue must work even if it fails to load.
+        _main = new MainWindow();
         _instance.Listen(args => Dispatcher.BeginInvoke(() => HandleArguments(args, fromOtherLaunch: true)));
 
         bool hidden = e.Args.Contains(WindowsIntegration.HiddenArgument);
