@@ -734,8 +734,10 @@ public sealed class SegmentedDownload
             if (!File.Exists(PartPath) || !File.Exists(StatePath)) return null;
             var state = JsonSerializer.Deserialize(File.ReadAllBytes(StatePath), StateJson.Default.PersistedState);
             if (state is null || state.Size != info.Size || state.Segments.Count == 0) return null;
-            if (Settings.ResumeKey is { } key) return state.Key == key ? state.Segments : null;
-            if (!SameUrl(state.Url, info.OriginalUrl)) return null;
+            // A resume key replaces only the "same URL" check (signed links expire, "Refresh download address"
+            // swaps the link); the file must still be unchanged on the server, or old and new bytes would mix.
+            if (Settings.ResumeKey is { } key) { if (state.Key != key) return null; }
+            else if (!SameUrl(state.Url, info.OriginalUrl)) return null;
             if (state.ETag is { } oldTag && info.ETag is { } newTag && oldTag != newTag) return null;
             if (state.ETag is null && state.LastModified is { } oldDate && info.LastModified is { } newDate && oldDate != newDate) return null;
             // Never trust a state that doesn't describe this file exactly.

@@ -1,0 +1,189 @@
+namespace Haul.Core.App;
+
+/// <summary>Everything a runner needs to perform one download. Built by the store when it starts an item.</summary>
+public sealed class DownloadJob
+{
+    /// <summary>A copy of the item as it was when it started.</summary>
+    public required DownloadItem Item { get; init; }
+    public required int Connections { get; init; }
+    public required bool Adaptive { get; init; }
+    /// <summary>The download's own limiter first, then the total limiter shared by all downloads. Rates change live.</summary>
+    public required IReadOnlyList<SpeedLimiter> Limiters { get; init; }
+    public required ConnectionGate Gate { get; init; }
+    /// <summary>Connections remembered for a host (HostMemory), or null.</summary>
+    public required Func<Uri, int?> RememberedConnections { get; init; }
+    /// <summary>Progress and discoveries (video title, quality…). Safe to call from any thread, as often as wanted.</summary>
+    public required Action<RunnerUpdate> Report { get; init; }
+}
+
+/// <summary>What a runner tells the store while working. Null fields mean "unchanged".</summary>
+public sealed record RunnerUpdate
+{
+    public DownloadPhase Phase { get; init; } = DownloadPhase.Downloading;
+    public long Received { get; init; }
+    public long? Total { get; init; }
+    public double BytesPerSecond { get; init; }
+    public int Connections { get; init; }
+    public IReadOnlyList<SegmentSnapshot>? Segments { get; init; }
+    public string? Title { get; init; }
+    public string? QualityId { get; init; }
+    public string? QualityLabel { get; init; }
+    public string? VideoId { get; init; }
+    public string? Thumbnail { get; init; }
+    public string? Note { get; init; }
+}
+
+/// <param name="SavedPath">Where the finished file is.</param>
+/// <param name="BestConnections">For adaptive file downloads: the connection count that worked best (HostMemory).</param>
+public sealed record DownloadResult(string SavedPath, int? BestConnections = null);
+
+/// <summary>
+/// Performs downloads for <see cref="DownloadStore"/>. The real one is <see cref="EngineRunner"/>; tests use fakes.
+/// </summary>
+public interface IDownloadRunner
+{
+    /// <summary>
+    /// Downloads and returns the saved file. When <paramref name="stop"/> fires, stop soon keeping partial data
+    /// (throw <see cref="HaulException"/> Paused or <see cref="OperationCanceledException"/>).
+    /// </summary>
+    Task<DownloadResult> RunAsync(DownloadJob job, CancellationToken stop);
+
+    /// <summary>Deletes what a stopped download left behind (the item was removed).</summary>
+    void DeletePartialFiles(DownloadItem item);
+}
+
+/// <summary>The real runner: <see cref="SegmentedDownload"/> for files, <see cref="MediaDownload"/> for videos.</summary>
+public sealed class EngineRunner : IDownloadRunner
+{
+    public async Task<DownloadResult> RunAsync(DownloadJob job, CancellationToken stop)
+    {
+        var item = job.Item;
+        var url = new Uri(item.Url);
+        DownloadResult result = item.Kind == DownloadKind.File
+            ? await RunFileAsync(job, url, stop).ConfigureAwait(false)
+            : await RunVideoAsync(job, url, stop).ConfigureAwait(false);
+        Uri.TryCreate(item.Referrer, UriKind.Absolute, out var referrer);
+        FileSystem.AddMarkOfTheWeb(result.SavedPath, url, referrer);
+        return result;
+    }
+
+    static async Task<DownloadResult> RunFileAsync(DownloadJob job, Uri url, CancellationToken stop)
+    {
+        var item = job.Item;
+        var options = new SegmentedDownload.Options
+        {
+            Connections = job.Connections,
+            Adaptive = job.Adaptive,
+            Limiters = [.. job.Limiters],
+            ConnectionGate = job.Gate,
+            ResumeKey = item.ResumeKey,
+            StartConnections = job.RememberedConnections(url),
+        };
+        foreach (var (k, v) in item.RequestHeaders()) options.Headers[k] = v;
+        var engine = new SegmentedDownload(url, Path.Combine(item.Folder, item.FileName ?? FileNames.Sanitize(url.Segments.LastOrDefault() ?? "download")), options)
+        {
+            OnProgress = p => job.Report(new RunnerUpdate
+            {
+                Phase = DownloadPhase.Downloading,
+                Received = p.Received,
+                Total = p.Total,
+                BytesPerSecond = p.BytesPerSecond,
+                Connections = p.ActiveConnections,
+                Segments = p.Segments,
+            }),
+        };
+        string saved = await engine.RunAsync(cancellationToken: stop).ConfigureAwait(false);
+        return new DownloadResult(saved, job.Adaptive ? engine.BestConnections : null);
+    }
+
+    static async Task<DownloadResult> RunVideoAsync(DownloadJob job, Uri url, CancellationToken stop)
+    {
+        var item = job.Item;
+        job.Report(new RunnerUpdate { Phase = DownloadPhase.LookingUp, Note = "Looking up the video…" });
+        MediaInfo info;
+        try { info = await MediaDownload.FetchInfoAsync(url, cancellationToken: stop).ConfigureAwait(false); }
+        catch (OperationCanceledException) { throw HaulException.Paused(); }
+        stop.ThrowIfCancellationRequested();
+        var choices = QualityPicker.Options(info);
+        var option = choices.FirstOrDefault(o => o.Id == item.QualityId)
+            ?? QualityPicker.Match(item.QualityId ?? "", choices)
+            ?? QualityPicker.DefaultOption(choices)
+            ?? throw HaulException.Tool("No downloadable formats on this page.");
+        job.Report(new RunnerUpdate
+        {
+            Phase = DownloadPhase.Downloading,
+            Title = info.DisplayTitle,
+            QualityId = option.Id,
+            QualityLabel = option.Label,
+            VideoId = info.Id,
+            Thumbnail = info.Thumbnail,
+            Total = option.EstimatedSize,
+        });
+        Uri? streamUrl = Uri.TryCreate(option.Video?.Url ?? option.Audio?.Url, UriKind.Absolute, out var s) ? s : null;
+        var media = new MediaDownload(info, option, item.Folder, job.Connections)
+        {
+            Adaptive = job.Adaptive,
+            Limiters = [.. job.Limiters],
+            ConnectionGate = job.Gate,
+            StartConnections = job.RememberedConnections(streamUrl ?? url),
+            OnProgress = p => job.Report(p.Phase switch
+            {
+                MediaDownload.Phase.Downloading => new RunnerUpdate
+                {
+                    Phase = DownloadPhase.Downloading,
+                    Received = p.Received,
+                    Total = p.Total,
+                    BytesPerSecond = p.BytesPerSecond,
+                    Connections = p.Connections,
+                },
+                MediaDownload.Phase.Merging => new RunnerUpdate { Phase = DownloadPhase.Merging, Note = "Joining video and audio…" },
+                _ => new RunnerUpdate { Phase = DownloadPhase.Converting, Note = "Converting to MP3…" },
+            }),
+        };
+        string saved = await media.RunAsync(stop).ConfigureAwait(false);
+        return new DownloadResult(saved);
+    }
+
+    public void DeletePartialFiles(DownloadItem item)
+    {
+        try
+        {
+            if (item.Kind == DownloadKind.File && item.FileName is { } name)
+            {
+                string dest = Path.Combine(item.Folder, name);
+                File.Delete(dest + ".haul");
+                File.Delete(dest + ".haul-state");
+            }
+            else if (item.Kind == DownloadKind.Video && item.VideoId is { } id && item.QualityId is { } q)
+            {
+                string work = Path.Combine(item.Folder, ".haul-media", FileNames.Sanitize($"{id}-{q}"));
+                if (Directory.Exists(work)) Directory.Delete(work, recursive: true);
+                string parent = Path.Combine(item.Folder, ".haul-media");
+                if (Directory.Exists(parent) && !Directory.EnumerateFileSystemEntries(parent).Any()) Directory.Delete(parent);
+            }
+        }
+        catch (Exception) { /* best effort */ }
+    }
+}
+
+/// <summary>
+/// Windows-only things the app does for the store; the WPF app implements it (tests use a fake).
+/// Calls may come from any thread.
+/// </summary>
+public interface ISystemActions
+{
+    /// <summary>Keep the PC awake while downloading (SetThreadExecutionState); false when nothing runs.</summary>
+    void KeepAwake(bool on);
+
+    /// <summary>
+    /// Everything finished and Settings say to sleep / hibernate / shut down / close Haul. Never called with
+    /// <see cref="WhenDoneAction.Nothing"/>. The UI may show a short countdown the user can cancel.
+    /// </summary>
+    void PerformWhenDone(WhenDoneAction action);
+
+    /// <summary>Ask Windows' antivirus to check a finished file (IAttachmentExecute::Save). Fire and forget.</summary>
+    void ScanFile(string path, string sourceUrl, string? referrer);
+
+    /// <summary>Move a finished file to the Recycle Bin ("Remove and delete file"). Return false if it couldn't.</summary>
+    bool RecycleFile(string path);
+}

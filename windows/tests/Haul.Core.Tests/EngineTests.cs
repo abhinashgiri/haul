@@ -165,6 +165,28 @@ public class EngineTests : IDisposable
     }
 
     [Fact]
+    public async Task ResumeKeyStillStartsOverWhenTheFileChanged()
+    {
+        // The app gives every download a resume key (so "Refresh download address" keeps progress). A file that
+        // changed on the server, even at the same size, must still not be mixed with the old part.
+        _files.Make("doc.bin", 8_000_000, seed: 1);
+        using var server = new RangeServer(_files.Served, "--per-conn", "2M");
+        string destination = Path.Combine(_files.Out, "doc.bin");
+        var options = Fixed(2); options.ResumeKey = "haul-test";
+        var first = new SegmentedDownload(server.Url("doc.bin"), destination, options);
+        var run = first.RunAsync();
+        await Task.Delay(1200);
+        first.Pause();
+        await Assert.ThrowsAsync<HaulException>(() => run);
+
+        string changed = _files.Make("doc.bin", 8_000_000, seed: 2);
+        File.SetLastWriteTimeUtc(changed, DateTime.UtcNow.AddMinutes(5));
+        var again = Fixed(8); again.ResumeKey = "haul-test";
+        string saved = await new SegmentedDownload(new Uri(server.Url("doc.bin") + "?refreshed=1"), destination, again).RunAsync();
+        Assert.Equal(TestFiles.Sha(changed), TestFiles.Sha(saved));
+    }
+
+    [Fact]
     public async Task CancelDeletesThePartialFile()
     {
         _files.Make("big.bin", 8_000_000);
