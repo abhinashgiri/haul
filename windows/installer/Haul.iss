@@ -222,10 +222,20 @@ procedure DelTreeRetry(Dir: String);
 var
   I: Integer;
 begin
+  if not DirExists(Dir) then begin
+    Log('Nothing to remove at ' + Dir);
+    Exit;
+  end;
   for I := 1 to 20 do begin
-    if not DirExists(Dir) then Exit;
-    DelTree(Dir, True, True, True);
-    if not DirExists(Dir) then Exit;
+    if not DirExists(Dir) then begin
+      Log('Removed ' + Dir);
+      Exit;
+    end;
+    if not DelTree(Dir, True, True, True) then Log('DelTree reported a problem with ' + Dir + ' (try ' + IntToStr(I) + ')');
+    if not DirExists(Dir) then begin
+      Log('Removed ' + Dir);
+      Exit;
+    end;
     Sleep(500);
   end;
   Log('Could not fully remove ' + Dir);
@@ -318,7 +328,7 @@ begin
     DelTreeRetry(ExpandConstant('{localappdata}\Haul\bin'));
     if RemoveUserData then begin
       Log('Removing settings and download list in ' + ExpandConstant('{localappdata}\Haul'));
-      DelTree(ExpandConstant('{localappdata}\Haul'), True, True, True);
+      DelTreeRetry(ExpandConstant('{localappdata}\Haul'));
     end;
   end;
 end;

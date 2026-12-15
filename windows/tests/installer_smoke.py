@@ -301,8 +301,14 @@ if not check(reg_value(RUN_KEY, "Haul") is None, "start-with-Windows entry remov
     show_log(os.path.join(logs, "uninstall.log"))
 check(uninstall_entry() is None, "uninstall entry removed")
 check(os.path.isfile(keep), r"settings in %LOCALAPPDATA%\Haul kept")
+print(f"   (%LOCALAPPDATA%\\Haul here is {DATA})", flush=True)
 if not check(not os.path.exists(os.path.join(DATA, "bin")), r"helper copies in %LOCALAPPDATA%\Haul\bin removed"):
-    print(f"   left in bin: {os.listdir(os.path.join(DATA, 'bin'))}", flush=True)
+    bin_dir = os.path.join(DATA, "bin")
+    print(f"   now {time.strftime('%H:%M:%S')}; left in {bin_dir}:", flush=True)
+    for name in sorted(os.listdir(bin_dir)):
+        st = os.stat(os.path.join(bin_dir, name))
+        print(f"     {name}: created {time.strftime('%H:%M:%S', time.localtime(st.st_ctime))}, "
+              f"modified {time.strftime('%H:%M:%S', time.localtime(st.st_mtime))}, {st.st_size} bytes", flush=True)
     show_processes()
     show_log(os.path.join(logs, "uninstall.log"))
 
