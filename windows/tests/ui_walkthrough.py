@@ -1041,7 +1041,15 @@ def import_list(step):
 
 
 def selected_count():
-    """How many rows of the download list UI Automation reports as selected (-1 if it can't tell)."""
+    """Rows selected: UI Automation's count, and Haul's own (the status bar says "N selected")."""
+    try:
+        status = child(main_hwnd[0], auto_id="StatusText").window_text()
+    except Exception:
+        status = "?"
+    return f"{_uia_selected()} on screen; Haul: {status!r}"
+
+
+def _uia_selected():
     try:
         lst = child(main_hwnd[0], auto_id="List")
         return len(lst.iface_selection.GetCurrentSelection())

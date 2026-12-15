@@ -354,11 +354,15 @@ public partial class MainWindow : Window
         UpdateStatus();
     }
 
+    void List_SelectionChanged(object sender, SelectionChangedEventArgs e) => UpdateStatus();
+
     void UpdateStatus()
     {
         int running = _rows.Count(r => r.Item.State == DownloadState.Running);
         int waiting = _rows.Count(r => r.Item.State is DownloadState.Queued or DownloadState.Scheduled);
-        StatusText.Text = $"{_rows.Count} downloads  ·  {running} downloading  ·  {waiting} waiting";
+        int selected = List.SelectedItems.Count;
+        StatusText.Text = $"{_rows.Count} downloads  ·  {running} downloading  ·  {waiting} waiting"
+            + (selected > 1 ? $"  ·  {selected} selected" : "");
         double speed = _app.Store.TotalSpeed;
         SpeedText.Text = speed > 0 ? "Total speed: " + Format.Speed(speed) : "";
         int limit = _app.Settings.Current.TotalSpeedLimitKB;
