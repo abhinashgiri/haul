@@ -1,0 +1,117 @@
+Haul for Windows - third-party software notices
+================================================
+
+Haul includes the following programs made by other people. Each keeps its own licence. The full licence
+texts for ffmpeg, LAME and QuickJS-ng are in the "tools" folder next to Haul.exe (LICENSE-ffmpeg.txt,
+LICENSE-lame.txt, LICENSE-quickjs.txt), together with BUILDINFO.txt, which records exactly how they were built.
+
+The helper programs are separate .exe files in the "tools" folder. Haul runs them; it does not link to them.
+You may replace any of them with your own build.
+
+
+1. FFmpeg 8.0.4 (ffmpeg.exe, ffprobe.exe)
+-----------------------------------------
+Licence: GNU Lesser General Public License, version 2.1 or later (LGPL-2.1-or-later).
+Built by the Haul project from the unmodified source release:
+  https://ffmpeg.org/releases/ffmpeg-8.0.4.tar.xz
+  sha256 4ac09a40b68b0d5328c195b264ed92021d821bfc26dfba80c3be25c47aec2e3a
+Project and licence: https://ffmpeg.org/  https://ffmpeg.org/legal.html
+No GPL or non-free parts are enabled (no --enable-gpl, --enable-nonfree or --enable-version3).
+Configuration (ARCH is x86_64, aarch64 or x86; TRIPLE the matching llvm-mingw target):
+  --target-os=mingw32 --arch=ARCH --enable-cross-compile --cross-prefix=TRIPLE- --cc=TRIPLE-clang
+  --pkg-config=false --extra-ldflags=-static
+  --disable-x86asm --disable-doc --disable-ffplay --disable-network --disable-autodetect
+  --enable-static --disable-shared --disable-everything
+  --enable-ffmpeg --enable-ffprobe --enable-swresample
+  --enable-libmp3lame --enable-encoder=libmp3lame,aac
+  --enable-protocol=file,pipe
+  --enable-demuxer=mov,matroska,mpegts,aac,mp3,ogg,flac,wav
+  --enable-muxer=mp4,mov,ipod,matroska,webm,mp3,adts,ogg,opus,flac
+  --enable-decoder=aac,mp3,mp3float,opus,vorbis,flac,pcm_s16le,ac3,eac3
+  --enable-parser=aac,h264,hevc,vp9,av1,opus,vorbis,mpegaudio,flac,ac3
+  --enable-bsf=aac_adtstoasc,h264_mp4toannexb,hevc_mp4toannexb,vp9_superframe,extract_extradata,av1_frame_merge
+  --enable-filter=aresample,aformat,anull,null,copy,acopy
+  (32-bit x86 build also: -msse2)
+Compiler: llvm-mingw 20261202 (UCRT)
+  https://github.com/mstorsjo/llvm-mingw/releases/tag/20261202
+The complete build script (windows/scripts/build-tools.sh in Haul's source) downloads exactly these sources,
+checks their sha256 and builds ffmpeg.exe and ffprobe.exe. The exact command lines used for this copy are in
+tools\BUILDINFO.txt. If you would like the build script or the sources from us, ask whoever gave you Haul.
+
+
+2. LAME 3.100 (MP3 encoder, built into ffmpeg.exe)
+--------------------------------------------------
+Licence: GNU Library/Lesser General Public License, version 2 or later (see tools\LICENSE-lame.txt).
+Unmodified source release:
+  https://downloads.sourceforge.net/project/lame/lame/3.100/lame-3.100.tar.gz
+  sha256 ddfe36cab873794038ae2c1210557ad34857a4b6bdc515785d1da9e175b1da1e
+Project: https://lame.sourceforge.io/
+Configuration: --disable-shared --enable-static --disable-frontend CFLAGS="-O2 -w" (32-bit: plus -msse2).
+Build change: the line "lame_init_old" is removed from include/libmp3lame.sym (a known LAME 3.100 build bug).
+
+
+3. yt-dlp 2026.12.06 (yt-dlp.exe)
+---------------------------------
+Licence: The Unlicense (public domain dedication): https://unlicense.org/
+Official release file, unchanged (yt-dlp.exe, yt-dlp_arm64.exe or yt-dlp_x86.exe, installed as yt-dlp.exe):
+  https://github.com/yt-dlp/yt-dlp/releases/tag/2026.12.06
+The yt-dlp program file also contains Python and other libraries under their own licences; they are listed
+in the THIRD_PARTY_LICENSES file published with that yt-dlp release (link above).
+Haul lets yt-dlp update itself in %LOCALAPPDATA%\Haul\bin.
+
+
+4. QuickJS-ng 0.18.0 (qjs.exe)
+------------------------------
+Licence: MIT (see tools\LICENSE-quickjs.txt).
+Copyright: Fabrice Bellard, Charlie Gordon and the QuickJS-ng authors (exact notice in tools\LICENSE-quickjs.txt).
+64-bit Intel/AMD and 32-bit: official release file https://github.com/quickjs-ng/quickjs/releases/tag/v0.18.0
+ARM64: built by the Haul project from https://github.com/quickjs-ng/quickjs/archive/refs/tags/v0.18.0.tar.gz
+  (sha256 28bcd89aa3683fd2a946537e5ce3f11cc46b5cbf3383c7561aaef3df5ff9f1dd), CMake target qjs_exe,
+  -DQJS_BUILD_CLI_STATIC=ON, llvm-mingw 20261202.
+
+
+5. .NET 10 runtime and WPF (inside Haul.exe and haul-cli.exe)
+-------------------------------------------------------------
+Licence: MIT. Copyright (c) .NET Foundation and Contributors.
+  https://github.com/dotnet/runtime/blob/main/LICENSE.TXT
+  https://github.com/dotnet/wpf/blob/main/LICENSE.TXT
+  https://github.com/dotnet/winforms/blob/main/LICENSE.TXT
+Third-party notices for the .NET runtime:
+  https://github.com/dotnet/runtime/blob/main/THIRD-PARTY-NOTICES.TXT
+
+
+MIT License (for QuickJS-ng and .NET)
+-------------------------------------
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the Software without restriction, including without limitation
+the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and
+to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO
+THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+IN THE SOFTWARE.
+
+
+The Unlicense (for yt-dlp)
+--------------------------
+This is free and unencumbered software released into the public domain.
+
+Anyone is free to copy, modify, publish, use, compile, sell, or distribute this software, either in source code
+form or as a compiled binary, for any purpose, commercial or non-commercial, and by any means.
+
+In jurisdictions that recognize copyright laws, the author or authors of this software dedicate any and all
+copyright interest in the software to the public domain. We make this dedication for the benefit of the public at
+large and to the detriment of our heirs and successors. We intend this dedication to be an overt act of
+relinquishment in perpetuity of all present and future rights to this software under copyright law.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO
+THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,
+ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+For more information, please refer to <https://unlicense.org/>

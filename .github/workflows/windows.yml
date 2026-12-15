@@ -214,3 +214,111 @@ jobs:
         run: |
           $env:DOTNET_ROOT = "C:\does-not-exist"
           python -I tests/media_e2e.py "$PWD/artifacts/win-arm64/haul.exe" "$PWD/../Tests/rangeserver.py" "$PWD/vendor/win-arm64"
+
+  installer:
+    name: Build the installer (x64 + ARM64 + 32-bit in one)
+    needs: build-tools
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: windows
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          global-json-file: windows/global.json
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Cache helper downloads
+        uses: actions/cache@v6
+        with:
+          path: windows/vendor/downloads
+          key: tools-installer-${{ hashFiles('windows/scripts/fetch-tools.py') }}
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: tools-win-*
+          path: windows/built
+      - name: Fetch helpers (pinned sha256) + our own ffmpeg/QuickJS builds, all three
+        run: python -I scripts/fetch-tools.py --built built x64 arm64 x86
+      - name: Version (from Directory.Build.props)
+        id: version
+        shell: pwsh
+        run: |
+          $v = (Select-Xml -Path Directory.Build.props -XPath '//Version').Node.InnerText.Trim()
+          if (-not $v) { throw "no <Version> in Directory.Build.props" }
+          "version=$v" >> $env:GITHUB_OUTPUT
+          "Haul $v"
+      - name: Publish Haul.exe and haul.exe (self-contained) for x64, ARM64, x86
+        shell: pwsh
+        run: |
+          foreach ($rid in "win-x64", "win-arm64", "win-x86") {
+            dotnet publish src/Haul.App -c Release -r $rid -o "app/$rid"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            dotnet publish src/Haul.Cli -c Release -r $rid -o "artifacts/$rid"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          Get-ChildItem app, artifacts, vendor -Recurse -File -Include *.exe | Select-Object FullName, Length | Format-Table -AutoSize
+      - name: Find Inno Setup (install it if this image has none)
+        id: iscc
+        shell: pwsh
+        run: |
+          function Find-Iscc {
+            $c = @("${env:ProgramFiles(x86)}\Inno Setup 7\ISCC.exe", "$env:ProgramFiles\Inno Setup 7\ISCC.exe",
+                   "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "$env:ProgramFiles\Inno Setup 6\ISCC.exe") |
+                 Where-Object { Test-Path $_ } | Select-Object -First 1
+            if (-not $c) { $c = (Get-Command iscc.exe -ErrorAction SilentlyContinue).Source }
+            return $c
+          }
+          $iscc = Find-Iscc
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = Find-Iscc
+          }
+          if (-not $iscc) { throw "Inno Setup (ISCC.exe) not found" }
+          "path=$iscc" >> $env:GITHUB_OUTPUT
+          "Using $iscc"
+      - name: Compile Haul-Setup.exe
+        shell: pwsh
+        run: |
+          & "${{ steps.iscc.outputs.path }}" "/DVersion=${{ steps.version.outputs.version }}" installer/Haul.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-Item dist/Haul-Setup-*.exe | ForEach-Object { "{0}: {1:N1} MB" -f $_.Name, ($_.Length / 1MB) }
+      - uses: actions/upload-artifact@v7
+        with:
+          name: haul-setup
+          path: windows/dist/Haul-Setup-*.exe
+          retention-days: 14
+
+  installer-test:
+    name: Install, use, upgrade, uninstall (${{ matrix.os }})
+    needs: installer
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, windows-11-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - uses: actions/download-artifact@v8
+        with:
+          name: haul-setup
+          path: setup
+      - name: Installer end to end (the PC's own build)
+        shell: pwsh
+        run: |
+          $setup = (Get-ChildItem setup/Haul-Setup-*.exe | Select-Object -First 1).FullName
+          python -I windows/tests/installer_smoke.py $setup "$PWD/Tests/rangeserver.py" --version "${{ needs.installer.outputs.version }}"
+      - name: Installer end to end, 32-bit build (forced with /HAULARCH=x86; no 32-bit Windows runner exists)
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          $setup = (Get-ChildItem setup/Haul-Setup-*.exe | Select-Object -First 1).FullName
+          python -I windows/tests/installer_smoke.py $setup "$PWD/Tests/rangeserver.py" --version "${{ needs.installer.outputs.version }}" --arch x86

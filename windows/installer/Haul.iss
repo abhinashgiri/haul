@@ -1,0 +1,250 @@
+; Haul for Windows - one installer for every Windows 10/11 PC (Inno Setup 6.3+ or 7).
+;
+; It holds three complete builds and installs only the one that matches the PC:
+;   Windows 11 on ARM (Snapdragon, Surface)      -> ARM64 build (native)
+;   64-bit Intel/AMD Windows                      -> x64 build
+;   32-bit Windows, and Windows 10 on ARM         -> x86 build (Windows 10 on ARM cannot run x64 programs, and
+;                                                    current .NET does not support ARM64 there)
+; Per-user, no admin password: %LOCALAPPDATA%\Programs\Haul. Nothing else to install (.NET, yt-dlp, ffmpeg and
+; QuickJS are inside). See README.md next to this file for how to build it.
+;
+; Build (from windows\, after the dotnet publish + fetch-tools steps in README.md):
+;   ISCC.exe /DVersion=0.1.0 installer\Haul.iss        -> dist\Haul-Setup-0.1.0.exe
+;
+; Inputs (each folder per architecture: win-x64, win-arm64, win-x86); override with /DAppBuild=... etc.:
+;   AppBuild\win-ARCH\    dotnet publish src\Haul.App -c Release -r win-ARCH   (Haul.exe)
+;   CliBuild\win-ARCH\    dotnet publish src\Haul.Cli -c Release -r win-ARCH   (haul.exe, installed as haul-cli.exe)
+;   ToolsBuild\win-ARCH\  scripts\fetch-tools.py --built ...                     (yt-dlp, qjs, ffmpeg, ffprobe, licences)
+;
+; Test switch: /HAULARCH=x86|x64|arm64 installs that build instead, if this PC can run it (CI uses it to test the
+; 32-bit build on a 64-bit machine). It is ignored for a build the PC cannot run.
+
+#if VER < EncodeVer(6, 3, 0)
+  #error Inno Setup 6.3 or newer is needed (x64compatible, IsX64Compatible).
+#endif
+
+#ifndef Version
+  #define Version "0.1.0"
+#endif
+#ifndef AppBuild
+  #define AppBuild "..\app"
+#endif
+#ifndef CliBuild
+  #define CliBuild "..\artifacts"
+#endif
+#ifndef ToolsBuild
+  #define ToolsBuild "..\vendor"
+#endif
+
+[Setup]
+; Never change AppId: it is how Windows and this installer recognise an existing Haul for upgrades and uninstall.
+AppId={{CEBA3C5C-44A4-42FD-A334-4299186E69A8}
+AppName=Haul
+AppVersion={#Version}
+AppVerName=Haul {#Version}
+AppPublisher=Haul
+AppComments=Download manager for files and videos
+VersionInfoVersion={#Version}
+VersionInfoProductName=Haul
+VersionInfoDescription=Haul Setup
+VersionInfoCompany=Haul
+
+; Per-user install, no admin rights ({userpf} = %LOCALAPPDATA%\Programs).
+PrivilegesRequired=lowest
+DefaultDirName={userpf}\Haul
+DisableProgramGroupPage=yes
+UsePreviousAppDir=yes
+
+; Runs on every Windows 10/11 PC; 64-bit mode on x64 and Windows 11 on ARM (both "x64compatible").
+; The [Files] Check functions below pick which build is copied.
+ArchitecturesAllowed=x86compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+MinVersion=10.0
+
+; A running Haul is closed (forced if it does not respond) so its files can be replaced during an upgrade.
+CloseApplications=force
+CloseApplicationsFilter=*.exe,*.dll
+RestartApplications=no
+
+OutputDir=..\dist
+OutputBaseFilename=Haul-Setup-{#Version}
+SetupIconFile=..\src\Haul.App\Haul.ico
+UninstallDisplayIcon={app}\Haul.exe
+UninstallDisplayName=Haul
+WizardStyle=modern
+Compression=lzma2/ultra64
+SolidCompression=yes
+LZMAUseSeparateProcess=yes
+
+[Languages]
+Name: "english"; MessagesFile: "compiler:Default.isl"
+
+[Messages]
+WinVersionTooLowError=Haul needs Windows 10 or Windows 11.
+
+[Tasks]
+Name: "desktopicon"; Description: "Put a Haul icon on the &desktop"; GroupDescription: "Shortcuts:"; Flags: unchecked
+
+[InstallDelete]
+; Fresh copies on every install/upgrade, so no stale files are left behind.
+Type: filesandordirs; Name: "{app}\BrowserExtension"
+Type: filesandordirs; Name: "{app}\tools"
+
+[Files]
+; --- Every PC ---
+Source: "..\..\BrowserExtension\*"; DestDir: "{app}\BrowserExtension"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "LICENSES.txt"; DestDir: "{app}"; Flags: ignoreversion
+
+; --- Windows 11 on ARM: ARM64 build ---
+; Haul.exe and haul.exe would be the same file name on Windows (names ignore case), so the command-line tool is
+; installed as haul-cli.exe. Same folder, so it finds the helpers in tools\ next to it like Haul.exe does.
+Source: "{#AppBuild}\win-arm64\*"; DestDir: "{app}"; Excludes: "*.pdb,\BrowserExtension"; Flags: ignoreversion recursesubdirs createallsubdirs solidbreak; Check: InstallArm64
+Source: "{#CliBuild}\win-arm64\haul.exe"; DestDir: "{app}"; DestName: "haul-cli.exe"; Flags: ignoreversion; Check: InstallArm64
+Source: "{#ToolsBuild}\win-arm64\*"; DestDir: "{app}\tools"; Flags: ignoreversion; Check: InstallArm64
+
+; --- 64-bit Intel/AMD: x64 build ---
+Source: "{#AppBuild}\win-x64\*"; DestDir: "{app}"; Excludes: "*.pdb,\BrowserExtension"; Flags: ignoreversion recursesubdirs createallsubdirs solidbreak; Check: InstallX64
+Source: "{#CliBuild}\win-x64\haul.exe"; DestDir: "{app}"; DestName: "haul-cli.exe"; Flags: ignoreversion; Check: InstallX64
+Source: "{#ToolsBuild}\win-x64\*"; DestDir: "{app}\tools"; Flags: ignoreversion; Check: InstallX64
+
+; --- 32-bit Windows and Windows 10 on ARM: x86 build ---
+Source: "{#AppBuild}\win-x86\*"; DestDir: "{app}"; Excludes: "*.pdb,\BrowserExtension"; Flags: ignoreversion recursesubdirs createallsubdirs solidbreak; Check: InstallX86
+Source: "{#CliBuild}\win-x86\haul.exe"; DestDir: "{app}"; DestName: "haul-cli.exe"; Flags: ignoreversion; Check: InstallX86
+Source: "{#ToolsBuild}\win-x86\*"; DestDir: "{app}\tools"; Flags: ignoreversion; Check: InstallX86
+
+[Icons]
+Name: "{autoprograms}\Haul"; Filename: "{app}\Haul.exe"; Comment: "Download files and videos"
+Name: "{autodesktop}\Haul"; Filename: "{app}\Haul.exe"; Comment: "Download files and videos"; Tasks: desktopicon
+
+[Registry]
+; haul:// links, exactly as Haul.exe itself writes them on every start (WindowsIntegration.RegisterProtocol),
+; so links work before the first start. Removed on uninstall.
+Root: HKCU; Subkey: "Software\Classes\haul"; ValueType: string; ValueName: ""; ValueData: "URL:Haul link"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\haul"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
+Root: HKCU; Subkey: "Software\Classes\haul\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{app}\Haul.exe"",0"
+Root: HKCU; Subkey: "Software\Classes\haul\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\Haul.exe"" ""%1"""
+
+[Run]
+Filename: "{app}\Haul.exe"; Description: "Start Haul"; Flags: nowait postinstall skipifsilent
+
+[UninstallDelete]
+Type: dirifempty; Name: "{app}"
+
+[Code]
+const
+  RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
+
+var
+  InstallArch: String;      { 'arm64', 'x64' or 'x86' }
+  RemoveUserData: Boolean;  { uninstall: also delete %LOCALAPPDATA%\Haul }
+
+{ True if the command line has this switch (e.g. /REMOVEUSERDATA), any letter case. }
+function HasSwitch(const Name: String): Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  for I := 1 to ParamCount do
+    if CompareText(ParamStr(I), Name) = 0 then
+      Result := True;
+end;
+
+{ Which build this PC gets. 64-bit install mode is on for x64 Windows and Windows 11 on ARM (ArchitecturesInstallIn64BitMode).
+  Windows 10 on ARM and 32-bit Windows stay in 32-bit mode and get the x86 build, so x64 files never go on an ARM PC. }
+function ChooseArch: String;
+var
+  Forced: String;
+begin
+  if Is64BitInstallMode and IsArm64 then
+    Result := 'arm64'
+  else if Is64BitInstallMode then
+    Result := 'x64'
+  else
+    Result := 'x86';
+
+  Forced := Lowercase(ExpandConstant('{param:HAULARCH|}'));
+  if Forced <> '' then begin
+    if (Forced = 'x86') or ((Forced = 'x64') and IsX64Compatible) or ((Forced = 'arm64') and IsArm64 and Is64BitInstallMode) then
+      Result := Forced
+    else
+      Log('Ignoring /HAULARCH=' + Forced + ': this PC cannot run that build.');
+  end;
+end;
+
+function InitializeSetup: Boolean;
+begin
+  InstallArch := ChooseArch;
+  if Is64BitInstallMode then
+    Log('Haul: installing the ' + InstallArch + ' build (64-bit install mode)')
+  else
+    Log('Haul: installing the ' + InstallArch + ' build (32-bit install mode)');
+  Result := True;
+end;
+
+function InstallArm64: Boolean;
+begin
+  Result := InstallArch = 'arm64';
+end;
+
+function InstallX64: Boolean;
+begin
+  Result := InstallArch = 'x64';
+end;
+
+function InstallX86: Boolean;
+begin
+  Result := InstallArch = 'x86';
+end;
+
+{ Stops Haul and its helpers if they run from the install folder (the uninstaller itself is left alone),
+  so every file can be removed. Uses Windows' process list (WMI), which works for 32- and 64-bit processes alike. }
+procedure StopRunningHaul;
+var
+  Dir, Script: String;
+  Code: Integer;
+begin
+  Dir := AddBackslash(ExpandConstant('{app}'));
+  StringChangeEx(Dir, '''', '''''', True);
+  Script :=
+    '$d = ''' + Dir + '''; ' +
+    'Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and ' +
+    '$_.ExecutablePath.StartsWith($d, [StringComparison]::OrdinalIgnoreCase) -and -not ($_.Name -like ''unins*'') } | ' +
+    'ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }';
+  if Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+          '-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "' + Script + '"',
+          '', SW_HIDE, ewWaitUntilTerminated, Code) then
+    Log('Stopped running Haul processes (PowerShell exit code ' + IntToStr(Code) + ')')
+  else
+    Log('Could not run PowerShell to stop Haul: ' + SysErrorMessage(Code));
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  Value: String;
+begin
+  if CurUninstallStep = usUninstall then begin
+    if UninstallSilent then
+      RemoveUserData := HasSwitch('/REMOVEUSERDATA')
+    else
+      RemoveUserData := MsgBox('Also remove your Haul settings and download list?' + #13#10#13#10 +
+        'Choose No to keep them, so they are still there if you install Haul again.' + #13#10 +
+        'Files you have downloaded are never removed.',
+        mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES;
+    StopRunningHaul;
+  end;
+
+  if CurUninstallStep = usPostUninstall then begin
+    { "Start Haul with Windows" (written by Haul.exe itself), only if it points to this copy of Haul. }
+    if RegQueryStringValue(HKCU, RunKey, 'Haul', Value) and
+       (Pos(Lowercase(ExpandConstant('{app}\Haul.exe')), Lowercase(Value)) > 0) then
+      RegDeleteValue(HKCU, RunKey, 'Haul');
+    { haul:// links (also listed in [Registry]; Haul.exe may have re-written it). }
+    RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Classes\haul');
+    { Haul's working copies of its helpers are program files, not user data. }
+    DelTree(ExpandConstant('{localappdata}\Haul\bin'), True, True, True);
+    if RemoveUserData then begin
+      Log('Removing settings and download list in ' + ExpandConstant('{localappdata}\Haul'));
+      DelTree(ExpandConstant('{localappdata}\Haul'), True, True, True);
+    end;
+  end;
+end;
