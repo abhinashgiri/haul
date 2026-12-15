@@ -24,8 +24,10 @@ public class EngineTests : IDisposable
     [Fact]
     public async Task EightConnectionsAreFasterAndByteIdentical()
     {
-        string source = _files.Make("big.bin", 16_000_000);
-        using var server = new RangeServer(_files.Served, "--per-conn", "4M");
+        // Slow per connection so the Python test server is never the bottleneck on GitHub's small machines
+        // (at 4 MB/s × 8 it couldn't keep up there and the test failed for the wrong reason).
+        string source = _files.Make("big.bin", 6_000_000);
+        using var server = new RangeServer(_files.Served, "--per-conn", "1M");
 
         var clock = Stopwatch.StartNew();
         string one = await Download(server, "big.bin", Fixed(1), "one.bin");
@@ -36,16 +38,17 @@ public class EngineTests : IDisposable
 
         Assert.Equal(TestFiles.Sha(source), TestFiles.Sha(one));
         Assert.Equal(TestFiles.Sha(source), TestFiles.Sha(eight));
-        Assert.True(oneSeconds > 3.5, $"one connection took {oneSeconds:0.0} s; the server should hold it to 4 MB/s");
+        Assert.True(oneSeconds > 5, $"one connection took {oneSeconds:0.0} s; the server should hold it to 1 MB/s");
         Assert.True(eightSeconds * 2.5 < oneSeconds, $"8 connections {eightSeconds:0.0} s vs 1 connection {oneSeconds:0.0} s");
     }
 
     [Fact]
     public async Task AdaptiveRampsUpWhenItHelps()
     {
-        // Big enough that a busy machine still has time to measure each doubling (it was flaky at 24 MB).
-        string source = _files.Make("big.bin", 40_000_000);
-        using var server = new RangeServer(_files.Served, "--per-conn", "3M");
+        // Slow per connection (server never the bottleneck on small CI machines) and big enough that each
+        // doubling has time to be measured.
+        string source = _files.Make("big.bin", 20_000_000);
+        using var server = new RangeServer(_files.Served, "--per-conn", "1M");
         var d = new SegmentedDownload(server.Url("big.bin"), Path.Combine(_files.Out, "big.bin"));
         string saved = await d.RunAsync();
         Assert.Equal(TestFiles.Sha(source), TestFiles.Sha(saved));
