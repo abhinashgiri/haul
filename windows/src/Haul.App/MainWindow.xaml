@@ -41,7 +41,7 @@
         <MenuItem Header="Pause a_ll" Click="StopAll_Click" />
         <MenuItem Header="Speed _limiter" x:Name="MenuSpeedLimiter" />
         <Separator />
-        <MenuItem Header="Select all" InputGestureText="Ctrl+A" Click="SelectAll_Click" />
+        <MenuItem Header="Select all" InputGestureText="Ctrl+A" Click="SelectAll_Click" AutomationProperties.AutomationId="MenuSelectAll" />
         <MenuItem Header="Remove _finished from the list" Click="ClearCompleted_Click"
                   ToolTip="Files stay on your PC. Files kept up to date stay in the list." />
       </MenuItem>
