@@ -1040,6 +1040,19 @@ def import_list(step):
     step.expect(gone(win), "Cancel closes it")
 
 
+def selected_count():
+    """How many rows of the download list UI Automation reports as selected (-1 if it can't tell)."""
+    try:
+        lst = child(main_hwnd[0], auto_id="List")
+        return len(lst.iface_selection.GetCurrentSelection())
+    except Exception:
+        try:
+            return sum(1 for r in child(main_hwnd[0], auto_id="List").descendants(control_type="DataItem")
+                       if r.is_selected())
+        except Exception:
+            return -1
+
+
 def export_list(step):
     target = os.path.join(LISTS, "exported.json")
     front(main_hwnd[0])
@@ -1047,6 +1060,10 @@ def export_list(step):
     row.click_input()
     send_keys("^a")   # with downloads selected, Export saves those: select them all (Ctrl+A)
     time.sleep(0.3)
+    print(f"   selected rows right after Ctrl+A: {selected_count()}", flush=True)
+    shot("export-list-after-ctrl-a", main_hwnd[0])
+    time.sleep(2)
+    print(f"   selected rows 2 s later: {selected_count()}", flush=True)
     click(main_menu("MenuTasks", "MenuExportList"))
     dialog = step.require(find_top(title_re=r"^Export \d", timeout=20), "Tasks › Export list… asks where to save")
     title = window_text(dialog)
@@ -1059,6 +1076,8 @@ def export_list(step):
         time.sleep(0.5)
         click(main_menu("MenuDownloads", "MenuSelectAll"))
         time.sleep(0.3)
+        print(f"   selected rows after Downloads › Select all: {selected_count()}", flush=True)
+        shot("export-list-after-select-all-menu", main_hwnd[0])
         click(main_menu("MenuTasks", "MenuExportList"))
         dialog = step.require(find_top(title_re=r"^Export \d", timeout=20), "Export list asks again")
         title = window_text(dialog)
