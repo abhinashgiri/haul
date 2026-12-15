@@ -339,7 +339,13 @@ public partial class MainWindow : Window
 
     void Refresh()
     {
+        // CollectionView.Refresh resets the list, and a reset keeps only one selected row: put the whole
+        // selection back (Ctrl+A, Shift-click) so Pause/Delete/Export act on every selected download.
+        var selected = List.SelectedItems.Count > 1 ? List.SelectedItems.OfType<DownloadRow>().ToList() : null;
         _view.Refresh();
+        if (selected is not null)
+            foreach (var row in selected)
+                if (!List.SelectedItems.Contains(row) && _view.Contains(row)) List.SelectedItems.Add(row);
         foreach (var entry in _sidebar) entry.Count = entry.IsHeader ? 0 : _rows.Count(r => entry.Filter(r.Item));
         EmptyHint.Visibility = _view.IsEmpty ? Visibility.Visible : Visibility.Collapsed;
         EmptyHintText.Text = _current?.Key == SyncKey
