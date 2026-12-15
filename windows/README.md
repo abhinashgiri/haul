@@ -10,6 +10,7 @@ context are described in [../AGENTS.md](../AGENTS.md).
 | `src/Haul.Core/` | Engine (port of the Mac `SegmentedDownload`), prober, resume state (same JSON as the Mac), speed limits, per-server connection cap, Windows file-system bits (sparse files, Mark of the Web, safe names) |
 | `src/Haul.Core/Media*.cs`, `Tools.cs` | Video pipeline (port of the Mac `Media*.swift`): yt-dlp lookup, quality picker, streams through the engine, ffmpeg join, yt-dlp fallback for HLS; helpers run without a window and die with Haul (job object) |
 | `src/Haul.Cli/` | `haul.exe`, same options as the Mac `haul` |
+| `scripts/build-tools.sh` | Builds our own small LGPL ffmpeg/ffprobe (with LAME for MP3) and QuickJS for x64, ARM64 and 32-bit x86, cross-compiled on Linux (GitHub Actions) with pinned, checksummed sources |
 | `scripts/fetch-tools.py` | Downloads the bundled helpers (yt-dlp, QuickJS, ffmpeg) into `vendor/win-ARCH/`, refusing any file whose sha256 doesn't match |
 | `tests/Haul.Core.Tests/` | xUnit: unit tests + engine tests against `../Tests/rangeserver.py` |
 | `tests/cli_e2e.py` | End-to-end test of a published `haul.exe` (crash + resume, limits, errors, non-ASCII names) |
@@ -26,6 +27,7 @@ dotnet test tests/Haul.Core.Tests                         # 89 tests, ~25 s
 dotnet publish src/Haul.Cli -c Release -r win-x64 -o artifacts/win-x64     # or win-arm64, win-x86
 python3 -I tests/cli_e2e.py artifacts/win-x64/haul.exe ../Tests/rangeserver.py   # on Windows: python
 python3 -I scripts/fetch-tools.py x64                     # helpers into vendor/win-x64 (~200 MB download once)
+# or, with the tools-win-ARCH builds from a GitHub run unpacked into built/:  fetch-tools.py --built built x64
 python3 -I tests/media_e2e.py artifacts/win-x64/haul.exe ../Tests/rangeserver.py vendor/win-x64
 ```
 On the Mac, `media_e2e.py` without the last argument uses Homebrew's yt-dlp and ffmpeg.

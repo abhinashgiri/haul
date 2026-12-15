@@ -228,7 +228,11 @@ Mac app code, the extension's protocol and behaviour, the no-DRM/public-videos-o
   Part 1 built 2026-12-11: pipeline port, `haul.exe -f/--list/--video`, `scripts/fetch-tools.py` (Python rather than
   PowerShell so it also runs on the Mac), unit tests on a saved Big Buck Bunny yt-dlp answer, `tests/media_e2e.py`
   on synthetic DASH/HLS pages; CI uses the pinned BtbN ffmpeg for now (x86 package temporarily gets the x64 one).
-  Part 2: our own minimal LGPL ffmpeg + LAME for x64/ARM64/x86 built with MinGW in CI; QuickJS for ARM64.
+  Part 2 built 2026-12-15: `scripts/build-tools.sh` cross-compiles ffmpeg 8.0.4 + LAME 3.100 (same minimal LGPL
+  set as the Mac) and QuickJS 0.18.0 with llvm-mingw 20261202 (UCRT, so nothing extra on Windows 10/11) for x64,
+  ARM64 and x86 on GitHub's Linux machines (~4 MB per architecture instead of BtbN's 120–170 MB). It checks every
+  download's sha256, that the programs only use Windows' own DLLs, and the CPU type. CI tests use these builds;
+  `fetch-tools.py --built` takes them (ARM64 also gets a native qjs). The BtbN pins stay only for local dev.
 - **M3** — bridge + setup window logic; Playwright extension test green in CI.
 - **M4** — WPF app (window, add dialog, settings, tray, notifications).
 - **M5** — installer + install test in CI; manual pass in the UTM VM.
