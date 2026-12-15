@@ -3,7 +3,8 @@
 Work in progress. The plan, decisions and milestones are in [PLAN.md](PLAN.md); the Mac app and shared
 context are described in [../AGENTS.md](../AGENTS.md).
 
-**Status: M1 engine, M2 video, M3 browser bridge done; M4 app built and start-up tested on Windows CI.** No installer yet (M5).
+**Status: M1–M5 and M7 done and green on Windows CI** (engine, video, browser bridge, app, installer, IDM extras).
+Not yet tried by a person on a real PC: [TESTING-BY-HAND.md](TESTING-BY-HAND.md). Not released (M6 waits for the owner).
 
 | Path | What it is |
 |---|---|

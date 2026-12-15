@@ -1,7 +1,9 @@
 # Haul for Windows — plan
 
-Status (2026-12-11): **plan agreed; M1 built and tested on the Mac** — the engine and `haul.exe` pass 63 automated
-tests plus the end-to-end test; first run on GitHub's Windows computers pending. See [README.md](README.md).
+Status (2026-12-15): **M1–M5 and M7 built; every Windows check on GitHub passes** (run 49549453556: 441 unit tests,
+`haul.exe` and video tests on x64/x86/ARM64, Chromium + Firefox extension tests, install/upgrade/uninstall on x64 and
+ARM64 plus the 32-bit build). Not yet tried by a person on a real PC: see [TESTING-BY-HAND.md](TESTING-BY-HAND.md).
+Not released (M6 waits for the owner). See [README.md](README.md).
 Read with `../AGENTS.md` (Mac app: §5 engine, §6 video/bridge/extension, §11 item 2).
 
 ## In plain words
@@ -228,7 +230,7 @@ Mac app code, the extension's protocol and behaviour, the no-DRM/public-videos-o
 ## 9. Milestones
 
 - **M0** — this plan agreed (2026-12-11). ✓
-- **M1 — engine prototype** (built 2026-12-11; passes locally, awaiting the first Windows CI run): the download engine only (no window, no video, no installer yet):
+- **M1 — engine prototype** ✓ (built 2026-12-11; green on Windows CI): the download engine only (no window, no video, no installer yet):
   `Haul.Core` engine + prober + resume state, a `haul.exe` command-line tool, unit + engine tests (§7 "Unit" and
   "Engine" rows). Built self-contained for x64, ARM64 and x86 from the start, so "no other install" is proven early.
   Tests run on GitHub's `windows-latest` (x64, and the x86 build on the same machine); ARM64 runs on GitHub's
@@ -259,8 +261,12 @@ Mac app code, the extension's protocol and behaviour, the no-DRM/public-videos-o
   temporary folder; Redownload; Properties (address, referrer, resume support, unfinished data, description, sync);
   file-exists box (overwrite / new name / skip); exit confirmation; "Start waiting downloads when Haul starts";
   Tasks menu and Settings tabs for batch/import/export/grabber/network/site logins (`src/Haul.App/Extensions.cs`).
-- **M5** — installer + install test in CI; manual pass in the UTM VM.
+- **M5** — installer + install test in CI. ✓ Built 2026-12-15: one `Haul-Setup-0.1.0.exe` (~205 MB) installs the x64,
+  ARM64 or x86 build per PC, per-user (no admin), Start menu, haul:// links, licence notices; CI installs it silently,
+  uses it, upgrades over a running copy and uninstalls (helper copies, start-with-Windows entry and, with
+  `/REMOVEUSERDATA`, settings removed). The manual pass on a real PC is [TESTING-BY-HAND.md](TESTING-BY-HAND.md).
 - **M6** — Haul for Windows 0.1.0: installer attached to a GitHub Release **only after the owner says so**; add a
   Windows section to `AGENTS.md`.
-- **M7** — the remaining IDM features from the checklist: Firefox, batch/pattern downloads, site grabber, site logins,
-  manual proxy, FTP, sync queue (each tested in CI like the engine).
+- **M7** ✓ (2026-12-15) — the remaining IDM features from the checklist: Firefox, batch/pattern downloads, site grabber,
+  site logins, manual proxy, FTP, sync queue, plus the gaps an IDM audit found (see the checklist above), all tested in
+  CI. Firefox still needs signing with the owner's free Mozilla account (`BrowserExtension/FIREFOX.md`).
