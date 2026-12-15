@@ -193,9 +193,10 @@ try {
     },
   });
   ctx.setDefaultTimeout(20000);
+  let rdp = null, addonId = null;
   try {
-    const rdp = await Rdp.connect(RDP_PORT);
-    const id = await rdp.installTemporaryAddon(addon);
+    rdp = await Rdp.connect(RDP_PORT);
+    const id = addonId = await rdp.installTemporaryAddon(addon);
     console.log("add-on installed:", id);
     check(await until(() => bridgeLog.includes("ping from the extension"), 10000), "add-on pinged Haul (moz-extension Origin)");
 
@@ -278,8 +279,11 @@ try {
       `const t = (await chrome.tabs.query({})).find((x) => x.url === "${rules}"); return onMenuClicked({ menuItemId: "haul-page-links", frameId: 0, pageUrl: "${rules}" }, t);`);
     const toastText = await tab.locator(".haul-toast").last().textContent({ timeout: 3000 }).catch(() => "");
     check([404, 501].includes(status) && /can't pick from page links yet/.test(toastText), `page links: the user is told this Haul can't pick yet (${status}: ${toastText})`);
-    rdp.close();
   } finally {
+    // What the extension decided for every download, and why (BrowserExtension/background.js, haulLog).
+    const decisions = rdp && addonId ? await rdp.inAddon(addonId, "return haulLog;").catch((e) => [String(e)]) : null;
+    console.log("extension's decisions:\n" + (decisions?.length ? decisions.map((d) => "  " + d).join("\n") : "  (none)"));
+    rdp?.close();
     await ctx.close();
   }
 } catch (e) {

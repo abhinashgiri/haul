@@ -6,7 +6,7 @@ if (typeof HaulRules === "undefined" && typeof importScripts === "function") imp
 const HAUL = "http://127.0.0.1:17823";
 const { DEFAULTS } = HaulRules;
 const isFirefox = chrome.runtime.getURL("").startsWith("moz-extension:");
-let appUp = { ok: false, at: 0 };
+let appUp = { ok: false, at: 0, why: "not asked yet" };
 
 async function settings() {
   return { ...DEFAULTS, ...(await chrome.storage.sync.get(Object.keys(DEFAULTS))) };
@@ -17,16 +17,25 @@ async function pausedUntil() {
   return pausedUntil;
 }
 
-// Is the Haul app running? Cached briefly so each download does not wait on a check.
+// Is the Haul app running? Cached briefly so each download does not wait on a check. When Haul is closed the
+// connection is refused at once; the timeout only matters for a Haul that is busy (a slow first answer on a loaded
+// PC must not count as "closed"), so it is generous. appUp.why says what the last check saw.
+let pinging = null;
 async function haulRunning() {
   if (Date.now() - appUp.at < 15000) return appUp.ok;
-  try {
-    const r = await fetch(HAUL + "/ping", { method: "POST", signal: AbortSignal.timeout(800) });
-    appUp = { ok: r.ok, at: Date.now() };
-  } catch {
-    appUp = { ok: false, at: Date.now() };
-  }
-  return appUp.ok;
+  pinging ||= (async () => {
+    const started = Date.now();
+    try {
+      const r = await fetch(HAUL + "/ping", { method: "POST", signal: AbortSignal.timeout(3000) });
+      appUp = { ok: r.ok, at: Date.now(), why: `ping answered ${r.status} in ${Date.now() - started} ms` };
+    } catch (e) {
+      appUp = { ok: false, at: Date.now(), why: `ping failed after ${Date.now() - started} ms (${e?.name || e})` };
+    } finally {
+      pinging = null;
+    }
+    return appUp.ok;
+  })();
+  return pinging;
 }
 
 // The cookie store a download or tab belongs to: Firefox names it (containers, private windows); Chrome's
@@ -176,27 +185,43 @@ async function reasonToSkip(item, s) {
 // --- Catch downloads the moment the browser starts them and give them to Haul instead. ----------------------
 // Chrome/Edge: the browser's download is only paused while Haul is asked; it is removed once Haul has accepted it
 // and resumed if Haul can't take it, so it keeps its cookies, referrer and incognito profile.
-// Firefox: pausing a download the server can't resume cancels it, so there Haul is asked (fresh /ping) first, the
-// download cancelled, and only if Haul then refuses is it started again in Firefox with its cookie store, private
-// flag and referrer. (Downloads that answer a POST are never taken, so nothing needs a request body repeated.)
+// Firefox: pausing a download the server can't resume cancels it, so there the download is cancelled once the rules
+// and Haul's /ping (cached 15 s, asked in parallel with the rules) say yes, and only if Haul then refuses is it
+// started again in Firefox with its cookie store, private flag and referrer. (Downloads that answer a POST are never
+// taken, so nothing needs a request body repeated.) Every step is quick: a small file on a fast line can finish
+// before the extension acts, and then the browser simply keeps it.
+//
+// Each decision goes to `haulLog` (the newest 200, with milliseconds since the download appeared), so a test or a
+// curious user (the extension's console: `haulLog`) can see why a download went where it went.
+const haulLog = [];
+function logDecision(item, started, text) {
+  haulLog.push(`${new Date().toISOString().slice(11, 23)} +${Date.now() - started}ms #${item.id} ${item.finalUrl || item.url}: ${text}`);
+  if (haulLog.length > 200) haulLog.splice(0, haulLog.length - 200);
+  console.debug("Haul:", haulLog[haulLog.length - 1]);
+}
+
 chrome.downloads.onCreated.addListener(async (item) => {
+  const started = Date.now();
+  const log = (text) => logDecision(item, started, text);
   const url = item.finalUrl || item.url;
+  log(`new download (${item.state}${item.byExtensionId ? ", by an extension" : ""})`);
+  const running = haulRunning();   // in parallel with the rules
   const s = await settings();
   let why = await reasonToSkip(item, s);
-  if (why) return console.debug("Haul: left to the browser (" + why + "):", url);
-  appUp.at = 0;   // ask afresh: a stale "running" would hold downloads for nothing
-  if (!(await haulRunning())) return;   // Haul closed: the browser downloads as usual
+  if (why) return log("left to the browser: " + why);
+  if (!(await running)) return log(`left to the browser: Haul isn't running (${appUp.why})`);
   // The click note from the page may arrive just after the download starts: look once more.
   why = await reasonToSkip(item, s);
-  if (why) return console.debug("Haul: left to the browser (" + why + "):", url);
+  if (why) return log("left to the browser: " + why);
 
   try {
     await (isFirefox ? chrome.downloads.cancel(item.id) : chrome.downloads.pause(item.id));
-  } catch {
-    return;   // couldn't hold it (finished already, or not pausable): the browser keeps it
+  } catch (e) {
+    return log(`left to the browser: couldn't ${isFirefox ? "cancel" : "pause"} it (${e?.message || e})`);
   }
   const [held] = await chrome.downloads.search({ id: item.id }).catch(() => []);
-  if (held?.state === "complete") return;   // finished before we could hold it: keep the browser's copy
+  if (held?.state === "complete") return log("left to the browser: it finished before Haul could take it");
+  log(`${isFirefox ? "cancelled in Firefox" : "paused"}, asking Haul (last ${appUp.why})`);
 
   const name = HaulRules.fileName(item);
   try {
@@ -205,10 +230,11 @@ chrome.downloads.onCreated.addListener(async (item) => {
       storeId: await cookieStoreFor(item),
     });
   } catch (e) {
-    console.warn("Haul: could not hand over the download, the browser does it", e);
+    log(`Haul refused (${e?.message || e}): the browser does it`);
     giveBack(item);
     return;
   }
+  log("sent to Haul");
   await chrome.downloads.cancel(item.id).catch(() => {});
   chrome.downloads.erase({ id: item.id }).catch(() => {});
 });

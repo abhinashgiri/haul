@@ -309,8 +309,9 @@ try {
     channel: "chromium", headless: true, acceptDownloads: true,
     args: [`--disable-extensions-except=${extension}`, `--load-extension=${extension}`],
   });
+  let sw;
   try {
-    let [sw] = ctx.serviceWorkers();
+    [sw] = ctx.serviceWorkers();
     if (!sw) sw = await ctx.waitForEvent("serviceworker");
     console.log("extension loaded:", sw.url().split("/")[2]);
     check(await until(() => bridgeLog.includes("ping from the extension"), 10000), "extension pinged Haul");
@@ -361,6 +362,9 @@ try {
 
     await rulesChecks(ctx, sw);
   } finally {
+    // What the extension decided for every download, and why (BrowserExtension/background.js, haulLog).
+    const decisions = await sw?.evaluate(() => haulLog).catch(() => null);
+    console.log("extension's decisions:\n" + (decisions?.length ? decisions.map((d) => "  " + d).join("\n") : "  (none)"));
     await ctx.close();
   }
 } catch (e) {

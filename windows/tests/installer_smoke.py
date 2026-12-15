@@ -295,6 +295,8 @@ check(not os.path.exists(SHORTCUT), "Start menu shortcut removed")
 check(not key_exists(r"Software\Classes\haul"), "haul:// link registration removed")
 if not check(reg_value(RUN_KEY, "Haul") is None, "start-with-Windows entry removed"):
     print(f"   Run entry now: {reg_value(RUN_KEY, 'Haul')}", flush=True)
+    time.sleep(5)
+    print(f"   Run entry 5 s later: {reg_value(RUN_KEY, 'Haul')}", flush=True)
     show_processes()
     show_log(os.path.join(logs, "uninstall.log"))
 check(uninstall_entry() is None, "uninstall entry removed")

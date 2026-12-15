@@ -231,6 +231,30 @@ begin
   Log('Could not fully remove ' + Dir);
 end;
 
+{ "Start Haul with Windows" (written by Haul.exe itself): removed if it starts this copy of Haul, or a Haul.exe
+  that no longer exists. The path may be in short (8.3) or long form. Every decision is logged. }
+procedure RemoveRunEntry(When: String);
+var
+  Value, Prog: String;
+  Ours: Boolean;
+begin
+  if not RegQueryStringValue(HKCU, RunKey, 'Haul', Value) then begin
+    Log('Run entry (' + When + '): none');
+    Exit;
+  end;
+  Prog := RunEntryProgram(Value);
+  Ours := Pos(Lowercase(ExpandConstant('{app}\Haul.exe')), Lowercase(Value)) > 0;
+  if not Ours then
+    Ours := (CompareText(ExtractFileName(Prog), 'Haul.exe') = 0) and not FileExists(Prog);
+  if Ours then begin
+    if RegDeleteValue(HKCU, RunKey, 'Haul') then
+      Log('Run entry (' + When + '): removed ' + Value)
+    else
+      Log('Run entry (' + When + '): could not remove ' + Value);
+  end else
+    Log('Run entry (' + When + '): kept, it starts another program: ' + Value);
+end;
+
 { Stops Haul and its helpers if they run from the install folder (the uninstaller itself is left alone),
   so every file can be removed. Uses Windows' process list (WMI), which works for 32- and 64-bit processes alike. }
 procedure StopRunningHaul;
@@ -273,18 +297,13 @@ begin
         'Files you have downloaded are never removed.',
         mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES;
     StopRunningHaul;
+    RemoveRunEntry('Haul stopped');
   end;
 
   if CurUninstallStep = usPostUninstall then begin
     { Haul may not have been stopped by the first pass, or was started again since. }
     StopRunningHaul;
-    { "Start Haul with Windows" (written by Haul.exe itself), only if it points to this copy of Haul. }
-    { The path may be written in short (8.3) or long form, so an entry whose Haul.exe no longer exists also counts. }
-    if RegQueryStringValue(HKCU, RunKey, 'Haul', Value) and
-       ((Pos(Lowercase(ExpandConstant('{app}\Haul.exe')), Lowercase(Value)) > 0) or
-        ((CompareText(ExtractFileName(RunEntryProgram(Value)), 'Haul.exe') = 0) and
-         not FileExists(RunEntryProgram(Value)))) then
-      RegDeleteValue(HKCU, RunKey, 'Haul');
+    RemoveRunEntry('after uninstall');
     { haul:// links (also listed in [Registry]; Haul.exe may have re-written it). }
     RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Classes\haul');
     { Haul's working copies of its helpers are program files, not user data. }
