@@ -19,6 +19,7 @@ public sealed class SettingsWindow : Window
     readonly TabControl _tabs = new() { Margin = new Thickness(12, 12, 12, 0) };
     readonly Dictionary<string, TabItem> _tabByKey = [];
     readonly List<Func<string?>> _validators = [];
+    readonly List<Action> _afterSave = [];
 
     public SettingsWindow()
     {
@@ -37,7 +38,11 @@ public sealed class SettingsWindow : Window
         AddTab("browser", "Browser", Browser());
         AddTab("categories", "Categories", Categories());
         AddTab("queues", "Queues & Scheduler", Queues());
+        AddTab("sync", "Synchronization", Synchronization());
         AddTab("notifications", "Notifications", Notifications());
+        var context = new SettingsContext(_s, this, _validators, _afterSave);
+        AddTab("network", "Network", Extensions.NetworkTab(context));
+        AddTab("logins", "Site logins", Extensions.LoginsTab(context));
 
         var root = new DockPanel();
         var buttons = Shell.ButtonRow(Shell.Button("Save", Save, isDefault: true), Shell.Button("Cancel", Close, isCancel: true));
@@ -65,6 +70,10 @@ public sealed class SettingsWindow : Window
         foreach (var v in _validators)
             if (v() is { } problem) { MessageBox.Show(this, problem, "Haul", MessageBoxButton.OK, MessageBoxImage.Warning); return; }
         _app.Settings.Replace(_s);
+        foreach (var after in _afterSave)
+        {
+            try { after(); } catch (Exception e) { MessageBox.Show(this, e.Message, "Haul", MessageBoxButton.OK, MessageBoxImage.Warning); }
+        }
         Close();
     }
 
@@ -137,9 +146,34 @@ public sealed class SettingsWindow : Window
         });
         p.Children.Add(Check("Sort files into category folders (Video, Music, Programs…)", _s.SortIntoFolders, v => _s.SortIntoFolders = v));
         p.Children.Add(Note("Folders for each category can be changed on the Categories tab."));
+        var temp = new TextBox { Text = _s.TempFolder ?? "", VerticalContentAlignment = VerticalAlignment.Center };
+        temp.TextChanged += (_, _) => _s.TempFolder = string.IsNullOrWhiteSpace(temp.Text) ? null : temp.Text.Trim();
+        var tempBrowse = Shell.Button("Browse…", () =>
+        {
+            var d = new OpenFolderDialog { Title = "Choose a folder for unfinished downloads", InitialDirectory = Directory.Exists(temp.Text) ? temp.Text : null };
+            if (d.ShowDialog(this) == true) temp.Text = d.FolderName;
+        });
+        var tempOpen = Shell.Button("Open", () => Shell.ShowInFolder(null, string.IsNullOrWhiteSpace(temp.Text) ? _s.DownloadFolder : temp.Text.Trim()));
+        var tempRow = new DockPanel();
+        DockPanel.SetDock(tempOpen, Dock.Right);
+        DockPanel.SetDock(tempBrowse, Dock.Right);
+        tempRow.Children.Add(tempOpen);
+        tempRow.Children.Add(tempBrowse);
+        tempRow.Children.Add(temp);
+        p.Children.Add(Row("Temporary folder (optional)", tempRow));
+        p.Children.Add(Note("Unfinished files (name.haul, with name.haul-state for resuming) are kept here and moved to the download folder when complete. Empty = next to the final file. Videos always use a .haul-media folder next to the file."));
+        _validators.Add(() =>
+        {
+            if (_s.TempFolder is null) return null;
+            try { Directory.CreateDirectory(_s.TempFolder); return null; }
+            catch (Exception) { return "Haul can't use the temporary folder you chose. Pick another one, or leave it empty."; }
+        });
 
         p.Children.Add(Heading("Starting"));
         p.Children.Add(Check("Start Haul when Windows starts (in the tray, next to the clock)", _s.StartWithWindows, v => _s.StartWithWindows = v));
+        p.Children.Add(Check("Start waiting downloads when Haul starts", _s.StartQueuedOnLaunch, v => _s.StartQueuedOnLaunch = v,
+            "Off: downloads that were running or waiting when Haul closed stay paused until you resume them."));
+        p.Children.Add(Check("Ask before exiting while downloads are running", _s.ConfirmExit, v => _s.ConfirmExit = v));
         p.Children.Add(Check("Offer to download links I copy", _s.WatchClipboard, v => _s.WatchClipboard = v));
         p.Children.Add(Check("Keep download helpers up to date (yt-dlp, daily)", _s.AutoUpdateTools, v => _s.AutoUpdateTools = v));
 
@@ -153,6 +187,7 @@ public sealed class SettingsWindow : Window
         var p = Page();
         p.Children.Add(Heading("Connections"));
         p.Children.Add(Row("Files at a time", Combo(Enumerable.Range(1, 10).Select(n => (n.ToString(), n)), _s.MaxSimultaneous, v => _s.MaxSimultaneous = v)));
+        p.Children.Add(Note("For the main queue and queues without their own limit (Queues & Scheduler)."));
         p.Children.Add(Row("Connections per download", Combo(new[] { 1, 2, 4, 8, 16, 24, 32 }.Select(n => (n.ToString(), n)), _s.Connections, v => _s.Connections = v)));
         p.Children.Add(Check("Adapt connections automatically", _s.AdaptiveConnections, v => _s.AdaptiveConnections = v));
         p.Children.Add(Note("Starts with a few connections and adds more only while that makes the download faster. Some servers slow down or block downloads that use many connections; this avoids that."));
@@ -252,7 +287,7 @@ public sealed class SettingsWindow : Window
         var queues = new ObservableCollection<QueueSettings>(_s.Queues);
         var list = new ListBox { ItemsSource = queues, DisplayMemberPath = nameof(QueueSettings.Name), Height = 120 };
         var name = new TextBox();
-        var max = Combo(new[] { ("Same as “files at a time”", 0) }.Concat(Enumerable.Range(1, 10).Select(n => (n.ToString(), n))), 0, _ => { });
+        var max = Combo(new[] { ("Share “files at a time”", 0) }.Concat(Enumerable.Range(1, 10).Select(n => (n.ToString(), n))), 0, _ => { });
         var enabled = new CheckBox { Content = "Start this queue by itself at a set time", Margin = new Thickness(0, 8, 0, 4) };
         var start = new TextBox { Width = 80, HorizontalAlignment = HorizontalAlignment.Left };
         var stop = new TextBox { Width = 80, HorizontalAlignment = HorizontalAlignment.Left };
@@ -362,13 +397,112 @@ public sealed class SettingsWindow : Window
         return p;
     }
 
+    /// <summary>A sound choice: None / Windows sound / a .wav file (with Browse and Play).</summary>
+    Grid SoundRow(string label, string current, Action<string> set, System.Media.SystemSound fallback)
+    {
+        var box = new ComboBox { MinWidth = 220 };
+        box.Items.Add(new Choice("No sound", ""));
+        box.Items.Add(new Choice("Windows sound", "default"));
+        if (current is { Length: > 0 } && current != "default") box.Items.Add(new Choice(Path.GetFileName(current), current));
+        box.Items.Add(new Choice("Choose a .wav file…", "?"));
+        box.SelectedItem = box.Items.OfType<Choice>().FirstOrDefault(c => (string?)c.Value == current) ?? box.Items[0];
+        object? last = box.SelectedItem;
+        box.SelectionChanged += (_, _) =>
+        {
+            if (box.SelectedItem is not Choice { Value: string v }) return;
+            if (v == "?")
+            {
+                var d = new OpenFileDialog { Title = "Choose a sound", Filter = "Sounds (*.wav)|*.wav" };
+                if (d.ShowDialog(this) == true)
+                {
+                    var c = new Choice(Path.GetFileName(d.FileName), d.FileName);
+                    box.Items.Insert(box.Items.Count - 1, c);
+                    box.SelectedItem = c;
+                }
+                else box.SelectedItem = last;
+                return;
+            }
+            last = box.SelectedItem;
+            set(v);
+        };
+        var play = Shell.Button("▶", () =>
+        {
+            if (box.SelectedItem is Choice { Value: string v } && v.Length > 0)
+                Sounds.Play(new AppSettings { PlaySound = true }, v, fallback);
+        });
+        play.MinWidth = 36;
+        var row = new StackPanel { Orientation = Orientation.Horizontal };
+        row.Children.Add(box);
+        row.Children.Add(play);
+        return Row(label, row);
+    }
+
+    UIElement Synchronization()
+    {
+        var p = Page();
+        p.Children.Add(Heading("Keeping files up to date"));
+        p.Children.Add(Note("Right-click a finished file and choose “Keep this file up to date” (or tick it in the Add dialog). Haul asks the server whether the file changed, using a tiny request, and downloads the new version when it did. The old file is replaced only when the new one is complete."));
+        p.Children.Add(Check("Check files kept up to date", _s.Sync.Enabled, v => _s.Sync.Enabled = v));
+
+        var useInterval = new RadioButton { Content = "Every", GroupName = "synchow", IsChecked = !_s.Sync.UseSchedule, VerticalAlignment = VerticalAlignment.Center };
+        var interval = SyncIntervals.Combo(_s.Sync.IntervalMinutes, withDefault: false);
+        interval.SelectionChanged += (_, _) => { if (SyncIntervals.Selected(interval) is int m) _s.Sync.IntervalMinutes = m; };
+        var intervalRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 8, 0, 0) };
+        intervalRow.Children.Add(useInterval);
+        intervalRow.Children.Add(new Border { Width = 8 });
+        intervalRow.Children.Add(interval);
+        p.Children.Add(intervalRow);
+
+        var useSchedule = new RadioButton { Content = "At a set time", GroupName = "synchow", IsChecked = _s.Sync.UseSchedule, Margin = new Thickness(0, 8, 0, 0) };
+        p.Children.Add(useSchedule);
+        useInterval.Checked += (_, _) => _s.Sync.UseSchedule = false;
+        useSchedule.Checked += (_, _) => _s.Sync.UseSchedule = true;
+        var time = new TextBox { Width = 80, HorizontalAlignment = HorizontalAlignment.Left, Text = _s.Sync.Schedule.StartTime.ToString("HH:mm", CultureInfo.InvariantCulture) };
+        var days = new WrapPanel();
+        var dayBoxes = new Dictionary<DayOfWeek, CheckBox>();
+        foreach (var d in new[] { DayOfWeek.Monday, DayOfWeek.Tuesday, DayOfWeek.Wednesday, DayOfWeek.Thursday, DayOfWeek.Friday, DayOfWeek.Saturday, DayOfWeek.Sunday })
+        {
+            var c = new CheckBox { Content = CultureInfo.InvariantCulture.DateTimeFormat.GetAbbreviatedDayName(d), Margin = new Thickness(0, 0, 10, 0), IsChecked = _s.Sync.Schedule.Days.Contains(d) };
+            dayBoxes[d] = c;
+            days.Children.Add(c);
+        }
+        var schedule = new StackPanel { Margin = new Thickness(24, 4, 0, 0) };
+        schedule.Children.Add(Row("Time (e.g. 03:00)", time));
+        schedule.Children.Add(Row("On these days (none = every day)", days));
+        p.Children.Add(schedule);
+        _validators.Add(() =>
+        {
+            if (!TimeOnly.TryParse(time.Text.Trim(), CultureInfo.InvariantCulture, out var t))
+                return "Synchronization: the time should look like 03:00 or 23:30.";
+            _s.Sync.Schedule.Enabled = true;
+            _s.Sync.Schedule.StartTime = t;
+            _s.Sync.Schedule.Days = dayBoxes.Where(kv => kv.Value.IsChecked == true).Select(kv => kv.Key).ToList();
+            return null;
+        });
+        p.Children.Add(Note("A file can have its own interval (Properties). Times missed while the PC was off are caught up once when Haul runs again."));
+
+        p.Children.Add(Heading("When a file changed"));
+        p.Children.Add(Check("Keep the previous version as “name (previous).ext”", _s.Sync.KeepBackup, v => _s.Sync.KeepBackup = v));
+        p.Children.Add(Note("New versions download through the main queue's limits like any other download, and Haul tells you when a file was updated."));
+
+        p.Children.Add(Heading("How a change is noticed"));
+        p.Children.Add(Note("Haul compares the server's version tag (ETag), else its “last modified” date, else the file size. A few servers send none of these; their files can't be checked this way (Haul then says so instead of guessing). Haul never downloads the whole file just to compare it."));
+        return p;
+    }
+
     UIElement Notifications()
     {
         var p = Page();
         p.Children.Add(Heading("When a download finishes"));
         p.Children.Add(Check("Show the “Download complete” box (Open / Open folder)", _s.ShowCompleteDialog, v => _s.ShowCompleteDialog = v));
         p.Children.Add(Check("Show a Windows notification (when the box is off)", _s.NotifyOnComplete, v => _s.NotifyOnComplete = v));
-        p.Children.Add(Check("Play a sound", _s.PlaySound, v => _s.PlaySound = v));
+        p.Children.Add(Check("Play sounds", _s.PlaySound, v => _s.PlaySound = v));
+        p.Children.Add(Heading("Sounds"));
+        p.Children.Add(SoundRow("Download complete", _s.Sounds.Complete, v => _s.Sounds.Complete = v, System.Media.SystemSounds.Asterisk));
+        p.Children.Add(SoundRow("Download failed", _s.Sounds.Failed, v => _s.Sounds.Failed = v, System.Media.SystemSounds.Hand));
+        p.Children.Add(SoundRow("Download added", _s.Sounds.Added, v => _s.Sounds.Added = v, System.Media.SystemSounds.Asterisk));
+        p.Children.Add(SoundRow("All downloads finished", _s.Sounds.AllDone, v => _s.Sounds.AllDone = v, System.Media.SystemSounds.Exclamation));
+        p.Children.Add(Note("Choose a Windows sound, no sound, or your own .wav file."));
         p.Children.Add(Heading("Safety"));
         p.Children.Add(Check("Ask Windows' antivirus to check each finished file", _s.ScanAfterDownload, v => _s.ScanAfterDownload = v));
         p.Children.Add(Note("Uses the antivirus already on your PC (usually Microsoft Defender). Downloaded programs are also marked as coming from the internet, so Windows warns before running them."));

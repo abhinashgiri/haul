@@ -12,7 +12,9 @@ public static partial class Prober
     public static async Task<RemoteInfo> ProbeAsync(Uri url, IReadOnlyDictionary<string, string>? headers = null,
         TimeSpan? timeout = null, CancellationToken cancellationToken = default)
     {
-        if (!url.IsAbsoluteUri || (url.Scheme != Uri.UriSchemeHttp && url.Scheme != Uri.UriSchemeHttps))
+        if (Http.IsFtp(url))
+            return await Net.FtpProber.ProbeAsync(url, timeout ?? TimeSpan.FromSeconds(30), cancellationToken).ConfigureAwait(false);
+        if (!Http.IsHttp(url))
             throw HaulException.NotHttp();
 
         var wait = timeout ?? TimeSpan.FromSeconds(30);

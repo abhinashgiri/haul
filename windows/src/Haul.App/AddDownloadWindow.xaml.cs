@@ -41,6 +41,7 @@ public partial class AddDownloadWindow : Window
     List<QualityOption> _options = [];
     readonly List<PlaylistPick> _playlist = [];
     bool _folderTouched, _settingFolder;
+    string? _playlistTitle;
 
     public AddDownloadWindow(PendingAdd? pending)
     {
@@ -71,6 +72,10 @@ public partial class AddDownloadWindow : Window
             ?? PlaylistQualityBox.Items[0];
         PlaylistList.ItemsSource = _playlist;
 
+        SyncIntervalBox.Items.Add(new Choice(s.Sync.UseSchedule ? "At the times in Settings" : $"As in Settings", null));
+        foreach (var (label, minutes) in SyncSettings.IntervalChoices) SyncIntervalBox.Items.Add(new Choice(label, minutes));
+        SyncIntervalBox.SelectedIndex = 0;
+
         SetFolder(s.DownloadFolder);
         if (pending?.Reason is { Length: > 0 } reason) { ReasonText.Text = reason; ReasonText.Visibility = Visibility.Visible; }
 
@@ -81,7 +86,7 @@ public partial class AddDownloadWindow : Window
             catch (Exception) { }
         }
         UrlBox.Text = url ?? "";
-        StatusText.Text = "Paste a link to a file or a video page and click Check. Haul splits files across several connections, and picks the best quality on video pages (YouTube and about 1,000 other sites).";
+        StatusText.Text = "Paste a link to a file (http, https, ftp) or a video page and click Check. Haul splits files across several connections, and picks the best quality on video pages (YouTube and about 1,000 other sites).";
         Loaded += (_, _) =>
         {
             if (UrlBox.Text.Length > 0) Check();
@@ -124,7 +129,7 @@ public partial class AddDownloadWindow : Window
         NameBox.Text = "";
         if (LinkDetection.AsWebLink(UrlBox.Text) is not { } url)
         {
-            StatusText.Text = "That doesn't look like a web link. It should start with http:// or https://.";
+            StatusText.Text = "That doesn't look like a link Haul can download. " + LinkDetection.UnsupportedMessage;
             return;
         }
         StatusText.Text = "Checking the link…";
@@ -139,6 +144,7 @@ public partial class AddDownloadWindow : Window
                 for (int i = 0; i < entries.Count; i++) _playlist.Add(new PlaylistPick(entries[i], i + 1));
                 PlaylistList.Items.Refresh();
                 PlaylistTitle.Text = $"{title} — {entries.Count} videos";
+                _playlistTitle = title;
                 ShowMode(entries.Count > 0 ? Mode.Playlist : Mode.None);
                 if (entries.Count == 0) StatusText.Text = "This playlist has no videos Haul can download.";
                 return;
@@ -284,6 +290,7 @@ public partial class AddDownloadWindow : Window
         int? speed = (SpeedBox.SelectedItem as Choice)?.Value as int?;
         string queue = (QueueBox.SelectedItem as QueueSettings)?.Id ?? QueueSettings.MainId;
         var p = _pending;
+        var s = _app.Settings.Current;
         try
         {
             switch (_mode)
@@ -291,16 +298,36 @@ public partial class AddDownloadWindow : Window
                 case Mode.File:
                     string name = NameBox.Text.Trim();
                     if (name.Length == 0) { NameBox.Focus(); return; }
+                    // Already in the list, or a file with this name already there: overwrite, new name, or skip.
+                    string where = folder ?? s.FolderFor(ChosenCategory ?? s.CategoryFor(FileNames.Sanitize(name)).Name);
+                    var dup = _app.Store.FindDuplicates(url.AbsoluteUri, where, name);
+                    bool overwrite = false;
+                    if (dup.Any)
+                    {
+                        var ask = new FileExistsWindow(dup) { Owner = this };
+                        ask.ShowDialog();
+                        if (ask.Choice == DuplicateChoice.Skip) { Close(); return; }
+                        overwrite = ask.Choice == DuplicateChoice.Overwrite;
+                    }
                     _app.Store.Add(new AddRequest
                     {
                         Url = url.AbsoluteUri, FileName = name, Folder = folder, Category = ChosenCategory, Size = _file?.Size, QueueId = queue, Start = start,
                         ConnectionLimit = connections, SpeedLimitKB = speed, Referrer = p?.Referrer, Cookies = p?.Cookies, UserAgent = p?.UserAgent,
+                        Resumable = _file is { } f ? f.AcceptsRanges && f.Size is not null : null, Description = DescriptionBox.Text, Overwrite = overwrite,
+                        Sync = SyncBox.IsChecked == true ? new SyncInfo { IntervalMinutes = (SyncIntervalBox.SelectedItem as Choice)?.Value as int? } : null,
                     });
                     break;
                 case Mode.Video when _media is { } info && QualityBox.SelectedItem is Choice { Value: QualityOption o }:
+                    string pageUrl = Uri.TryCreate(info.WebpageUrl, UriKind.Absolute, out var page) ? page.AbsoluteUri : url.AbsoluteUri;
+                    if (_app.Store.FindDuplicates(pageUrl, folder ?? s.DownloadFolder, null).SameLink is { } same)
+                    {
+                        var ask = new FileExistsWindow(new DuplicateCheck(same, false, "")) { Owner = this };
+                        ask.ShowDialog();
+                        if (ask.Choice == DuplicateChoice.Skip) { Close(); return; }
+                    }
                     _app.Store.Add(new AddRequest
                     {
-                        Url = Uri.TryCreate(info.WebpageUrl, UriKind.Absolute, out var page) ? page.AbsoluteUri : url.AbsoluteUri,
+                        Url = pageUrl,
                         Kind = DownloadKind.Video, Title = info.DisplayTitle, Size = o.EstimatedSize, QualityId = o.Id, QualityLabel = o.Label,
                         VideoId = info.Id, Thumbnail = info.Thumbnail, Folder = folder, Category = ChosenCategory, QueueId = queue, Start = start,
                         ConnectionLimit = connections, SpeedLimitKB = speed, Referrer = p?.Referrer, Cookies = p?.Cookies, UserAgent = p?.UserAgent,
@@ -313,11 +340,14 @@ public partial class AddDownloadWindow : Window
                     string qualityId = (string?)quality?.Value ?? "1080";
                     // The store files "audio…" ids under Music; "mp3" is matched by the engine either way.
                     string id = qualityId switch { "audio" => "audio-m4a", "mp3" => "audio-mp3", _ => qualityId };
+                    // One group per added playlist: shown together in the list, paused/resumed together.
+                    string group = "pl-" + Guid.NewGuid().ToString("N")[..12];
                     foreach (var pick in picks)
                         _app.Store.Add(new AddRequest
                         {
                             Url = pick.Entry.Url, Kind = DownloadKind.Video, Title = pick.Entry.Title, QualityId = id, QualityLabel = quality?.Label,
                             VideoId = pick.Entry.Id, Folder = folder, Category = ChosenCategory, QueueId = queue, Start = start, ConnectionLimit = connections, SpeedLimitKB = speed,
+                            GroupId = group, GroupTitle = string.IsNullOrWhiteSpace(_playlistTitle) ? "Playlist" : _playlistTitle,
                         });
                     break;
                 default:

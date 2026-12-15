@@ -35,7 +35,8 @@ public sealed record RunnerUpdate
 
 /// <param name="SavedPath">Where the finished file is.</param>
 /// <param name="BestConnections">For adaptive file downloads: the connection count that worked best (HostMemory).</param>
-public sealed record DownloadResult(string SavedPath, int? BestConnections = null);
+/// <param name="Remote">For files: what the server said (validators for synchronization, resume support).</param>
+public sealed record DownloadResult(string SavedPath, int? BestConnections = null, RemoteInfo? Remote = null);
 
 /// <summary>
 /// Performs downloads for <see cref="DownloadStore"/>. The real one is <see cref="EngineRunner"/>; tests use fakes.
@@ -80,7 +81,11 @@ public sealed class EngineRunner : IDownloadRunner
             StartConnections = job.RememberedConnections(url),
         };
         foreach (var (k, v) in item.RequestHeaders()) options.Headers[k] = v;
-        var engine = new SegmentedDownload(url, Path.Combine(item.Folder, item.FileName ?? FileNames.Sanitize(url.Segments.LastOrDefault() ?? "download")), options)
+        string name = item.FileName ?? FileNames.Sanitize(url.Segments.LastOrDefault() ?? "download");
+        // Unfinished data may live in the temporary folder; the finished file then moves to its real folder.
+        string workFolder = item.PartialFolder is { Length: > 0 } pf ? pf : item.Folder;
+        Directory.CreateDirectory(workFolder);
+        var engine = new SegmentedDownload(url, Path.Combine(workFolder, name), options)
         {
             OnProgress = p => job.Report(new RunnerUpdate
             {
@@ -93,7 +98,20 @@ public sealed class EngineRunner : IDownloadRunner
             }),
         };
         string saved = await engine.RunAsync(cancellationToken: stop).ConfigureAwait(false);
-        return new DownloadResult(saved, job.Adaptive ? engine.BestConnections : null);
+        if (!SameFolder(workFolder, item.Folder))
+        {
+            Directory.CreateDirectory(item.Folder);
+            string final = FileNames.Unique(Path.Combine(item.Folder, Path.GetFileName(saved)));
+            await FileSystem.MoveWithRetryAsync(saved, final).ConfigureAwait(false);
+            saved = final;
+        }
+        return new DownloadResult(saved, job.Adaptive ? engine.BestConnections : null, engine.Info);
+    }
+
+    internal static bool SameFolder(string a, string b)
+    {
+        try { return string.Equals(Path.GetFullPath(a).TrimEnd('\\', '/'), Path.GetFullPath(b).TrimEnd('\\', '/'), StringComparison.OrdinalIgnoreCase); }
+        catch (Exception) { return string.Equals(a, b, StringComparison.OrdinalIgnoreCase); }
     }
 
     static async Task<DownloadResult> RunVideoAsync(DownloadJob job, Uri url, CancellationToken stop)
@@ -150,7 +168,7 @@ public sealed class EngineRunner : IDownloadRunner
         {
             if (item.Kind == DownloadKind.File && item.FileName is { } name)
             {
-                string dest = Path.Combine(item.Folder, name);
+                string dest = Path.Combine(item.PartialFolder is { Length: > 0 } pf ? pf : item.Folder, name);
                 File.Delete(dest + ".haul");
                 File.Delete(dest + ".haul-state");
             }

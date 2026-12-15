@@ -16,6 +16,35 @@ public enum DownloadPhase { None, LookingUp, Downloading, Merging, Converting }
 /// <summary>Queue priority: High items start before Normal ones, Normal before Low; same priority goes by order.</summary>
 public enum DownloadPriority { High, Normal, Low }
 
+/// <summary>How a download that will replace an existing file was started.</summary>
+public enum ReplaceMode
+{
+    /// <summary>"Redownload" or "Overwrite" in the file-exists box: the new file replaces the old one when it is complete.</summary>
+    Overwrite,
+    /// <summary>The synchronization check found a newer version on the server.</summary>
+    SyncUpdate,
+}
+
+/// <summary>
+/// "Keep this file up to date" (IDM's synchronization queue): options and what the last check found. Immutable, so
+/// item copies can share it.
+/// </summary>
+public sealed record SyncInfo
+{
+    public bool Enabled { get; init; } = true;
+    /// <summary>Minutes between checks; null = Settings › Synchronization (an interval, or its schedule).</summary>
+    public int? IntervalMinutes { get; init; }
+    /// <summary>Keep the previous version when the file changes; null = Settings.</summary>
+    public bool? KeepBackup { get; init; }
+    public DateTimeOffset? LastChecked { get; init; }
+    /// <summary>When a changed version was last downloaded.</summary>
+    public DateTimeOffset? LastChanged { get; init; }
+    /// <summary>What the last check found, in words ("Up to date", "Changed on the server", "Check failed: …").</summary>
+    public string? LastResult { get; init; }
+    /// <summary>True when the last check couldn't reach the server or the server gives nothing to compare.</summary>
+    public bool LastCheckFailed { get; init; }
+}
+
 /// <summary>
 /// One row in the download list. Saved in <c>downloads.json</c>. The store hands out copies
 /// (<see cref="Clone"/>), so a copy never changes under the UI; listen to the store's events for new copies.
@@ -73,6 +102,23 @@ public sealed class DownloadItem
     public DateTimeOffset Added { get; set; } = DateTimeOffset.Now;
     public DateTimeOffset? Finished { get; set; }
 
+    /// <summary>The user's own note (Properties).</summary>
+    public string? Description { get; set; }
+    /// <summary>Files: whether the server accepts split/resumed downloads (null = not known yet).</summary>
+    public bool? Resumable { get; set; }
+    /// <summary>Files: the server's validators for the downloaded version (synchronization compares them).</summary>
+    public string? ETag { get; set; }
+    public string? LastModified { get; set; }
+    /// <summary>Videos of one playlist share a group (shown together; pause/resume the whole group).</summary>
+    public string? GroupId { get; set; }
+    public string? GroupTitle { get; set; }
+    /// <summary>Where unfinished data is kept (Settings › temporary folder when added); null = <see cref="Folder"/>.</summary>
+    public string? PartialFolder { get; set; }
+    /// <summary>Null = not kept up to date.</summary>
+    public SyncInfo? Sync { get; set; }
+    /// <summary>Set while a new version is downloading to replace the existing file (atomically, when complete).</summary>
+    public ReplaceMode? Replace { get; set; }
+
     /// <summary>Per-connection progress for the segment bar; kept after pausing so the bar still shows what's done.</summary>
     public List<SegmentSnapshot>? Segments { get; set; }
 
@@ -87,6 +133,9 @@ public sealed class DownloadItem
     [JsonIgnore] public double? Fraction => State == DownloadState.Done ? 1 : Size is > 0 ? Math.Min(1, (double)Received / Size.Value) : null;
     [JsonIgnore] public string DisplayName => SavedPath is { } p ? Path.GetFileName(p) : FileName ?? Title;
     [JsonIgnore] public bool IsActive => State == DownloadState.Running;
+    [JsonIgnore] public bool KeepsInSync => Sync is { Enabled: true };
+    /// <summary>Full path of the file: where it was saved, or where it will be.</summary>
+    [JsonIgnore] public string TargetPath => SavedPath ?? Path.Combine(Folder, FileName ?? Title);
     [JsonIgnore] public string? Host => Uri.TryCreate(Url, UriKind.Absolute, out var u) ? u.Host.ToLowerInvariant() : null;
 
     /// <summary>All request headers for this download: Referer, Cookie, User-Agent and any others.</summary>
@@ -135,4 +184,26 @@ public sealed record AddRequest
     public string? Cookies { get; init; }
     public string? UserAgent { get; init; }
     public Dictionary<string, string>? Headers { get; init; }
+    public string? Description { get; init; }
+    /// <summary>What the probe said about split/resume, if the link was checked.</summary>
+    public bool? Resumable { get; init; }
+    /// <summary>Playlist grouping (see <see cref="DownloadItem.GroupId"/>).</summary>
+    public string? GroupId { get; init; }
+    public string? GroupTitle { get; init; }
+    /// <summary>"Keep this file up to date" from the Add dialog (files only).</summary>
+    public SyncInfo? Sync { get; init; }
+    /// <summary>
+    /// The file-exists box said "Overwrite": keep the chosen name even though a file has it, and replace that file
+    /// once the new one is complete. Default: a free name ("file (1).zip") is chosen.
+    /// </summary>
+    public bool Overwrite { get; init; }
+}
+
+/// <summary>What <see cref="DownloadStore.FindDuplicates"/> found for a link about to be added.</summary>
+/// <param name="SameLink">A download in the list with the same link, if any.</param>
+/// <param name="FileExists">A file (or an unfinished download) already has the name in that folder.</param>
+/// <param name="Path">The full path that is taken.</param>
+public sealed record DuplicateCheck(DownloadItem? SameLink, bool FileExists, string Path)
+{
+    public bool Any => SameLink is not null || FileExists;
 }

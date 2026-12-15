@@ -160,7 +160,7 @@ public class AppCoreTests
         Assert.Equal("http://mirror.test/a.zip?token=new", second.Url);
         Assert.Equal(key, second.ResumeKey);
         Assert.Equal("a.zip", second.FileName);
-        Assert.Throws<ArgumentException>(() => f.Store.RefreshAddress(a.Id, "ftp://x/a.zip"));
+        Assert.Throws<ArgumentException>(() => f.Store.RefreshAddress(a.Id, "gopher://x/a.zip"));
 
         var removed = new List<DownloadItem>();
         f.Store.ItemRemoved += (_, i) => removed.Add(i);
@@ -542,7 +542,8 @@ public class AppCoreTests
     [InlineData("https://example.com/page.html", false)]
     [InlineData("https://example.com/", false)]
     [InlineData("https://notyoutube.com/watch?v=x", false)]
-    [InlineData("ftp://example.com/file.zip", false)]
+    [InlineData("ftp://example.com/file.zip", true)]
+    [InlineData("gopher://example.com/file.zip", false)]
     [InlineData("file.zip", false)]
     [InlineData("see https://example.com/file.zip", false)]
     [InlineData("", false)]
@@ -568,7 +569,8 @@ public class AppCoreTests
     [InlineData("haul://add?url=https%3A%2F%2Fexample.com%2Fa%20b.zip", "https://example.com/a%20b.zip")]
     [InlineData("haul://add/?url=http://example.com/x.iso&filename=My%20File.iso", "http://example.com/x.iso")]
     [InlineData("HAUL:add?url=https%3A%2F%2Fyoutu.be%2Fabc", "https://youtu.be/abc")]
-    [InlineData("haul://add?url=ftp%3A%2F%2Fexample.com%2Fa.zip", null)]
+    [InlineData("haul://add?url=ftp%3A%2F%2Fexample.com%2Fa.zip", "ftp://example.com/a.zip")]
+    [InlineData("haul://add?url=gopher%3A%2F%2Fexample.com%2Fa.zip", null)]
     [InlineData("haul://remove?url=https%3A%2F%2Fexample.com%2Fa.zip", null)]
     [InlineData("haul://add", null)]
     [InlineData("https://example.com/a.zip", null)]

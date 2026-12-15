@@ -15,9 +15,11 @@ namespace Haul.Core;
 /// <item>Progress is saved every second, so a paused, crashed or interrupted download resumes.</item>
 /// <item><b>Adaptive connections</b>: start with one, double while it helps by at least 15%, back off when the server objects.</item>
 /// </list>
+/// <item>ftp:// and ftps:// links work the same way: each connection logs in and asks for its range with REST
+/// (see SegmentedDownload.Ftp.cs).</item>
 /// All shared state is guarded by <see cref="_lock"/>; network reads and disk writes happen outside it.
 /// </summary>
-public sealed class SegmentedDownload
+public sealed partial class SegmentedDownload
 {
     public sealed class Options
     {
@@ -60,6 +62,7 @@ public sealed class SegmentedDownload
     readonly TaskCompletionSource<string> _done = new(TaskCreationOptions.RunContinuationsAsynchronously);
     readonly SpeedLimiter[] _limiters;
     readonly string? _host;
+    readonly bool _isFtp;
 
     SafeFileHandle? _file;
     List<Segment> _segments = [];
@@ -82,6 +85,7 @@ public sealed class SegmentedDownload
     int _nextWorkerId;
     (long Time, long Bytes)? _probeStart;
     long _probeReadyAt = Stopwatch.GetTimestamp();
+    long _levelSetAt = Stopwatch.GetTimestamp();
     (int Level, double Speed)? _baseline;
     long? _holdUntil;
     double _holdSeconds = 10;
@@ -91,10 +95,15 @@ public sealed class SegmentedDownload
     bool _limitedSinceProbe;
     bool _waitingForGate;
 
-    sealed class Worker(int id, HttpClient client)
+    sealed class Worker(int id, HttpClient? client)
     {
         public readonly int Id = id;
-        public readonly HttpClient Client = client;
+        /// <summary>The worker's own HTTP connection; null for FTP.</summary>
+        public readonly HttpClient? Client = client;
+        /// <summary>FTP control connection, opened on first use and kept for the worker's next ranges.</summary>
+        public Net.FtpSession? Ftp;
+        /// <summary>True once this connection has received file data (the ramp measures only flowing connections).</summary>
+        public bool GotBytes;
         public readonly CancellationTokenSource Cts = new();
         public int? SegmentIndex;
         public long RequestEnd;
@@ -110,6 +119,7 @@ public sealed class SegmentedDownload
         Settings = options ?? new Options();
         _limiters = [.. (Settings.SpeedLimit is { } l ? [new SpeedLimiter(l)] : Array.Empty<SpeedLimiter>()), .. Settings.Limiters];
         _host = url.IsAbsoluteUri ? url.Host : null;
+        _isFtp = Http.IsFtp(url);
     }
 
     // MARK: Public control
@@ -293,7 +303,8 @@ public sealed class SegmentedDownload
                     if (segment.IsDone) { w.SegmentIndex = null; continue; }
                     start = segment.Position;
                     end = segment.End;
-                    if (_rangeMode)
+                    // FTP asks for the rest of the range and stops itself (REST has no end), so no request caps.
+                    if (_rangeMode && !_isFtp)
                     {
                         long? cap = Settings.MaxRequestSize is > 0 ? Settings.MaxRequestSize : null;
                         if (PacedRequestSize is { } paced) cap = Math.Min(cap ?? long.MaxValue, paced);
@@ -380,6 +391,7 @@ public sealed class SegmentedDownload
 
     async Task<FetchOutcome> FetchAsync(Worker w, Uri target, int index, long start, long end, string? validator, byte[] buffer)
     {
+        if (_isFtp) return await FetchFtpAsync(w, target, index, start, buffer).ConfigureAwait(false);
         using var request = Http.Request(target, Settings.Headers);
         if (_rangeMode)
         {
@@ -390,7 +402,7 @@ public sealed class SegmentedDownload
         timeout.CancelAfter(Settings.Timeout);
         try
         {
-            using var response = await w.Client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token).ConfigureAwait(false);
+            using var response = await w.Client!.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token).ConfigureAwait(false);
             int status = (int)response.StatusCode;
             if (_rangeMode)
             {
@@ -457,6 +469,7 @@ public sealed class SegmentedDownload
                     var segment = _segments[index];
                     segment.Received += count;
                     w.Failures = 0;
+                    w.GotBytes = true;
                     ApplySpeedLimit(count);
                     segmentDone = _rangeMode && segment.IsDone;
                     pieceDone = _rangeMode && segment.Position > w.RequestEnd;
@@ -543,8 +556,9 @@ public sealed class SegmentedDownload
             _level = Math.Max(1, _workers.Count);
         }
         while (_workers.Count > _level) Retire(_workers[^1]);
-        // Measure the new level once its connections have had a moment to get going.
-        _probeReadyAt = Stopwatch.GetTimestamp() + Ticks(0.25);
+        // Measure the new level once its connections have had a moment to get going (see EvaluateLevel).
+        _levelSetAt = Stopwatch.GetTimestamp();
+        _probeReadyAt = _levelSetAt + Ticks(0.25);
         _probeStart = null;
     }
 
@@ -572,7 +586,7 @@ public sealed class SegmentedDownload
     {
         var gate = Settings.ConnectionGate;
         if (gate is not null && !gate.Acquire(_host, force)) return null;
-        var worker = new Worker(_nextWorkerId++, Http.CreateClient(Settings.Timeout)) { HoldsGateSlot = gate is not null };
+        var worker = new Worker(_nextWorkerId++, _isFtp ? null : Http.CreateClient(Settings.Timeout)) { HoldsGateSlot = gate is not null };
         _workers.Add(worker);
         return worker;
     }
@@ -592,7 +606,8 @@ public sealed class SegmentedDownload
         w.Retired = true;
         w.SegmentIndex = null;
         w.Cts.Cancel();
-        w.Client.Dispose();
+        w.Client?.Dispose();
+        w.Ftp?.Dispose();
         ReleaseGateSlot(w);
         _workers.Remove(w);
         if (_workers.Count == 0 && !_finished && !_segments.All(s => s.IsDone))
@@ -623,11 +638,16 @@ public sealed class SegmentedDownload
         if (now < _probeReadyAt) return;
         if (_probeStart is not { } start)
         {
+            // New connections need a TCP (+TLS, + FTP login) round trip or more before data flows; measuring before
+            // that makes a doubling look useless (seen on slow CI and high-latency links). Start the measurement
+            // once every connection has received data, or after 3 s with whatever is flowing by then.
+            bool allFlowing = _workers.TrueForAll(w => w.GotBytes);
+            if (!allFlowing && Stopwatch.GetElapsedTime(_levelSetAt, now).TotalSeconds < MaxWaitForFirstBytes) return;
             _probeStart = (now, ReceivedBytes);
             return;
         }
         double seconds = Stopwatch.GetElapsedTime(start.Time, now).TotalSeconds;
-        if (seconds < 0.7) return;
+        if (seconds < MeasureSeconds) return;
         double speed = (ReceivedBytes - start.Bytes) / seconds;
         _probeStart = null;
 
@@ -646,6 +666,9 @@ public sealed class SegmentedDownload
         _learnedLevel = _level;
         if (_level < _maxLevel) SetLevel(_level * 2);
     }
+
+    const double MaxWaitForFirstBytes = 3.0;
+    const double MeasureSeconds = 1.0;
 
     static long Ticks(double seconds) => (long)(seconds * Stopwatch.Frequency);
 
@@ -747,16 +770,22 @@ public sealed class SegmentedDownload
         catch (Exception) { return null; }
     }
 
+    /// <summary>The link without "user:password@", so a password in an ftp:// link never lands in the state file.</summary>
+    internal static string SafeUrl(Uri url) =>
+        url.IsAbsoluteUri && url.UserInfo.Length > 0
+            ? new UriBuilder(url) { UserName = "", Password = "" }.Uri.AbsoluteUri
+            : url.AbsoluteUri;
+
     static bool SameUrl(string saved, Uri current) =>
-        Uri.TryCreate(saved, UriKind.Absolute, out var u) && Uri.Compare(u, current, UriComponents.AbsoluteUri,
-            UriFormat.UriEscaped, StringComparison.Ordinal) == 0;
+        Uri.TryCreate(saved, UriKind.Absolute, out var u) && Uri.Compare(new Uri(SafeUrl(u)), new Uri(SafeUrl(current)),
+            UriComponents.AbsoluteUri, UriFormat.UriEscaped, StringComparison.Ordinal) == 0;
 
     void SaveState()
     {
         if (!_rangeMode || Info is null || _segments.Count == 0) return;
         var state = new PersistedState
         {
-            Url = Info.OriginalUrl.AbsoluteUri,
+            Url = SafeUrl(Info.OriginalUrl),
             Key = Settings.ResumeKey,
             Size = Info.Size,
             ETag = Info.ETag,
@@ -836,7 +865,8 @@ public sealed class SegmentedDownload
             w.Retired = true;
             w.SegmentIndex = null;
             w.Cts.Cancel();
-            w.Client.Dispose();
+            w.Client?.Dispose();
+            w.Ftp?.Dispose();
             ReleaseGateSlot(w);
         }
         _workers.Clear();

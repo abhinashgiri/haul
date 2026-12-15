@@ -5,7 +5,7 @@ using System.Text;
 using Haul.Core;
 
 const string Usage = """
-usage: haul [options] <url>
+usage: haul [options] <url>              (http, https, ftp or ftps)
        haul --bridge [-d DIR] [options]
 
   -c, --connections N   connections to use (default 8)
@@ -30,6 +30,8 @@ Press Ctrl+C to pause; run the same command again to resume.
 """;
 
 Console.OutputEncoding = Encoding.UTF8;
+// The app's proxy and site logins (Settings › Network) apply to the command line too.
+Haul.Core.App.NetworkSettingsStore.Initialize();
 
 var options = new SegmentedDownload.Options();
 string? outputPath = null;
@@ -103,6 +105,10 @@ if (bridgeMode)
 }
 
 if (urlText is null || !Uri.TryCreate(urlText, UriKind.Absolute, out Uri? url)) throw Die(Usage, 2);
+if (!Http.IsSupported(url)) throw Die("error: haul downloads http://, https://, ftp:// and ftps:// links.", 2);
+bool isFtp = url.Scheme is "ftp" or "ftps";
+if (isFtp && (forceVideo || quality is not null || listOnly))
+    throw Die("error: ftp links are plain files; -f/--quality, --list and --video only apply to video pages.", 2);
 
 try
 {
@@ -123,7 +129,9 @@ catch (Exception e) when (e is HaulException or CliError)
 async Task<string?> FetchAsync(Uri link, SegmentedDownload.Options settings, string? filename, bool showProgress)
 {
     string host = link.Host.ToLowerInvariant();
-    if (forceVideo || quality is not null || listOnly || videoHosts.Any(h => host == h || host.EndsWith("." + h, StringComparison.Ordinal)))
+    // ftp(s) links are always files: straight to the engine, never yt-dlp.
+    bool ftp = link.Scheme is "ftp" or "ftps";
+    if (!ftp && (forceVideo || quality is not null || listOnly || videoHosts.Any(h => host == h || host.EndsWith("." + h, StringComparison.Ordinal))))
         return await FetchVideoAsync(link, settings, showProgress);
 
     RemoteInfo info = await Prober.ProbeAsync(link, settings.Headers);
@@ -134,12 +142,12 @@ async Task<string?> FetchAsync(Uri link, SegmentedDownload.Options settings, str
         size:      {(info.Size is { } s ? $"{Format.Bytes(s)} ({s} bytes)" : "unknown")}
         resumable: {(info.AcceptsRanges ? "yes (can split into connections)" : "no (single connection)")}
         type:      {info.MimeType ?? "unknown"}
-        final url: {info.FinalUrl.AbsoluteUri}
+        final url: {WithoutPassword(info.FinalUrl)}
         """);
         return null;
     }
     // A web page rather than a file: see if it has a video on it.
-    if (info.MimeType == "text/html") return await FetchVideoAsync(link, settings, showProgress);
+    if (!ftp && info.MimeType == "text/html") return await FetchVideoAsync(link, settings, showProgress);
 
     string name = filename is not null ? FileNames.Sanitize(filename) : info.SuggestedFilename;
     string destination = Reserve(outputPath is not null
@@ -346,6 +354,10 @@ static Exception Die(string message, int code = 1)
     Environment.Exit(code);
     return new InvalidOperationException(); // never reached
 }
+
+// "ftp://user:password@host/x" → "ftp://user@host/x": passwords never go to the screen.
+static string WithoutPassword(Uri u) =>
+    u.UserInfo.Contains(':') ? new UriBuilder(u) { Password = "" }.Uri.AbsoluteUri : u.AbsoluteUri;
 
 /// <summary>A failure to show as "error: …" (not from the engine).</summary>
 sealed class CliError(string message) : Exception(message);

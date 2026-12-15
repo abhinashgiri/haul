@@ -2,27 +2,54 @@
 <html>
 <head>
 <meta charset="utf-8">
+<title>Haul</title>
 <style>
-  body { width: 280px; margin: 0; padding: 14px; font: 13px -apple-system, BlinkMacSystemFont, sans-serif; color: #1d1d1f; }
-  @media (prefers-color-scheme: dark) { body { background: #232325; color: #f2f2f2; } input[type=text], input[type=number] { background: #333; color: #eee; border-color: #555; } }
+  body { width: 300px; margin: 0; padding: 14px; font: 13px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color: #1d1d1f; }
+  body.page { width: auto; max-width: 420px; margin: 20px auto; }
+  @media (prefers-color-scheme: dark) {
+    body { background: #232325; color: #f2f2f2; }
+    input[type=text], input[type=number], textarea { background: #333; color: #eee; border-color: #555; }
+    button { background: #3a3a3c; color: #f2f2f2; border-color: #555; }
+  }
   h1 { font-size: 15px; margin: 0 0 10px; display: flex; align-items: center; gap: 8px; }
   h1 img { width: 20px; height: 20px; }
-  .status { display: flex; align-items: center; gap: 6px; margin-bottom: 12px; font-size: 12px; }
+  .status { display: flex; align-items: center; gap: 6px; margin-bottom: 10px; font-size: 12px; }
   .dot { width: 8px; height: 8px; border-radius: 50%; background: #999; }
   .dot.ok { background: #34c759; } .dot.bad { background: #ff3b30; }
   label { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 8px 0; }
   input[type=text] { width: 130px; } input[type=number] { width: 60px; }
-  input[type=text], input[type=number] { padding: 3px 5px; border: 1px solid #ccc; border-radius: 5px; }
+  input[type=text], input[type=number], textarea { padding: 3px 5px; border: 1px solid #ccc; border-radius: 5px; font: inherit; }
+  textarea { width: 100%; box-sizing: border-box; height: 64px; resize: vertical; }
+  button { width: 100%; margin: 3px 0; padding: 5px 8px; border: 1px solid #ccc; border-radius: 6px; background: #f5f5f7; font: inherit; cursor: pointer; text-align: left; }
+  button:hover { filter: brightness(.96); }
+  .note { font-size: 12px; margin: 2px 0 4px; }
+  .note:empty { display: none; }
+  .note.off { color: #c93400; }
+  h2 { font-size: 12px; font-weight: 600; margin: 12px 0 4px; opacity: .8; }
   .hint { font-size: 11px; opacity: .65; margin-top: 10px; line-height: 1.4; }
+  [hidden] { display: none !important; }
 </style>
 </head>
 <body>
   <h1><img src="icons/48.png" alt="">Haul</h1>
   <div class="status"><span id="dot" class="dot"></span><span id="status">Checking…</span></div>
   <label>Send downloads to Haul <input id="enabled" type="checkbox"></label>
-  <label>Skip files smaller than (MB) <input id="minSizeMB" type="number" min="0" step="1"></label>
-  <label>Never catch these types <input id="skipExtensions" type="text" placeholder="e.g. jpg, png"></label>
-  <div class="hint">Hover over a video to get a Download button. Right-click a link for “Download with Haul”. If Haul is closed, your browser downloads as usual.</div>
+  <div id="pauseNote" class="note off"></div>
+  <button id="pause" type="button">Pause catching for 5 minutes</button>
+  <div id="siteNote" class="note"></div>
+  <button id="site" type="button" hidden>Never catch on this site</button>
+
+  <h2>Leave to the browser</h2>
+  <label>Files smaller than (MB) <input id="minSizeMB" type="number" min="0" step="1"></label>
+  <label>These file types <input id="skipExtensions" type="text" placeholder="e.g. jpg, png"></label>
+  <label>Downloads in private windows <input id="leavePrivate" type="checkbox"></label>
+  <label for="siteExceptions">Downloads on these sites (one per line)</label>
+  <textarea id="siteExceptions" placeholder="example.com&#10;*.example.org" spellcheck="false"></textarea>
+
+  <div class="hint">Hold <b>Alt</b> (<b>Option</b> on a Mac) while clicking a link to let the browser download it.
+    Hover over a video to get a Download button. Right-click a link for “Download with Haul”, or select part of
+    a page and right-click for “Download all links”. If Haul is closed, your browser downloads as usual.</div>
+  <script src="rules.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>

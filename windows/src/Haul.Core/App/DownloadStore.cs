@@ -18,6 +18,7 @@ public sealed class DownloadStore : IDisposable
         public required CancellationTokenSource Cts;
         public required SpeedLimiter Limiter;
         public required DownloadItem Item;   // the live item, kept for cleanup after removal
+        public required DownloadItem RunItem;   // the copy the runner works on (temp name while replacing a file)
         public bool Removed;
         public bool DeleteFile;
         public long LastEmit;
@@ -59,6 +60,8 @@ public sealed class DownloadStore : IDisposable
     /// <summary>A download finished: show the "Download complete" box / notification, play the sound.</summary>
     public event EventHandler<DownloadItem>? DownloadCompleted;
     public event EventHandler<DownloadItem>? DownloadFailed;
+    /// <summary>A file kept up to date was changed on the server and its new version replaced the old one.</summary>
+    public event EventHandler<DownloadItem>? Synchronized;
     /// <summary>The queue ran empty after finishing work. The when-done action (if any) has been passed to <see cref="ISystemActions"/>.</summary>
     public event EventHandler<WhenDoneAction>? AllDone;
 
@@ -101,8 +104,11 @@ public sealed class DownloadStore : IDisposable
     /// <summary>Adds a download (the name is cleaned and made unique in its folder) and starts it when a slot is free.</summary>
     public DownloadItem Add(AddRequest request)
     {
-        if (!Uri.TryCreate(request.Url, UriKind.Absolute, out var url) || (url.Scheme != Uri.UriSchemeHttp && url.Scheme != Uri.UriSchemeHttps))
-            throw new ArgumentException("Only http and https links can be downloaded.", nameof(request));
+        if (!Uri.TryCreate(request.Url, UriKind.Absolute, out var url) || !Http.IsSupported(url))
+            throw new ArgumentException(LinkDetection.UnsupportedMessage, nameof(request));
+        // FTP links are always files (no video pages there).
+        var kind = Http.IsFtp(url) ? DownloadKind.File : request.Kind;
+        request = request with { Kind = kind };
         DownloadItem? added = null;
         Run(() =>
         {
@@ -127,15 +133,26 @@ public sealed class DownloadStore : IDisposable
                 Headers = request.Headers is null ? null : new Dictionary<string, string>(request.Headers),
                 Added = _time.GetLocalNow(),
                 Order = ++_nextOrder,
+                Description = string.IsNullOrWhiteSpace(request.Description) ? null : request.Description.Trim(),
+                Resumable = request.Resumable,
+                GroupId = request.GroupId,
+                GroupTitle = request.GroupId is null ? null : request.GroupTitle,
             };
             if (request.Kind == DownloadKind.File)
             {
                 string name = FileNames.Sanitize(string.IsNullOrWhiteSpace(request.FileName) ? NameFromUrl(url) : request.FileName);
                 item.Category = request.Category is { } chosen && s.Category(chosen) is not null ? chosen : s.CategoryFor(name).Name;
                 item.Folder = request.Folder ?? s.FolderFor(item.Category);
-                item.FileName = UniqueName(name, item.Folder);
+                item.FileName = UniqueName(name, item.Folder, overwrite: request.Overwrite);
+                if (request.Overwrite && File.Exists(Path.Combine(item.Folder, item.FileName)))
+                {
+                    item.Replace = ReplaceMode.Overwrite;
+                    item.SavedPath = Path.Combine(item.Folder, item.FileName);   // the file it replaces
+                }
                 item.Title = request.Title ?? item.FileName;
                 item.ResumeKey = $"haul-{item.Id:N}";
+                if (s.TempFolder is { Length: > 0 } temp && !EngineRunner.SameFolder(temp, item.Folder)) item.PartialFolder = temp;
+                if (request.Sync is { } sync) item.Sync = sync with { LastChecked = null, LastChanged = null, LastResult = null, LastCheckFailed = false };
             }
             else
             {
@@ -162,18 +179,39 @@ public sealed class DownloadStore : IDisposable
         return FileNames.Sanitize(last.Length > 0 ? last : url.Host);
     }
 
-    /// <summary>"file.zip" → "file (1).zip" when another download in that folder uses the name or a file exists.</summary>
-    string UniqueName(string name, string folder)
+    /// <summary>
+    /// "file.zip" → "file (1).zip" when another download in that folder uses the name or a file exists.
+    /// With <paramref name="overwrite"/> an existing file doesn't count (it will be replaced), another unfinished download still does.
+    /// </summary>
+    string UniqueName(string name, string folder, bool overwrite = false)
     {
-        var taken = _items
-            .Where(i => i.State != DownloadState.Done && i.FileName is not null && SameFolder(i.Folder, folder))
-            .Select(i => i.FileName!)
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var taken = TakenNames(folder);
         string stem = Path.GetFileNameWithoutExtension(name), ext = Path.GetExtension(name);
         string candidate = name;
-        for (int n = 1; taken.Contains(candidate) || File.Exists(Path.Combine(folder, candidate)) || Directory.Exists(Path.Combine(folder, candidate)); n++)
+        for (int n = 1; taken.Contains(candidate) || Directory.Exists(Path.Combine(folder, candidate)) || (!overwrite && File.Exists(Path.Combine(folder, candidate))); n++)
             candidate = $"{stem} ({n}){ext}";
         return candidate;
+    }
+
+    HashSet<string> TakenNames(string folder) => _items
+        .Where(i => (i.State != DownloadState.Done || i.Replace is not null) && i.FileName is not null && SameFolder(i.Folder, folder))
+        .Select(i => i.FileName!)
+        .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Before adding: is this link already in the list, or does a file (or an unfinished download) already have this
+    /// name in that folder? The Add dialog then asks: overwrite, pick another name, or skip.
+    /// </summary>
+    public DuplicateCheck FindDuplicates(string url, string folder, string? fileName)
+    {
+        lock (_lock)
+        {
+            string normalized = Uri.TryCreate(url, UriKind.Absolute, out var u) ? u.AbsoluteUri : url;
+            var same = _items.Where(i => string.Equals(i.Url, normalized, StringComparison.Ordinal)).OrderByDescending(i => i.Order).FirstOrDefault();
+            string path = Path.Combine(folder, FileNames.Sanitize(fileName ?? (u is null ? "download" : NameFromUrl(u))));
+            bool exists = File.Exists(path) || TakenNames(folder).Contains(Path.GetFileName(path));
+            return new DuplicateCheck(same?.Clone(), exists, path);
+        }
     }
 
     static bool SameFolder(string a, string b)
@@ -230,14 +268,14 @@ public sealed class DownloadStore : IDisposable
             job.DeleteFile = deleteFile;
             job.Cts.Cancel();
         }
-        else if (item.State != DownloadState.Done)
+        else
         {
-            var copy = item.Clone();
-            _pending.Add(() => _ = Task.Run(() => _runner.DeletePartialFiles(copy)));
-        }
-        else if (deleteFile && item.SavedPath is { } saved)
-        {
-            _pending.Add(() => DeleteFinished(saved));
+            if (item.State != DownloadState.Done)
+            {
+                var copy = RunCopy(item);
+                _pending.Add(() => _ = Task.Run(() => _runner.DeletePartialFiles(copy)));
+            }
+            if (deleteFile && item.SavedPath is { } saved) _pending.Add(() => DeleteFinished(saved));
         }
         Emit(Event.Removed, item);
         MarkDirty();
@@ -254,10 +292,10 @@ public sealed class DownloadStore : IDisposable
         foreach (var i in _items.Where(i => i.State is DownloadState.Paused or DownloadState.Failed).ToList()) Resume(i.Id);
     });
 
-    /// <summary>Removes finished downloads from the list (files stay).</summary>
+    /// <summary>Removes finished downloads from the list (files stay). Files kept up to date stay in the list.</summary>
     public void ClearCompleted() => Run(() =>
     {
-        foreach (var i in _items.Where(i => i.State == DownloadState.Done).ToList())
+        foreach (var i in _items.Where(i => i.State == DownloadState.Done && !i.KeepsInSync).ToList())
         {
             _items.Remove(i);
             Emit(Event.Removed, i);
@@ -317,8 +355,8 @@ public sealed class DownloadStore : IDisposable
     /// </summary>
     public void RefreshAddress(Guid id, string newUrl)
     {
-        if (!Uri.TryCreate(newUrl, UriKind.Absolute, out var url) || (url.Scheme != Uri.UriSchemeHttp && url.Scheme != Uri.UriSchemeHttps))
-            throw new ArgumentException("Only http and https links can be downloaded.", nameof(newUrl));
+        if (!Uri.TryCreate(newUrl, UriKind.Absolute, out var url) || !Http.IsSupported(url))
+            throw new ArgumentException(LinkDetection.UnsupportedMessage, nameof(newUrl));
         Run(() =>
         {
             if (Find(id) is not { } item || item.State == DownloadState.Done) return;
@@ -333,12 +371,13 @@ public sealed class DownloadStore : IDisposable
         });
     }
 
-    /// <summary>Starts a queue: its scheduled downloads become queued.</summary>
+    /// <summary>Starts a queue: its waiting, paused and failed downloads become queued (like IDM's "Start queue").</summary>
     public void StartQueue(string queueId) => Run(() =>
     {
-        foreach (var i in _items.Where(i => i.QueueId == queueId && i.State == DownloadState.Scheduled))
+        foreach (var i in _items.Where(i => i.QueueId == queueId && i.State is DownloadState.Scheduled or DownloadState.Paused or DownloadState.Failed))
         {
             i.State = DownloadState.Queued;
+            i.Error = null;
             Emit(Event.Changed, i);
         }
         MarkDirty();
@@ -357,6 +396,107 @@ public sealed class DownloadStore : IDisposable
         }
         MarkDirty();
     });
+
+    /// <summary>Pauses every unfinished download of a playlist group.</summary>
+    public void PauseGroup(string groupId) => Run(() =>
+    {
+        foreach (var i in _items.Where(i => i.GroupId == groupId && i.State is DownloadState.Running or DownloadState.Queued or DownloadState.Scheduled).ToList()) Pause(i.Id);
+    });
+
+    /// <summary>Resumes every paused, failed or waiting download of a playlist group.</summary>
+    public void ResumeGroup(string groupId) => Run(() =>
+    {
+        foreach (var i in _items.Where(i => i.GroupId == groupId && i.State is DownloadState.Paused or DownloadState.Failed or DownloadState.Scheduled).ToList()) Resume(i.Id);
+    });
+
+    /// <summary>The user's note for a download (Properties).</summary>
+    public void SetDescription(Guid id, string? description) => Run(() =>
+    {
+        if (Find(id) is not { } item) return;
+        item.Description = string.IsNullOrWhiteSpace(description) ? null : description.Trim();
+        Emit(Event.Changed, item);
+        MarkDirty();
+    });
+
+    /// <summary>
+    /// "Redownload": downloads the file again from the start. A finished file stays until the new copy is complete and
+    /// then is replaced in one step; an unfinished one starts over (its partial data is dropped).
+    /// </summary>
+    public void Redownload(Guid id) => Run(() =>
+    {
+        if (Find(id) is not { } item) return;
+        StopJob(id);
+        if (_jobs.ContainsKey(id) || item.State != DownloadState.Done)
+        {
+            // Drop what was downloaded so far; the new run gets a fresh resume key so nothing old is reused.
+            var old = RunCopy(item);
+            _pending.Add(() => _ = Task.Run(() => _runner.DeletePartialFiles(old)));
+        }
+        if (item.State == DownloadState.Done || item.Replace is not null)
+        {
+            if (item.SavedPath is not null) item.Replace = ReplaceMode.Overwrite;
+        }
+        item.ResumeKey = $"haul-{Guid.NewGuid():N}";
+        item.State = DownloadState.Queued;
+        item.Error = null;
+        item.Received = 0;
+        item.Segments = null;
+        item.Finished = null;
+        ClearLive(item);
+        Emit(Event.Changed, item);
+        MarkDirty();
+        Pump(false);
+    });
+
+    /// <summary>
+    /// "Keep this file up to date": on (with an optional own interval in minutes and backup choice; null = Settings)
+    /// or off. Only for files. What earlier checks found is kept.
+    /// </summary>
+    public void SetSync(Guid id, bool enabled, int? intervalMinutes = null, bool? keepBackup = null) => Run(() =>
+    {
+        if (Find(id) is not { } item || item.Kind != DownloadKind.File) return;
+        item.Sync = enabled
+            ? (item.Sync ?? new SyncInfo()) with { Enabled = true, IntervalMinutes = intervalMinutes is > 0 ? intervalMinutes : null, KeepBackup = keepBackup }
+            : null;
+        Emit(Event.Changed, item);
+        MarkDirty();
+    });
+
+    /// <summary>
+    /// Records a synchronization check (from <see cref="SyncManager"/>). When the file changed, the new version is
+    /// queued: it downloads like any other (queue limits apply) and replaces the file when complete.
+    /// Returns false if the item can't take it (gone, no longer kept in sync, busy).
+    /// </summary>
+    public bool ApplySyncCheck(Guid id, SyncVerdict verdict, string result, RemoteInfo? remote, DateTimeOffset checkedAt)
+    {
+        bool applied = false;
+        Run(() =>
+        {
+            if (Find(id) is not { } item || item.Sync is not { Enabled: true } sync || item.State != DownloadState.Done || item.Replace is not null) return;
+            applied = true;
+            item.Sync = sync with { LastChecked = checkedAt, LastResult = result, LastCheckFailed = verdict is SyncVerdict.Failed or SyncVerdict.Unknown };
+            if (remote is not null && verdict == SyncVerdict.Unchanged)
+            {
+                // First check of a file downloaded without validators (or older Haul): remember them now.
+                item.ETag ??= remote.ETag;
+                item.LastModified ??= remote.LastModified;
+                item.Resumable = remote.AcceptsRanges;
+            }
+            if (verdict == SyncVerdict.Changed)
+            {
+                item.Replace = ReplaceMode.SyncUpdate;
+                item.State = DownloadState.Queued;
+                item.Received = 0;
+                item.Segments = null;
+                item.Error = null;
+                if (remote?.Size is { } size) item.Size = size;
+            }
+            Emit(Event.Changed, item);
+            MarkDirty();
+            if (verdict == SyncVerdict.Changed) Pump(false);
+        });
+        return applied;
+    }
 
     /// <summary>Before closing Haul: stop everything (running ones resume next launch) and save. Waits up to <paramref name="timeout"/>.</summary>
     public async Task PrepareForExitAsync(TimeSpan? timeout = null)
@@ -384,7 +524,9 @@ public sealed class DownloadStore : IDisposable
     {
         if (!_started || _disposed) { UpdateIdle(false); return; }
         var s = _settings.Current;
-        int slots = s.MaxSimultaneous - _jobs.Count;
+        // Queues with their own "downloads at a time" have their own slots; the others share "files at a time".
+        int OwnCap(string queueId) => s.Queue(queueId)?.MaxSimultaneous ?? 0;
+        int slots = s.MaxSimultaneous - _jobs.Values.Count(j => OwnCap(j.Item.QueueId) <= 0);
         var running = _items.Where(i => _jobs.ContainsKey(i.Id)).ToList();
         var perQueue = running.GroupBy(i => i.QueueId).ToDictionary(g => g.Key, g => g.Count());
         var perHost = running.Where(i => i.Kind == DownloadKind.File && i.Host is not null)
@@ -393,12 +535,11 @@ public sealed class DownloadStore : IDisposable
             .OrderBy(i => i.Priority).ThenBy(i => i.Order).ToList();
         foreach (var item in candidates)
         {
-            if (slots <= 0) break;
-            int queueCap = s.Queue(item.QueueId)?.MaxSimultaneous ?? 0;
-            if (queueCap > 0 && perQueue.GetValueOrDefault(item.QueueId) >= queueCap) continue;
+            int queueCap = OwnCap(item.QueueId);
+            if (queueCap > 0 ? perQueue.GetValueOrDefault(item.QueueId) >= queueCap : slots <= 0) continue;
             if (ServerIsFull(item, perHost, s)) continue;   // starts when a download from that server ends
             StartJob(item);
-            slots--;
+            if (queueCap <= 0) slots--;
             perQueue[item.QueueId] = perQueue.GetValueOrDefault(item.QueueId) + 1;
             if (item.Kind == DownloadKind.File && item.Host is { } h) perHost[h] = perHost.GetValueOrDefault(h) + 1;
         }
@@ -443,15 +584,16 @@ public sealed class DownloadStore : IDisposable
     void StartJob(DownloadItem item)
     {
         var s = _settings.Current;
-        var job = new Job { Cts = new CancellationTokenSource(), Limiter = new SpeedLimiter(SpeedLimitFor(item)), Item = item };
+        var runItem = RunCopy(item);
+        var job = new Job { Cts = new CancellationTokenSource(), Limiter = new SpeedLimiter(SpeedLimitFor(item)), Item = item, RunItem = runItem };
         _jobs[item.Id] = job;
         item.State = DownloadState.Running;
         item.Error = null;
         item.Phase = item.Kind == DownloadKind.Video ? DownloadPhase.LookingUp : DownloadPhase.Downloading;
-        item.Note = item.Kind == DownloadKind.Video ? "Looking up the video…" : null;
+        item.Note = item.Kind == DownloadKind.Video ? "Looking up the video…" : item.Replace == ReplaceMode.SyncUpdate ? "Downloading the new version…" : null;
         var definition = new DownloadJob
         {
-            Item = item.Clone(),
+            Item = runItem.Clone(),
             Connections = Math.Max(1, item.ConnectionLimit is > 0 ? item.ConnectionLimit.Value : s.Connections),
             Adaptive = s.AdaptiveConnections,
             Limiters = [job.Limiter, _totalLimiter],
@@ -460,10 +602,85 @@ public sealed class DownloadStore : IDisposable
             Report = update => OnReport(item.Id, job, update),
         };
         var token = job.Cts.Token;
-        job.Task = Task.Run(() => _runner.RunAsync(definition, token))
+        // Replacing a file: the new copy downloads under a temporary name and replaces the old file only when complete.
+        // Videos: the pipeline saves under a free name ("Title [1080p] (1).mp4") which then replaces the old file.
+        string? replaceTarget = item.Replace is not null ? item.TargetPath : null;
+        bool keepBackup = item.Replace == ReplaceMode.SyncUpdate && (item.Sync?.KeepBackup ?? s.Sync.KeepBackup);
+        job.Task = Task.Run(async () =>
+            {
+                if (replaceTarget is not null && runItem.Kind == DownloadKind.File) DropStaleUpdate(runItem);
+                var result = await _runner.RunAsync(definition, token).ConfigureAwait(false);
+                if (replaceTarget is null) return result;
+                string final = ReplaceFile(result.SavedPath, replaceTarget, keepBackup);
+                if (Uri.TryCreate(runItem.Url, UriKind.Absolute, out var source))
+                    FileSystem.AddMarkOfTheWeb(final, source, Uri.TryCreate(runItem.Referrer, UriKind.Absolute, out var r) ? r : null);
+                return result with { SavedPath = final };
+            })
             .ContinueWith(t => OnEnded(item.Id, job, t), CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
         Emit(Event.Changed, item);
         MarkDirty();
+    }
+
+    /// <summary>
+    /// The copy of an item the runner works on. While a new version replaces an existing file it downloads as
+    /// "name.ext.haul-update" (own resume key) next to it, so the old file stays usable until the new one is complete.
+    /// </summary>
+    static DownloadItem RunCopy(DownloadItem item)
+    {
+        var copy = item.Clone();
+        if (item.Replace is not null && item.Kind == DownloadKind.File && item.FileName is { } name)
+        {
+            copy.FileName = name + UpdateSuffix;
+            copy.ResumeKey = (item.ResumeKey ?? $"haul-{item.Id:N}") + "-update";
+            copy.SavedPath = null;
+        }
+        return copy;
+    }
+
+    public const string UpdateSuffix = ".haul-update";
+
+    /// <summary>A finished update file left by an earlier attempt whose replace failed: it may be stale, start fresh.</summary>
+    static void DropStaleUpdate(DownloadItem runItem)
+    {
+        try
+        {
+            string path = Path.Combine(runItem.PartialFolder is { Length: > 0 } pf ? pf : runItem.Folder, runItem.FileName!);
+            if (File.Exists(path) && !File.Exists(path + ".haul")) File.Delete(path);
+            string moved = Path.Combine(runItem.Folder, runItem.FileName!);
+            if (File.Exists(moved) && !File.Exists(moved + ".haul")) File.Delete(moved);
+        }
+        catch (Exception) { }
+    }
+
+    /// <summary>
+    /// Puts a completed new version in place of the old file in one step (the old one optionally kept as
+    /// "name (previous).ext"). If the old file is gone, the new one simply takes its name.
+    /// </summary>
+    internal static string ReplaceFile(string downloaded, string target, bool keepBackup)
+    {
+        if (EngineRunner.SameFolder(downloaded, target)) return target;   // same path
+        string? dir = Path.GetDirectoryName(target);
+        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+        for (int attempt = 0; ; attempt++)
+        {
+            try
+            {
+                if (keepBackup && File.Exists(target))
+                {
+                    string backup = Path.Combine(dir ?? "", $"{Path.GetFileNameWithoutExtension(target)} (previous){Path.GetExtension(target)}");
+                    File.Replace(downloaded, target, backup, ignoreMetadataErrors: true);
+                }
+                else File.Move(downloaded, target, overwrite: true);
+                return target;
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                // Antivirus or a player holding the file for a moment; after that, report it (the old file is untouched).
+                if (attempt >= 20)
+                    throw HaulException.IO($"the new version is ready, but \"{Path.GetFileName(target)}\" is in use and couldn't be replaced. Close it and choose Resume.", e);
+                Thread.Sleep(250);
+            }
+        }
     }
 
     void StopJob(Guid id)
@@ -514,7 +731,7 @@ public sealed class DownloadStore : IDisposable
         bool ok = task.IsCompletedSuccessfully;
         if (job.Removed || item is null)
         {
-            var leftover = job.Item.Clone();
+            var leftover = job.RunItem.Clone();
             if (!ok) _pending.Add(() => _runner.DeletePartialFiles(leftover));
             else if (job.DeleteFile) { string saved = task.Result.SavedPath; _pending.Add(() => DeleteFinished(saved)); }
             Pump(false);
@@ -524,12 +741,22 @@ public sealed class DownloadStore : IDisposable
         if (ok)
         {
             var result = task.Result;
+            var replaced = item.Replace;
+            item.Replace = null;
             item.State = DownloadState.Done;
             item.Error = null;
             item.SavedPath = result.SavedPath;
             item.FileName = Path.GetFileName(result.SavedPath);
             item.Finished = _time.GetLocalNow();
             item.Segments = null;
+            if (result.Remote is { } remote)
+            {
+                item.ETag = remote.ETag;
+                item.LastModified = remote.LastModified;
+                item.Resumable = remote.AcceptsRanges;
+            }
+            if (replaced == ReplaceMode.SyncUpdate && item.Sync is { } sync)
+                item.Sync = sync with { LastChanged = item.Finished, LastResult = "Updated to the new version", LastCheckFailed = false };
             try { long size = new FileInfo(result.SavedPath).Length; item.Size = size; item.Received = size; }
             catch (Exception) { if (item.Size is { } s) item.Received = s; }
             var settings = _settings.Current;
@@ -545,9 +772,13 @@ public sealed class DownloadStore : IDisposable
                 string? referrer = item.Referrer;
                 _pending.Add(() => sys.ScanFile(path, source, referrer));
             }
-            _completedSinceIdle = true;
             Emit(Event.Changed, item);
-            Emit(Event.Completed, item);
+            if (replaced == ReplaceMode.SyncUpdate) Emit(Event.Synchronized, item);
+            else
+            {
+                _completedSinceIdle = true;
+                Emit(Event.Completed, item);
+            }
             MarkDirty();
             Pump(true);
             return;
@@ -562,6 +793,8 @@ public sealed class DownloadStore : IDisposable
             {
                 item.State = DownloadState.Failed;
                 item.Error = error?.Message ?? "The download failed.";
+                if (item.Replace == ReplaceMode.SyncUpdate && item.Sync is { } sync)
+                    item.Sync = sync with { LastResult = "New version found, but downloading it failed: " + item.Error, LastCheckFailed = true };
                 failed = true;
             }
         }
@@ -583,6 +816,8 @@ public sealed class DownloadStore : IDisposable
 
     static void ClearLive(DownloadItem item)
     {
+        // A stopped download's bar keeps what arrived, but no range is being downloaded any more.
+        if (item.Segments is { } segs && segs.Any(x => x.Active)) item.Segments = segs.Select(x => x with { Active = false }).ToList();
         item.Phase = DownloadPhase.None;
         item.BytesPerSecond = 0;
         item.Eta = null;
@@ -613,7 +848,7 @@ public sealed class DownloadStore : IDisposable
 
     // MARK: Events
 
-    enum Event { Added, Changed, Removed, Completed, Failed }
+    enum Event { Added, Changed, Removed, Completed, Failed, Synchronized }
 
     void Emit(Event kind, DownloadItem item)
     {
@@ -624,6 +859,7 @@ public sealed class DownloadStore : IDisposable
             Event.Changed => () => ItemChanged?.Invoke(this, copy),
             Event.Removed => () => ItemRemoved?.Invoke(this, copy),
             Event.Completed => () => DownloadCompleted?.Invoke(this, copy),
+            Event.Synchronized => () => Synchronized?.Invoke(this, copy),
             _ => () => DownloadFailed?.Invoke(this, copy),
         });
     }
@@ -692,6 +928,7 @@ public sealed class DownloadStore : IDisposable
         {
             if (item is null || string.IsNullOrEmpty(item.Url)) continue;
             if (item.State == DownloadState.Running) item.State = DownloadState.Queued;   // was running when Haul closed: carry on
+            if (item.State == DownloadState.Queued && !_settings.Current.StartQueuedOnLaunch) item.State = DownloadState.Paused;
             item.QueueId ??= QueueSettings.MainId;
             if (_settings.Current.Queue(item.QueueId) is null) item.QueueId = QueueSettings.MainId;
             item.Category ??= "Other";

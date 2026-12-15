@@ -1,20 +1,43 @@
 using System.Net;
 using System.Net.Http.Headers;
+using Haul.Core.App;
+using Haul.Core.Net;
 
 namespace Haul.Core;
 
 /// <summary>HTTP plumbing shared by the prober and the engine.</summary>
-internal static class Http
+public static class Http
 {
     internal const string DefaultUserAgent = "Haul/0.1.0";
 
     /// <summary>
+    /// Applies proxy and site-login settings to every connection opened from now on (HTTP, FTP and yt-dlp via
+    /// <see cref="YtdlpProxyArguments"/>). Call at start and whenever the settings change. Running downloads keep
+    /// their open connections. <paramref name="secrets"/>: where passwords are read; null = Windows Credential Manager.
+    /// </summary>
+    public static void Configure(NetworkSettings settings, ISecretStore? secrets = null) => NetworkConfig.Apply(settings, secrets);
+
+    /// <summary>The settings now in use.</summary>
+    public static NetworkSettings CurrentNetwork => NetworkConfig.Current.Settings.Clone();
+
+    /// <summary>Extra yt-dlp arguments for the current proxy (may contain the proxy password: never log them).</summary>
+    public static IReadOnlyList<string> YtdlpProxyArguments() => NetworkConfig.Current.YtdlpArguments();
+
+    internal static bool IsHttp(Uri url) => url.IsAbsoluteUri && (url.Scheme == Uri.UriSchemeHttp || url.Scheme == Uri.UriSchemeHttps);
+    internal static bool IsFtp(Uri url) => url.IsAbsoluteUri && (url.Scheme == Uri.UriSchemeFtp || url.Scheme == "ftps");
+
+    /// <summary>True for links the engine can download: http, https, ftp and ftps.</summary>
+    public static bool IsSupported(Uri url) => IsHttp(url) || IsFtp(url);
+
+    /// <summary>
     /// One client = one TCP connection. The engine gives every worker its own client, so each range
     /// really travels on its own connection (HTTP/2 would otherwise multiplex them onto one and gain nothing).
-    /// The system proxy settings are used, like a browser.
+    /// Proxy and site logins come from <see cref="Configure"/> (default: the system proxy, like a browser).
+    /// Site logins are looked up per request URL, so a redirect to another host never gets them.
     /// </summary>
     internal static HttpClient CreateClient(TimeSpan connectTimeout)
     {
+        var network = NetworkConfig.Current;
         var handler = new SocketsHttpHandler
         {
             MaxConnectionsPerServer = 1,
@@ -25,8 +48,13 @@ internal static class Http
             ConnectTimeout = connectTimeout,
             PooledConnectionIdleTimeout = TimeSpan.FromSeconds(30),
             EnableMultipleHttp2Connections = false,
-            ConnectCallback = HappyEyeballs.ConnectAsync, // don't hang on a dead server address
+            // Don't hang on a dead server address. With a proxy this connects to the proxy (SOCKS and CONNECT
+            // tunnels are then set up by .NET over this stream).
+            ConnectCallback = HappyEyeballs.ConnectAsync,
+            Credentials = network.Credentials,
+            PreAuthenticate = true,
         };
+        network.ConfigureHandler(handler);
         return new HttpClient(handler, disposeHandler: true)
         {
             Timeout = Timeout.InfiniteTimeSpan,

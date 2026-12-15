@@ -1,0 +1,7 @@
+# Test robots.txt for the grabber
+User-agent: *
+Disallow: /private/
+Allow: /private/open.html
+
+User-agent: SomeOtherBot
+Disallow: /

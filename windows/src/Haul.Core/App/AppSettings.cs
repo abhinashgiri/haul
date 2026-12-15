@@ -14,7 +14,10 @@ public sealed class QueueSettings
 
     public string Id { get; set; } = MainId;
     public string Name { get; set; } = "Main queue";
-    /// <summary>Most downloads of this queue at once; 0 = only the global "files at a time" applies.</summary>
+    /// <summary>
+    /// Most downloads of this queue at once. 0 = the queue shares the global "files at a time" with the main queue;
+    /// above 0 = the queue has its own slots (like IDM's queues), independent of the global setting.
+    /// </summary>
     public int MaxSimultaneous { get; set; }
     public QueueSchedule Schedule { get; set; } = new();
 }
@@ -55,6 +58,50 @@ public sealed class SkipRules
 }
 
 /// <summary>
+/// The synchronization queue (IDM's "periodic synchronization"): downloads marked "Keep this file up to date" are
+/// checked on the server from time to time and downloaded again when they changed.
+/// </summary>
+public sealed class SyncSettings
+{
+    /// <summary>Master switch: off = no checks at all (items keep their "keep up to date" mark).</summary>
+    public bool Enabled { get; set; } = true;
+    /// <summary>Minutes between checks for items without their own interval (default: once a day).</summary>
+    public int IntervalMinutes { get; set; } = 24 * 60;
+    /// <summary>true = items without their own interval are checked at <see cref="Schedule"/>'s start times instead.</summary>
+    public bool UseSchedule { get; set; }
+    /// <summary>Check times when <see cref="UseSchedule"/> is on (only StartTime and Days are used).</summary>
+    public QueueSchedule Schedule { get; set; } = new() { Enabled = true, StartTime = new TimeOnly(3, 0) };
+    /// <summary>Keep the previous version as "name (previous).ext" when a changed file replaces it.</summary>
+    public bool KeepBackup { get; set; }
+
+    /// <summary>Choices offered in the UI (minutes).</summary>
+    public static readonly (string Label, int Minutes)[] IntervalChoices =
+    [
+        ("Every 15 minutes", 15), ("Every 30 minutes", 30), ("Every hour", 60), ("Every 3 hours", 180), ("Every 6 hours", 360),
+        ("Every 12 hours", 720), ("Every day", 1440), ("Every 2 days", 2880), ("Every week", 10080), ("Every 30 days", 43200),
+    ];
+}
+
+/// <summary>Sounds per event: "" = none, "default" = a Windows sound, else the path of a .wav file.</summary>
+public sealed class SoundSettings
+{
+    public string Complete { get; set; } = "default";
+    public string Failed { get; set; } = "default";
+    public string Added { get; set; } = "";
+    public string AllDone { get; set; } = "";
+}
+
+/// <summary>Where the main window was, so it opens there again.</summary>
+public sealed class WindowBounds
+{
+    public double Left { get; set; }
+    public double Top { get; set; }
+    public double Width { get; set; }
+    public double Height { get; set; }
+    public bool Maximized { get; set; }
+}
+
+/// <summary>
 /// Every setting, saved as JSON in <c>%LOCALAPPDATA%\Haul\settings.json</c>. Mirrors the Mac app's Prefs keys
 /// (AGENTS.md §6.2) plus the IDM extras. Missing fields keep these defaults.
 /// </summary>
@@ -87,6 +134,27 @@ public sealed class AppSettings
     public bool ShowCompleteDialog { get; set; } = true;
     /// <summary>Ask Windows' antivirus to check each finished file.</summary>
     public bool ScanAfterDownload { get; set; } = true;
+    /// <summary>Sound per event (only when <see cref="PlaySound"/> is on).</summary>
+    public SoundSettings Sounds { get; set; } = new();
+    /// <summary>Unfinished data (name.haul + name.haul-state) goes here; null/empty = next to the final file.</summary>
+    public string? TempFolder { get; set; }
+    /// <summary>Downloads that were waiting or running when Haul closed start again when it starts. Off = they wait (Paused).</summary>
+    public bool StartQueuedOnLaunch { get; set; } = true;
+    /// <summary>Ask before exiting while downloads are running.</summary>
+    public bool ConfirmExit { get; set; } = true;
+    public SyncSettings Sync { get; set; } = new();
+    /// <summary>The total limit the tray's "Speed limiter" toggle turns back on (KB/s).</summary>
+    public int LastTotalSpeedLimitKB { get; set; } = 1000;
+
+    // Window state (remembered between runs)
+    public WindowBounds? MainWindowBounds { get; set; }
+    /// <summary>Download list column widths by column key.</summary>
+    public Dictionary<string, double> ColumnWidths { get; set; } = [];
+    /// <summary>Column key the list is sorted by; null = queue order.</summary>
+    public string? SortColumn { get; set; }
+    public bool SortDescending { get; set; }
+    /// <summary>Show videos of one playlist as a collapsible group in the list.</summary>
+    public bool GroupPlaylists { get; set; } = true;
     /// <summary>"system", "light" or "dark".</summary>
     public string Theme { get; set; } = "system";
     public List<QueueSettings> Queues { get; set; } = [new()];
@@ -166,6 +234,15 @@ public sealed class AppSettings
         Skip.Extensions ??= [];
         Skip.SiteExceptions ??= [];
         Skip.MinSizeKB = Math.Max(0, Skip.MinSizeKB);
+        Sounds ??= new SoundSettings();
+        Sounds.Complete ??= ""; Sounds.Failed ??= ""; Sounds.Added ??= ""; Sounds.AllDone ??= "";
+        Sync ??= new SyncSettings();
+        Sync.IntervalMinutes = Math.Clamp(Sync.IntervalMinutes, 1, 60 * 24 * 365);
+        Sync.Schedule ??= new QueueSchedule { Enabled = true, StartTime = new TimeOnly(3, 0) };
+        Sync.Schedule.Days ??= [];
+        if (string.IsNullOrWhiteSpace(TempFolder)) TempFolder = null;
+        LastTotalSpeedLimitKB = LastTotalSpeedLimitKB > 0 ? LastTotalSpeedLimitKB : 1000;
+        ColumnWidths ??= [];
         if (HostConnections is null || HostConnections.Comparer != StringComparer.OrdinalIgnoreCase)
             HostConnections = new Dictionary<string, int>(HostConnections ?? [], StringComparer.OrdinalIgnoreCase);
     }

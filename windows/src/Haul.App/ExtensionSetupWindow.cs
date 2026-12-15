@@ -39,8 +39,16 @@ public sealed class ExtensionSetupWindow : Window
             button.Margin = new Thickness(0, 0, 8, 8);
             buttons.Children.Add(button);
         }
-        if (browsers.Count == 0) buttons.Children.Add(Shell.Text("No supported browser found. Install Microsoft Edge or Google Chrome, then open this window again (Settings › Browser).", subtle: true));
+        string? firefox = ExtensionSetup.FindFirefox();
+        if (browsers.Count == 0 && firefox is null) buttons.Children.Add(Shell.Text("No supported browser found. Install Microsoft Edge or Google Chrome, then open this window again (Settings › Browser).", subtle: true));
         panel.Children.Add(buttons);
+        if (firefox is not null)
+        {
+            // Firefox installs only add-ons signed by Mozilla, so "Load unpacked" doesn't apply there.
+            panel.Children.Add(Spacer(4));
+            panel.Children.Add(Shell.Text("Firefox: support is coming soon. Firefox only installs add-ons signed by Mozilla, so it needs a signed Haul add-on (.xpi) that you'll be able to install with one click. Until then, use Edge or Chrome for downloads you want Haul to catch, or copy links (Haul offers copied links).", 12, subtle: true));
+            panel.Children.Add(Spacer(6));
+        }
         panel.Children.Add(Spacer(6));
         panel.Children.Add(Shell.Text("2.  On the extensions page, turn on “Developer mode” (a switch at the top right, or bottom left in Edge).", 13));
         panel.Children.Add(Spacer(6));

@@ -1,0 +1,23 @@
+# Files the test server makes up on the fly (path size), so no binary files are kept in git.
+docs/notes.txt 50
+files/a.zip 100
+files/b.pdf 2000
+files/deep.zip 3000
+files/deepest.zip 4000
+files/ext.zip 800
+files/ext2.zip 900
+files/manual.pdf 5000
+files/open.zip 700
+files/refresh.7z 500
+files/report.zip 1500
+files/secret.zip 600
+gallery/g1.jpg 1100
+gallery/sub/g2.jpg 1300
+images/favicon.ico 100
+images/large.png 9000
+images/lazy.webp 400
+images/photo.jpg 20000
+images/poster.jpg 1200
+images/small.png 300
+media/clip.mp4 30000
+media/song.mp3 25000

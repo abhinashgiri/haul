@@ -8,7 +8,7 @@ using Haul.Core.App;
 
 namespace Haul.App;
 
-/// <summary>"Download complete" box: Open, Open folder, Close.</summary>
+/// <summary>"Download complete" box: Open, Open folder, Close, and "Don't show this again".</summary>
 public sealed class CompleteWindow : Window
 {
     public CompleteWindow(DownloadItem item)
@@ -30,12 +30,240 @@ public sealed class CompleteWindow : Window
         panel.Children.Add(new TextBlock { Text = item.DisplayName, Margin = new Thickness(0, 8, 0, 0), TextTrimming = TextTrimming.CharacterEllipsis, ToolTip = path });
         string details = (item.Size ?? item.Received) is > 0 and var size ? Format.Bytes(size) + "  ·  " : "";
         panel.Children.Add(Shell.Text(details + Path.GetDirectoryName(path), 12, subtle: true));
+        var never = new CheckBox { Content = "Don't show this box again (Settings › Notifications turns it back on)", Margin = new Thickness(0, 12, 0, 0), FontSize = 12 };
+        panel.Children.Add(never);
+        void Done()
+        {
+            if (never.IsChecked == true) App.Current.Settings.Update(s => s.ShowCompleteDialog = false);
+            Close();
+        }
         panel.Children.Add(Shell.ButtonRow(
-            Shell.Button("Open", () => { Shell.Open(path); Close(); }, isDefault: true),
-            Shell.Button("Open folder", () => { Shell.ShowInFolder(path, item.Folder); Close(); }),
-            Shell.Button("Close", Close, isCancel: true)));
+            Shell.Button("Open", () => { Shell.Open(path); Done(); }, isDefault: true),
+            Shell.Button("Open folder", () => { Shell.ShowInFolder(path, item.Folder); Done(); }),
+            Shell.Button("Close", Done, isCancel: true)));
         Content = panel;
     }
+}
+
+/// <summary>What to do when a link being added is already in the list or its file name is taken.</summary>
+public enum DuplicateChoice { Skip, Rename, Overwrite }
+
+/// <summary>"This file already exists": Overwrite / Save with a new name / Skip (IDM's duplicate-link box).</summary>
+public sealed class FileExistsWindow : Window
+{
+    public DuplicateChoice Choice { get; private set; } = DuplicateChoice.Skip;
+
+    public FileExistsWindow(DuplicateCheck check)
+    {
+        Theme.Attach(this);
+        Title = "Haul";
+        SizeToContent = SizeToContent.Height;
+        Width = 500;
+        ResizeMode = ResizeMode.NoResize;
+        WindowStartupLocation = WindowStartupLocation.CenterOwner;
+        bool onDisk = File.Exists(check.Path);
+        string name = Path.GetFileName(check.Path);
+        var panel = new StackPanel { Margin = new Thickness(20) };
+        panel.Children.Add(Shell.Text(onDisk ? "This file already exists" : check.FileExists ? "Another download uses this name" : "This link is already in your list", 16, bold: true));
+        var lines = new List<string>();
+        if (check.FileExists) lines.Add(onDisk ? $"“{name}” is already in {Path.GetDirectoryName(check.Path)}." : $"“{name}” is being downloaded into the same folder.");
+        if (check.SameLink is { } same)
+            lines.Add($"The same link was added on {same.Added.LocalDateTime:d MMM, HH:mm} ({StateText(same.State)}).");
+        lines.Add(onDisk ? "Overwrite replaces the old file once the new one is complete." : "Haul can download it again under a new name.");
+        panel.Children.Add(new Border { Height = 6 });
+        panel.Children.Add(Shell.Text(string.Join("\n", lines)));
+        var buttons = new List<Button>();
+        if (onDisk) buttons.Add(Shell.Button("Overwrite", () => Pick(DuplicateChoice.Overwrite)));
+        buttons.Add(Shell.Button(check.FileExists ? "Save with a new name" : "Download again", () => Pick(DuplicateChoice.Rename), isDefault: true));
+        buttons.Add(Shell.Button("Skip", () => Pick(DuplicateChoice.Skip), isCancel: true));
+        panel.Children.Add(Shell.ButtonRow([.. buttons]));
+        Content = panel;
+    }
+
+    void Pick(DuplicateChoice choice)
+    {
+        Choice = choice;
+        DialogResult = choice != DuplicateChoice.Skip;
+    }
+
+    static string StateText(DownloadState state) => state switch
+    {
+        DownloadState.Done => "finished",
+        DownloadState.Running => "downloading now",
+        DownloadState.Failed => "failed",
+        DownloadState.Paused => "paused",
+        _ => "waiting",
+    };
+}
+
+/// <summary>
+/// Properties of a download (IDM's "Properties"): address, referrer, file, size, resume support, where unfinished
+/// data is, the user's description, and "keep this file up to date" with what the last check found.
+/// </summary>
+public sealed class PropertiesWindow : Window
+{
+    public PropertiesWindow(DownloadItem item)
+    {
+        var app = App.Current;
+        Theme.Attach(this);
+        Title = "Properties — " + item.DisplayName;
+        Width = 600;
+        SizeToContent = SizeToContent.Height;
+        MaxHeight = SystemParameters.WorkArea.Height - 40;
+        ResizeMode = ResizeMode.CanResize;
+        WindowStartupLocation = WindowStartupLocation.CenterOwner;
+
+        var grid = new Grid();
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(150) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        void AddRow(string label, UIElement value)
+        {
+            int r = grid.RowDefinitions.Count;
+            grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            var t = Shell.Text(label, 13, subtle: true);
+            t.Margin = new Thickness(0, 5, 8, 5);
+            Grid.SetRow(t, r);
+            grid.Children.Add(t);
+            if (value is FrameworkElement fe) fe.Margin = new Thickness(0, 3, 0, 3);
+            Grid.SetRow(value, r);
+            Grid.SetColumn(value, 1);
+            grid.Children.Add(value);
+        }
+        TextBox ReadOnly(string text) => new() { Text = text, IsReadOnly = true, BorderThickness = new Thickness(0), Background = Brushes.Transparent, TextWrapping = TextWrapping.Wrap };
+
+        bool editableUrl = item.State != DownloadState.Done && item.Kind == DownloadKind.File;
+        var url = new TextBox { Text = item.Url, IsReadOnly = !editableUrl, TextWrapping = TextWrapping.Wrap,
+            ToolTip = editableUrl ? "Change the address to continue from a new link (\"Refresh download address\")." : null };
+        AddRow("Address", url);
+        if (item.Referrer is { Length: > 0 } referrer) AddRow("Referrer", ReadOnly(referrer));
+        string path = item.TargetPath;
+        var fileRow = new DockPanel();
+        var folderButton = Shell.Button("Open folder", () => Shell.ShowInFolder(path, item.Folder));
+        DockPanel.SetDock(folderButton, Dock.Right);
+        fileRow.Children.Add(folderButton);
+        fileRow.Children.Add(ReadOnly(path));
+        AddRow("File", fileRow);
+        if (item.State != DownloadState.Done && item.Kind == DownloadKind.File && item.FileName is { } name)
+        {
+            string partial = Path.Combine(item.PartialFolder ?? item.Folder, item.Replace is null ? name : name + DownloadStore.UpdateSuffix) + ".haul";
+            AddRow("Unfinished data", ReadOnly(partial + (File.Exists(partial) ? "" : " (not started yet)")));
+        }
+        string size = item.Size is > 0 ? $"{Format.Bytes(item.Size.Value)} ({item.Size.Value:N0} bytes)" : "Unknown";
+        if (item.State != DownloadState.Done && item.Received > 0) size += $", {Format.Bytes(item.Received)} downloaded";
+        AddRow("Size", ReadOnly(size));
+        AddRow("Can resume", ReadOnly(item.Kind == DownloadKind.Video ? "Yes (videos resume per stream)" : item.Resumable switch
+        {
+            true => "Yes: the server accepts split and resumed downloads",
+            false => "No: this server sends the file in one piece; a stopped download starts over",
+            _ => "Not known yet",
+        }));
+        AddRow("Status", ReadOnly(new DownloadRow(item).StatusText));
+        string queue = app.Settings.Current.Queue(item.QueueId)?.Name ?? "Main queue";
+        AddRow("Category · queue", ReadOnly($"{item.Category} · {queue}" + (item.GroupTitle is { } g ? $" · playlist “{g}”" : "")));
+        AddRow("Added", ReadOnly(item.Added.LocalDateTime.ToString("f") + (item.Finished is { } fin ? $"   ·   finished {fin.LocalDateTime:f}" : "")));
+        if (item.QualityLabel is { } q) AddRow("Quality", ReadOnly(q));
+        var description = new TextBox { Text = item.Description ?? "", AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, MinHeight = 54 };
+        AddRow("Description", description);
+
+        // Keep up to date (files only).
+        CheckBox? keep = null;
+        ComboBox? interval = null;
+        CheckBox? backup = null;
+        if (item.Kind == DownloadKind.File)
+        {
+            var sync = new StackPanel();
+            keep = new CheckBox { Content = "Keep this file up to date (download it again when it changes on the server)", IsChecked = item.KeepsInSync };
+            sync.Children.Add(keep);
+            var options = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(20, 6, 0, 0) };
+            options.Children.Add(new TextBlock { Text = "Check", VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 0) });
+            interval = SyncIntervals.Combo(item.Sync?.IntervalMinutes);
+            options.Children.Add(interval);
+            backup = new CheckBox { Content = "Keep the previous version", IsChecked = item.Sync?.KeepBackup ?? app.Settings.Current.Sync.KeepBackup, Margin = new Thickness(12, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
+            options.Children.Add(backup);
+            sync.Children.Add(options);
+            if (item.Sync is { } info)
+            {
+                var lines = new List<string>();
+                if (info.LastChecked is { } at) lines.Add($"Last checked {at.LocalDateTime:g}: {info.LastResult}");
+                if (info.LastChanged is { } ch) lines.Add($"Last new version {ch.LocalDateTime:g}");
+                if (SyncManager.NextCheck(item, app.Settings.Current.Sync, DateTimeOffset.Now) is { } next) lines.Add($"Next check {next.LocalDateTime:g}");
+                else if (!app.Settings.Current.Sync.Enabled) lines.Add("Checks are switched off in Settings › Synchronization.");
+                if (lines.Count > 0)
+                {
+                    var t = Shell.Text(string.Join("\n", lines), 12, subtle: true);
+                    t.Margin = new Thickness(20, 6, 0, 0);
+                    sync.Children.Add(t);
+                }
+            }
+            if (SyncManager.IsEligible(item))
+            {
+                var now = Shell.Button("Check now", async () =>
+                {
+                    var verdict = await app.Sync.CheckNowAsync(item.Id);
+                    var after = app.Store.Get(item.Id);
+                    MessageBox.Show(this, after?.Sync?.LastResult ?? (verdict is null ? "It can't be checked right now." : verdict.ToString()), "Haul",
+                        MessageBoxButton.OK, MessageBoxImage.Information);
+                });
+                now.HorizontalAlignment = HorizontalAlignment.Left;
+                now.Margin = new Thickness(20, 8, 0, 0);
+                sync.Children.Add(now);
+            }
+            void Toggle() => options.IsEnabled = keep.IsChecked == true;
+            keep.Checked += (_, _) => Toggle();
+            keep.Unchecked += (_, _) => Toggle();
+            Toggle();
+            AddRow("Synchronization", sync);
+        }
+
+        var panel = new DockPanel { Margin = new Thickness(20) };
+        var buttons = Shell.ButtonRow(
+            Shell.Button("OK", () =>
+            {
+                string newUrl = url.Text.Trim();
+                if (editableUrl && newUrl != item.Url)
+                {
+                    try { app.Store.RefreshAddress(item.Id, newUrl); }
+                    catch (ArgumentException)
+                    {
+                        MessageBox.Show(this, "That isn't a link Haul can download. " + LinkDetection.UnsupportedMessage, "Haul", MessageBoxButton.OK, MessageBoxImage.Warning);
+                        return;
+                    }
+                }
+                if ((description.Text.Trim()) != (item.Description ?? "")) app.Store.SetDescription(item.Id, description.Text);
+                if (keep is not null)
+                {
+                    bool on = keep.IsChecked == true;
+                    int? minutes = SyncIntervals.Selected(interval!);
+                    bool? keepBackup = backup!.IsChecked == app.Settings.Current.Sync.KeepBackup ? null : backup.IsChecked == true;
+                    if (on != item.KeepsInSync || (on && (minutes != item.Sync?.IntervalMinutes || keepBackup != item.Sync?.KeepBackup)))
+                        app.Store.SetSync(item.Id, on, minutes, keepBackup);
+                }
+                Close();
+            }, isDefault: true),
+            Shell.Button("Cancel", Close, isCancel: true));
+        DockPanel.SetDock(buttons, Dock.Bottom);
+        panel.Children.Add(buttons);
+        panel.Children.Add(new ScrollViewer { Content = grid, VerticalScrollBarVisibility = ScrollBarVisibility.Auto });
+        Content = panel;
+    }
+}
+
+/// <summary>The "how often" drop-down for synchronization.</summary>
+public static class SyncIntervals
+{
+    /// <summary>"Default (Settings)" first, then the choices; <paramref name="minutes"/> null selects the default.</summary>
+    public static ComboBox Combo(int? minutes, bool withDefault = true)
+    {
+        var box = new ComboBox { MinWidth = 170 };
+        if (withDefault) box.Items.Add(new Choice("As in Settings", null));
+        foreach (var (label, m) in SyncSettings.IntervalChoices) box.Items.Add(new Choice(label, m));
+        if (minutes is int custom && !SyncSettings.IntervalChoices.Any(c => c.Minutes == custom))
+            box.Items.Add(new Choice($"Every {Format.Duration(custom * 60.0)}", custom));
+        box.SelectedItem = box.Items.OfType<Choice>().FirstOrDefault(c => Equals(c.Value, minutes)) ?? box.Items[0];
+        return box;
+    }
+
+    public static int? Selected(ComboBox box) => (box.SelectedItem as Choice)?.Value as int?;
 }
 
 /// <summary>"All downloads finished — sleeping in 60 seconds" with Cancel.</summary>
@@ -67,7 +295,7 @@ public sealed class WhenDoneWindow : Window
         {
             _timer.Stop();
             Close();
-            SystemActions.Execute(action, App.Current.ExitHaul);
+            SystemActions.Execute(action, () => App.Current.ExitHaul(confirm: false));
         }
         _timer.Tick += (_, _) => { if (--_left <= 0) Go(); else Refresh(); };
         var panel = new StackPanel { Margin = new Thickness(20) };
@@ -170,7 +398,7 @@ public static class DropLinks
             else if (data.GetDataPresent(DataFormats.Text)) text = data.GetData(DataFormats.Text) as string;
             if (!string.IsNullOrWhiteSpace(text))
                 links.AddRange(text.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-                    .Where(l => l.StartsWith("http", StringComparison.OrdinalIgnoreCase)).Take(1));
+                    .Where(l => LinkDetection.AsWebLink(l) is not null).Take(1));
             if (links.Count == 0 && data.GetData(DataFormats.FileDrop) is string[] files)
                 foreach (var f in files.Where(f => f.EndsWith(".url", StringComparison.OrdinalIgnoreCase)))
                     if (File.ReadLines(f).FirstOrDefault(l => l.StartsWith("URL=", StringComparison.OrdinalIgnoreCase)) is { } line)

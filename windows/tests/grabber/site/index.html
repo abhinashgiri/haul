@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html><head>
+<meta charset="utf-8">
+<title>Test site <a href="not-a-link.html"></title>
+<link rel="stylesheet" href="style.css">
+<link rel="icon" href="/images/favicon.ico">
+<script>var s = '<a href="script-link.html">';</script>
+</head>
+<body>
+<!-- <a href="commented.html">hidden</a> -->
+<h1>Grabber test</h1>
+<a href="about.html">About</a>
+<a href="about.html#team">About again (same page, fragment)</a>
+<a href=docs/index.html>Docs (unquoted)</a>
+<a href='private/secret.html'>Secret</a>
+<a href="private/open.html">Open part of private</a>
+<a href="files/a.zip">Archive A</a>
+<a HREF="files/b.pdf?x=1&amp;y=2">Manual &amp; guide</a>
+<a href="/download.php?f=report.zip">Get the report</a>
+<a href="mailto:me@example.com">Mail</a>
+<a href="javascript:void(0)">JS</a>
+<a href="tel:+123">Phone</a>
+<a href="#top">Top</a>
+<a href="missing.html">Broken link</a>
+<a href="http://localhost:__PORT__/ext.html">Partner site</a>
+<a href="gallery/index.html">Gallery</a>
+<img src="images/photo.jpg" alt="A photo">
+<img src="images/small.png" srcset="images/small.png 1x, images/large.png 2x" alt="Logo">
+<img data-src="images/lazy.webp" alt="Lazy">
+<video poster="images/poster.jpg"><source src="media/clip.mp4" type="video/mp4"></video>
+<audio src="media/song.mp3"></audio>
+<a href="files/a.zip">Archive A (duplicate)</a>
+</body></html>

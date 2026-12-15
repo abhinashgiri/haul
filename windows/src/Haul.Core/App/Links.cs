@@ -10,7 +10,9 @@ public static class VideoSites
         "bilibili.com", "bandcamp.com", "ted.com", "streamable.com", "rumble.com",
     ];
 
-    public static bool IsVideoPage(Uri url) => HostMatches(url.Host, Hosts);
+    /// <summary>Only http(s) pages on the listed sites; ftp:// links are always files.</summary>
+    public static bool IsVideoPage(Uri url) =>
+        Http.IsHttp(url) && HostMatches(url.Host, Hosts);
 
     /// <summary>Playlists and whole channels (the Add dialog lists their videos).</summary>
     public static bool IsPlaylist(Uri url)
@@ -47,7 +49,13 @@ public static class LinkDetection
         "dmg", "pkg", "exe", "msi", "deb", "rpm", "apk", "ipa", "bin", "img", "torrent",
     };
 
-    /// <summary>The text as an http(s) link when it is exactly one link (surrounding spaces allowed), else null.</summary>
+    /// <summary>What to tell people when a link has a scheme Haul can't download.</summary>
+    public const string UnsupportedMessage = "Haul can download http://, https://, ftp:// and ftps:// links.";
+
+    /// <summary>
+    /// The text as a link Haul can download — http, https, ftp or ftps — when it is exactly one link (surrounding
+    /// spaces allowed), else null.
+    /// </summary>
     public static Uri? AsWebLink(string? text) => AsWebLink(text, allowSpaces: false);
 
     /// <param name="allowSpaces">true for links that arrive already separated (haul:// parameters), where "a b.zip" means "a%20b.zip".</param>
@@ -56,8 +64,19 @@ public static class LinkDetection
         string? t = text?.Trim();
         if (string.IsNullOrEmpty(t) || (!allowSpaces && t.Any(char.IsWhiteSpace))) return null;
         if (!Uri.TryCreate(t, UriKind.Absolute, out var url)) return null;
-        if (url.Scheme != Uri.UriSchemeHttp && url.Scheme != Uri.UriSchemeHttps) return null;
+        if (!Http.IsSupported(url)) return null;
         return string.IsNullOrEmpty(url.Host) ? null : url;
+    }
+
+    /// <summary>True for ftp:// and ftps:// links.</summary>
+    public static bool IsFtp(Uri url) => Http.IsFtp(url);
+
+    /// <summary>An ftp(s) link that names a file (not a folder listing ending in "/").</summary>
+    static bool IsFtpFile(Uri url)
+    {
+        if (!Http.IsFtp(url)) return false;
+        string last = url.AbsolutePath.Split('/').LastOrDefault() ?? "";
+        return last.Length > 0;
     }
 
     /// <summary>Extension of the link's last path part, lower case without the dot ("" if none).</summary>
@@ -76,7 +95,8 @@ public static class LinkDetection
     {
         if (AsWebLink(text) is not { } url) return null;
         if (skip is not null && IsSkipped(url, skip)) return null;
-        return DownloadableExtensions.Contains(Extension(url)) || VideoSites.IsVideoPage(url) ? url : null;
+        // A copied ftp link to a file is a download whatever its type.
+        return DownloadableExtensions.Contains(Extension(url)) || VideoSites.IsVideoPage(url) || IsFtpFile(url) ? url : null;
     }
 
     /// <summary>True when the skip rules say to leave this link alone (site exception or skipped extension).</summary>

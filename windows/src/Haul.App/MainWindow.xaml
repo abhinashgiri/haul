@@ -8,10 +8,49 @@
     <KeyBinding Key="N" Modifiers="Control" Command="{x:Static local:MainWindow.AddCommand}" />
     <KeyBinding Key="V" Modifiers="Control" Command="{x:Static local:MainWindow.PasteCommand}" />
     <KeyBinding Key="Delete" Command="{x:Static local:MainWindow.DeleteCommand}" />
+    <KeyBinding Key="Delete" Modifiers="Shift" Command="{x:Static local:MainWindow.DeleteFileCommand}" />
+    <KeyBinding Key="A" Modifiers="Control" Command="{x:Static local:MainWindow.SelectAllCommand}" />
+    <KeyBinding Key="Return" Modifiers="Alt" Command="{x:Static local:MainWindow.PropertiesCommand}" />
   </Window.InputBindings>
   <DockPanel>
+    <!-- Menu -->
+    <Menu DockPanel.Dock="Top" x:Name="MainMenu" Padding="4,2">
+      <MenuItem Header="_Tasks">
+        <MenuItem Header="_Add link…" InputGestureText="Ctrl+N" Click="Add_Click" />
+        <MenuItem Header="Add _batch download…" Click="Batch_Click" />
+        <MenuItem Header="_Import list…" Click="ImportList_Click" />
+        <MenuItem Header="_Export list…" Click="ExportList_Click" />
+        <MenuItem Header="_Site grabber…" Click="Grabber_Click" />
+        <Separator />
+        <MenuItem Header="Show _drop box" x:Name="MenuDropBox" Click="DropBox_Click" />
+        <MenuItem Header="Set up _browser extension…" Click="Extension_Click" />
+        <MenuItem Header="_Settings…" Click="Settings_Click" />
+        <Separator />
+        <MenuItem Header="E_xit Haul" Click="Exit_Click" />
+      </MenuItem>
+      <MenuItem Header="_Downloads" SubmenuOpened="DownloadsMenu_Opened">
+        <MenuItem Header="_Resume" Click="Resume_Click" />
+        <MenuItem Header="_Pause" Click="Pause_Click" />
+        <MenuItem Header="Re_download" Click="Redownload_Click" />
+        <MenuItem Header="Pro_perties" InputGestureText="Alt+Enter" Click="Properties_Click" />
+        <Separator />
+        <MenuItem Header="Resume _all" Click="ResumeAll_Click" />
+        <MenuItem Header="Pause a_ll" Click="StopAll_Click" />
+        <MenuItem Header="Speed _limiter" x:Name="MenuSpeedLimiter" />
+        <Separator />
+        <MenuItem Header="Select all" InputGestureText="Ctrl+A" Click="SelectAll_Click" />
+        <MenuItem Header="Remove _finished from the list" Click="ClearCompleted_Click"
+                  ToolTip="Files stay on your PC. Files kept up to date stay in the list." />
+      </MenuItem>
+      <MenuItem Header="_Queues" SubmenuOpened="QueuesMenu_Opened" x:Name="MenuQueues" />
+      <MenuItem Header="_View">
+        <MenuItem Header="_Group playlists" x:Name="MenuGroup" IsCheckable="True" Click="GroupPlaylists_Click" />
+        <MenuItem Header="_Sort by queue order" Click="SortReset_Click" />
+      </MenuItem>
+    </Menu>
+
     <!-- Toolbar -->
-    <Border DockPanel.Dock="Top" BorderThickness="0,0,0,1" BorderBrush="{DynamicResource Line}" Background="{DynamicResource PanelBg}">
+    <Border DockPanel.Dock="Top" BorderThickness="0,1,0,1" BorderBrush="{DynamicResource Line}" Background="{DynamicResource PanelBg}">
       <WrapPanel Margin="8,6">
         <WrapPanel.Resources>
           <Style TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
@@ -25,9 +64,11 @@
         <Button Click="StopAll_Click" ToolTip="Pause every download">⏹ Stop all</Button>
         <Button Click="Delete_Click" ToolTip="Remove the selected downloads from the list (Delete)">🗑 Delete</Button>
         <Separator Margin="4,2,10,2" />
-        <Button Click="StartQueue_Click" x:Name="StartQueueButton" ToolTip="Start the downloads waiting in this queue">Start queue</Button>
-        <Button Click="StopQueue_Click" x:Name="StopQueueButton" ToolTip="Stop this queue; its downloads wait until it starts again">Stop queue</Button>
+        <Button Click="StartQueue_Click" x:Name="StartQueueButton" ToolTip="Start the downloads waiting in a queue">Start queue ▾</Button>
+        <Button Click="StopQueue_Click" x:Name="StopQueueButton" ToolTip="Stop a queue; its downloads wait until it starts again">Stop queue ▾</Button>
         <Button Click="Scheduler_Click" ToolTip="Start and stop queues at set times">⏰ Scheduler</Button>
+        <Button Click="Batch_Click" ToolTip="Add numbered files or a list of links">Batch…</Button>
+        <Button Click="Grabber_Click" ToolTip="Find files on a website">Grabber…</Button>
         <Button Click="Settings_Click" ToolTip="Haul's settings">⚙ Settings</Button>
       </WrapPanel>
     </Border>
@@ -36,6 +77,7 @@
     <Border DockPanel.Dock="Bottom" BorderThickness="0,1,0,0" BorderBrush="{DynamicResource Line}" Background="{DynamicResource PanelBg}">
       <DockPanel Margin="10,4">
         <TextBlock x:Name="SpeedText" DockPanel.Dock="Right" FontWeight="SemiBold" />
+        <TextBlock x:Name="LimitText" DockPanel.Dock="Right" Foreground="{DynamicResource SubtleFg}" Margin="0,0,16,0" />
         <TextBlock x:Name="StatusText" Foreground="{DynamicResource SubtleFg}" />
       </DockPanel>
     </Border>
@@ -59,22 +101,63 @@
     <Grid>
       <ListView x:Name="List" SelectionMode="Extended" BorderThickness="0" Background="Transparent"
                 MouseDoubleClick="List_MouseDoubleClick" ContextMenuOpening="List_ContextMenuOpening"
-                VirtualizingPanel.IsVirtualizing="True">
+                GridViewColumnHeader.Click="Header_Click"
+                VirtualizingPanel.IsVirtualizing="True" VirtualizingPanel.IsVirtualizingWhenGrouping="True">
+        <ListView.InputBindings>
+          <KeyBinding Key="Return" Command="{x:Static local:MainWindow.OpenCommand}" />
+        </ListView.InputBindings>
         <ListView.ItemContainerStyle>
           <Style TargetType="ListViewItem" BasedOn="{StaticResource {x:Type ListViewItem}}">
             <Setter Property="HorizontalContentAlignment" Value="Stretch" />
             <Setter Property="ToolTip" Value="{Binding ToolTip}" />
           </Style>
         </ListView.ItemContainerStyle>
+        <!-- Videos of one playlist: a collapsible group with Pause/Resume for the whole group. Other downloads: no header. -->
+        <ListView.GroupStyle>
+          <GroupStyle>
+            <GroupStyle.ContainerStyle>
+              <Style TargetType="GroupItem">
+                <Setter Property="Template">
+                  <Setter.Value>
+                    <ControlTemplate TargetType="GroupItem">
+                      <Expander IsExpanded="True" Margin="0,2,0,2">
+                        <Expander.Header>
+                          <StackPanel Orientation="Horizontal">
+                            <TextBlock Text="{Binding Items[0].GroupText}" FontWeight="SemiBold" VerticalAlignment="Center" />
+                            <TextBlock Text="{Binding ItemCount, StringFormat='  ·  {0} videos'}" Foreground="{DynamicResource SubtleFg}" VerticalAlignment="Center" />
+                            <Button Content="Pause group" Margin="14,0,0,0" Padding="8,1" FontSize="11" Click="PauseGroupHeader_Click" />
+                            <Button Content="Resume group" Margin="6,0,0,0" Padding="8,1" FontSize="11" Click="ResumeGroupHeader_Click" />
+                          </StackPanel>
+                        </Expander.Header>
+                        <ItemsPresenter />
+                      </Expander>
+                    </ControlTemplate>
+                  </Setter.Value>
+                </Setter>
+                <Style.Triggers>
+                  <DataTrigger Binding="{Binding Name}" Value="{x:Null}">
+                    <Setter Property="Template">
+                      <Setter.Value>
+                        <ControlTemplate TargetType="GroupItem">
+                          <ItemsPresenter />
+                        </ControlTemplate>
+                      </Setter.Value>
+                    </Setter>
+                  </DataTrigger>
+                </Style.Triggers>
+              </Style>
+            </GroupStyle.ContainerStyle>
+          </GroupStyle>
+        </ListView.GroupStyle>
         <ListView.View>
-          <GridView>
-            <GridViewColumn Header="Name" Width="300">
+          <GridView x:Name="Columns">
+            <GridViewColumn x:Name="ColName" Header="Name" Width="300">
               <GridViewColumn.CellTemplate>
                 <DataTemplate><TextBlock Text="{Binding Name}" TextTrimming="CharacterEllipsis" /></DataTemplate>
               </GridViewColumn.CellTemplate>
             </GridViewColumn>
-            <GridViewColumn Header="Size" Width="85" DisplayMemberBinding="{Binding SizeText}" />
-            <GridViewColumn Header="Progress" Width="190">
+            <GridViewColumn x:Name="ColSize" Header="Size" Width="85" DisplayMemberBinding="{Binding SizeText}" />
+            <GridViewColumn x:Name="ColProgress" Header="Progress" Width="190">
               <GridViewColumn.CellTemplate>
                 <DataTemplate>
                   <Grid MinWidth="150">
@@ -88,27 +171,39 @@
                 </DataTemplate>
               </GridViewColumn.CellTemplate>
             </GridViewColumn>
-            <GridViewColumn Header="Speed" Width="90" DisplayMemberBinding="{Binding SpeedText}" />
-            <GridViewColumn Header="Time left" Width="75" DisplayMemberBinding="{Binding EtaText}" />
-            <GridViewColumn Header="Status" Width="200">
+            <GridViewColumn x:Name="ColSpeed" Header="Speed" Width="90" DisplayMemberBinding="{Binding SpeedText}" />
+            <GridViewColumn x:Name="ColEta" Header="Time left" Width="75" DisplayMemberBinding="{Binding EtaText}" />
+            <GridViewColumn x:Name="ColStatus" Header="Status" Width="200">
               <GridViewColumn.CellTemplate>
                 <DataTemplate><TextBlock Text="{Binding StatusText}" TextTrimming="CharacterEllipsis" /></DataTemplate>
               </GridViewColumn.CellTemplate>
             </GridViewColumn>
-            <GridViewColumn Header="Added" Width="110" DisplayMemberBinding="{Binding AddedText}" />
+            <GridViewColumn x:Name="ColGroup" Header="Playlist" Width="120">
+              <GridViewColumn.CellTemplate>
+                <DataTemplate><TextBlock Text="{Binding GroupText}" TextTrimming="CharacterEllipsis" /></DataTemplate>
+              </GridViewColumn.CellTemplate>
+            </GridViewColumn>
+            <GridViewColumn x:Name="ColSync" Header="Last checked" Width="110" DisplayMemberBinding="{Binding SyncText}" />
+            <GridViewColumn x:Name="ColAdded" Header="Added" Width="110" DisplayMemberBinding="{Binding AddedText}" />
           </GridView>
         </ListView.View>
         <ListView.ContextMenu>
           <ContextMenu>
-            <MenuItem x:Name="MenuOpen" Header="Open" Click="Open_Click" FontWeight="SemiBold" />
+            <MenuItem x:Name="MenuOpen" Header="Open" Click="Open_Click" FontWeight="SemiBold" InputGestureText="Enter" />
             <MenuItem x:Name="MenuOpenFolder" Header="Open folder" Click="OpenFolder_Click" />
             <Separator />
             <MenuItem x:Name="MenuResume" Header="Resume" Click="Resume_Click" />
             <MenuItem x:Name="MenuPause" Header="Pause" Click="Pause_Click" />
             <MenuItem x:Name="MenuStartNow" Header="Start now (skip the queue)" Click="StartNow_Click" />
+            <MenuItem x:Name="MenuRedownload" Header="Redownload" Click="Redownload_Click" />
             <MenuItem x:Name="MenuRefresh" Header="Refresh download address…" Click="Refresh_Click" />
             <MenuItem Header="Copy link" Click="CopyLink_Click" />
             <Separator />
+            <MenuItem x:Name="MenuSync" Header="Keep this file up to date" IsCheckable="True" Click="KeepInSync_Click" />
+            <MenuItem x:Name="MenuSyncNow" Header="Check for a new version now" Click="CheckNow_Click" />
+            <Separator />
+            <MenuItem x:Name="MenuPauseGroup" Header="Pause the whole playlist" Click="PauseGroup_Click" />
+            <MenuItem x:Name="MenuResumeGroup" Header="Resume the whole playlist" Click="ResumeGroup_Click" />
             <MenuItem Header="Move up" Click="MoveUp_Click" />
             <MenuItem Header="Move down" Click="MoveDown_Click" />
             <MenuItem x:Name="MenuQueue" Header="Move to queue" />
@@ -118,14 +213,16 @@
               <MenuItem Header="Low" Tag="Low" Click="Priority_Click" />
             </MenuItem>
             <Separator />
-            <MenuItem Header="Remove from list" Click="Delete_Click" />
-            <MenuItem Header="Remove and delete the file" Click="DeleteWithFile_Click" />
+            <MenuItem Header="Remove from list" Click="Delete_Click" InputGestureText="Del" />
+            <MenuItem Header="Remove and delete the file" Click="DeleteWithFile_Click" InputGestureText="Shift+Del" />
+            <Separator />
+            <MenuItem Header="Properties" Click="Properties_Click" InputGestureText="Alt+Enter" />
           </ContextMenu>
         </ListView.ContextMenu>
       </ListView>
       <StackPanel x:Name="EmptyHint" VerticalAlignment="Center" HorizontalAlignment="Center" IsHitTestVisible="False">
         <TextBlock Text="No downloads here yet" FontSize="18" HorizontalAlignment="Center" />
-        <TextBlock Text="Click “Add link”, paste a link with Ctrl+V, or drag a link onto this window."
+        <TextBlock x:Name="EmptyHintText" Text="Click “Add link”, paste a link with Ctrl+V, or drag a link onto this window."
                    Foreground="{DynamicResource SubtleFg}" Margin="0,6,0,0" HorizontalAlignment="Center" />
       </StackPanel>
     </Grid>

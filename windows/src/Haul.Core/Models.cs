@@ -84,6 +84,8 @@ public enum HaulErrorKind
     Cancelled,
     Network,
     Tool,
+    /// <summary>The server refused the user name or password (FTP 530; HTTP 401 stays BadStatus).</summary>
+    LoginFailed,
 }
 
 /// <summary>Every failure Haul reports, with a message meant for people, not programmers.</summary>
@@ -99,7 +101,7 @@ public sealed class HaulException : Exception
         StatusCode = statusCode;
     }
 
-    public static HaulException NotHttp() => new(HaulErrorKind.NotHttp, "Only http and https links are supported.");
+    public static HaulException NotHttp() => new(HaulErrorKind.NotHttp, "Only http, https, ftp and ftps links are supported.");
 
     public static HaulException BadStatus(int code) =>
         new(HaulErrorKind.BadStatus, $"The server answered with HTTP {code} ({StatusText(code)}).", code);
@@ -121,6 +123,28 @@ public sealed class HaulException : Exception
     public static HaulException Network(string message, Exception? inner = null) => new(HaulErrorKind.Network, message, inner: inner);
     public static HaulException Tool(string message) => new(HaulErrorKind.Tool, message);
 
+    public static HaulException LoginFailed(string message) => new(HaulErrorKind.LoginFailed, message);
+
+    /// <summary>
+    /// An FTP reply that ended a command. 4xx replies are temporary (Kind Network, worth retrying);
+    /// 5xx are permanent (Kind BadStatus, StatusCode = the FTP code).
+    /// </summary>
+    public static HaulException Ftp(int code, string text, string? what = null)
+    {
+        string reply = text.Length > 0 ? $"{code} {text}" : code.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        string message = code switch
+        {
+            550 when what == "file" => $"The FTP server says the file isn't there or can't be read ({reply}).",
+            530 => $"The FTP server did not accept the user name or password ({reply}).",
+            421 => $"The FTP server closed the connection ({reply}).",
+            >= 400 and < 500 => $"The FTP server could not do that right now ({reply}).",
+            _ => $"The FTP server answered: {reply}",
+        };
+        if (code == 530) return LoginFailed(message);
+        return code is >= 400 and < 500
+            ? new HaulException(HaulErrorKind.Network, message, code)
+            : new HaulException(HaulErrorKind.BadStatus, message, code);
+    }
     static string StatusText(int code) => code switch
     {
         400 => "bad request",

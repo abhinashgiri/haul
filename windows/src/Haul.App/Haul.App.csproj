@@ -35,8 +35,10 @@
   </ItemGroup>
   <ItemGroup>
     <Resource Include="Haul.ico" />
-    <!-- The browser extension ships next to Haul.exe (BrowserExtension\); ExtensionSetup copies it to a fixed folder. -->
+    <!-- The browser extension ships next to Haul.exe (BrowserExtension\); ExtensionSetup copies it to a fixed folder.
+         Only the extension itself: not its packaging tools or notes (they stay in the repository). -->
     <None Include="..\..\..\BrowserExtension\**\*" LinkBase="BrowserExtension"
+          Exclude="..\..\..\BrowserExtension\tools\**;..\..\..\BrowserExtension\dist\**;..\..\..\BrowserExtension\node_modules\**;..\..\..\BrowserExtension\**\*.md"
           CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" ExcludeFromSingleFile="true" />
     <ProjectReference Include="..\Haul.Core\Haul.Core.csproj" />
   </ItemGroup>

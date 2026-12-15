@@ -35,13 +35,26 @@ public sealed class FakeRunner : IDownloadRunner
     public IEnumerable<Guid> ActiveIds => Runs.Where(r => !r.Result.Task.IsCompleted).Select(r => r.Job.Item.Id);
 
     /// <summary>Writes a small file where the download goes and reports success.</summary>
-    public void Finish(Guid id)
+    public void Finish(Guid id) => Finish(id, new byte[123]);
+
+    /// <summary>Writes these bytes where the download goes and reports success (with what the "server" said).</summary>
+    public string Finish(Guid id, byte[] content, RemoteInfo? remote = null)
     {
         var run = Active(id);
         var item = run.Job.Item;
         Directory.CreateDirectory(item.Folder);
         string path = Path.Combine(item.Folder, item.FileName ?? $"{item.Id:N}.mp4");
-        File.WriteAllBytes(path, new byte[123]);
+        File.WriteAllBytes(path, content);
+        run.Result.TrySetResult(new DownloadResult(path, Remote: remote));
+        return path;
+    }
+
+    /// <summary>Like the video pipeline, which picks its own (free) name: writes at <paramref name="path"/> and reports success.</summary>
+    public void FinishAt(Guid id, string path, byte[] content)
+    {
+        var run = Active(id);
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        File.WriteAllBytes(path, content);
         run.Result.TrySetResult(new DownloadResult(path));
     }
 
@@ -124,10 +137,16 @@ public sealed class AddRequestBuilder
     public int? SpeedLimitKB;
     public DownloadKind Kind = DownloadKind.File;
     public string? QualityId;
+    public string? GroupId;
+    public string? GroupTitle;
+    public SyncInfo? Sync;
+    public bool Overwrite;
+    public string? Folder;
     public AddRequest Build() => new()
     {
         Url = Url, QueueId = QueueId, Priority = Priority, Start = Start, FileName = FileName,
-        SpeedLimitKB = SpeedLimitKB, Kind = Kind, QualityId = QualityId,
+        SpeedLimitKB = SpeedLimitKB, Kind = Kind, QualityId = QualityId, GroupId = GroupId, GroupTitle = GroupTitle,
+        Sync = Sync, Overwrite = Overwrite, Folder = Folder,
     };
 }
 

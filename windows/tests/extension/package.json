@@ -2,6 +2,6 @@
   "name": "haul-windows-extension-test",
   "private": true,
   "type": "module",
-  "description": "Runs the unchanged BrowserExtension/ in Chromium against haul --bridge (see run.mjs).",
+  "description": "Runs BrowserExtension/ in Chromium (run.mjs) and Firefox (firefox.mjs) against haul --bridge; rules.test.mjs unit-tests its catching rules.",
   "dependencies": { "playwright": "1.65.2" }
 }

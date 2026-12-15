@@ -30,6 +30,14 @@
         <TextBlock Text="Save as" FontWeight="SemiBold" />
         <TextBox x:Name="NameBox" Margin="0,4,0,0" />
         <TextBlock x:Name="FileInfoText" Foreground="{DynamicResource SubtleFg}" FontSize="12" Margin="0,4,0,0" TextWrapping="Wrap" />
+        <DockPanel Margin="0,10,0,0">
+          <CheckBox x:Name="SyncBox" Content="Keep this file up to date" VerticalAlignment="Center"
+                    ToolTip="Haul checks the server from time to time and downloads the file again when it changes (Synchronization)." />
+          <ComboBox x:Name="SyncIntervalBox" Margin="10,0,0,0" Width="190" HorizontalAlignment="Left"
+                    IsEnabled="{Binding IsChecked, ElementName=SyncBox}" />
+        </DockPanel>
+        <TextBlock Text="Description (optional)" Margin="0,10,0,0" />
+        <TextBox x:Name="DescriptionBox" Margin="0,4,0,0" />
       </StackPanel>
 
       <StackPanel x:Name="VideoPanel" Visibility="Collapsed">

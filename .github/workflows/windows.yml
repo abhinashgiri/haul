@@ -141,7 +141,21 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           npx playwright install chromium
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node --test rules.test.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node run.mjs "$PWD/../../artifacts/win-x64/haul.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npx playwright install firefox
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node firefox.mjs "$PWD/../../artifacts/win-x64/haul.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node ../../../BrowserExtension/tools/package.mjs --out ../../../dist
+      - name: Keep the browser extension packages (Chromium zip, unsigned Firefox xpi)
+        uses: actions/upload-artifact@v7
+        with:
+          name: browser-extension
+          path: dist/haul-*
+          retention-days: 14
 
       - name: Real YouTube video (on request)
         if: github.event_name == 'workflow_dispatch' && inputs.youtube

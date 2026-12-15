@@ -59,9 +59,10 @@ public static class ExtensionSetup
     public static int Sync() => Sync(BundledFolder, Folder);
 
     /// <summary>
-    /// Copies every file of <paramref name="source"/> into <paramref name="target"/> whose content differs.
-    /// Never deletes anything: files the user (or an older Haul) left in the target stay.
-    /// Returns the number of files copied; 0 when the source is missing or everything is current.
+    /// Copies every file of the extension in <paramref name="source"/> into <paramref name="target"/> whose content
+    /// differs. Only the extension itself: the packaging scripts (<c>tools\</c>) and notes (<c>*.md</c>) that live in
+    /// the repository's extension folder are skipped. Never deletes anything: files the user (or an older Haul) left
+    /// in the target stay. Returns the number of files copied; 0 when the source is missing or everything is current.
     /// </summary>
     public static int Sync(string source, string target)
     {
@@ -69,9 +70,11 @@ public static class ExtensionSetup
         int copied = 0;
         Directory.CreateDirectory(target);
         foreach (string dir in Directory.EnumerateDirectories(source, "*", SearchOption.AllDirectories))
-            Directory.CreateDirectory(Path.Combine(target, Path.GetRelativePath(source, dir)));
+            if (IsPartOfExtension(Path.GetRelativePath(source, dir), isDirectory: true))
+                Directory.CreateDirectory(Path.Combine(target, Path.GetRelativePath(source, dir)));
         foreach (string file in Directory.EnumerateFiles(source, "*", SearchOption.AllDirectories))
         {
+            if (!IsPartOfExtension(Path.GetRelativePath(source, file), isDirectory: false)) continue;
             string destination = Path.Combine(target, Path.GetRelativePath(source, file));
             try
             {
@@ -87,6 +90,20 @@ public static class ExtensionSetup
             }
         }
         return copied;
+    }
+
+    /// <summary>Folders and files of the extension folder that are not part of the extension a browser loads.</summary>
+    static readonly string[] NotExtensionFolders = ["tools", "node_modules", "dist", ".git"];
+
+    /// <summary>True for the files a browser needs (manifest, scripts, icons…), false for tools and notes.</summary>
+    public static bool IsPartOfExtension(string relativePath, bool isDirectory)
+    {
+        var parts = relativePath.Split(['\\', '/'], StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length == 0) return false;
+        if (NotExtensionFolders.Contains(parts[0], StringComparer.OrdinalIgnoreCase)) return false;
+        if (isDirectory) return true;
+        string name = parts[^1];
+        return !name.EndsWith(".md", StringComparison.OrdinalIgnoreCase) && !name.StartsWith('.');
     }
 
     static bool SameContent(string a, string b)
@@ -124,17 +141,35 @@ public static class ExtensionSetup
     {
         var found = new List<ChromiumBrowser>();
         foreach (var (name, exe, page, places) in Known)
-        {
-            string? path = Clean(lookup.AppPath(exe));
-            // App Paths sometimes points at an old version that was uninstalled.
-            if (path is not null && (!lookup.FileExists(path) || !path[(path.LastIndexOfAny(['\\', '/']) + 1)..].Equals(exe, StringComparison.OrdinalIgnoreCase)))
-                path = null;
-            path ??= places.Select(p => Expand(p, lookup.Environment)).OfType<string>()
-                .Select(dir => dir.TrimEnd('\\') + @"\" + exe)
-                .FirstOrDefault(lookup.FileExists);
-            if (path is not null) found.Add(new ChromiumBrowser(name, path, page));
-        }
+            if (FindExe(exe, places, lookup) is { } path) found.Add(new ChromiumBrowser(name, path, page));
         return found;
+    }
+
+    static readonly string[] FirefoxPlaces =
+    [
+        @"%ProgramW6432%\Mozilla Firefox", @"%ProgramFiles%\Mozilla Firefox", @"%ProgramFiles(x86)%\Mozilla Firefox",
+        @"%LOCALAPPDATA%\Mozilla Firefox",
+    ];
+
+    /// <summary>
+    /// Firefox's firefox.exe if installed, else null (null off Windows). Firefox installs only add-ons signed by
+    /// Mozilla, so it can't use "Load unpacked"; the setup window explains instead (see BrowserExtension/FIREFOX.md).
+    /// </summary>
+    public static string? FindFirefox() => OperatingSystem.IsWindows() ? FindFirefox(BrowserLookup.System) : null;
+
+    /// <summary>Same, with injected registry/disk lookups (for tests).</summary>
+    public static string? FindFirefox(BrowserLookup lookup) => FindExe("firefox.exe", FirefoxPlaces, lookup);
+
+    /// <summary>App Paths first (if it still points at that exe), then the usual install folders.</summary>
+    static string? FindExe(string exe, string[] places, BrowserLookup lookup)
+    {
+        string? path = Clean(lookup.AppPath(exe));
+        // App Paths sometimes points at an old version that was uninstalled.
+        if (path is not null && (!lookup.FileExists(path) || !path[(path.LastIndexOfAny(['\\', '/']) + 1)..].Equals(exe, StringComparison.OrdinalIgnoreCase)))
+            path = null;
+        return path ?? places.Select(p => Expand(p, lookup.Environment)).OfType<string>()
+            .Select(dir => dir.TrimEnd('\\') + @"\" + exe)
+            .FirstOrDefault(lookup.FileExists);
     }
 
     /// <summary>Registry values may be quoted or contain %VARIABLES%.</summary>

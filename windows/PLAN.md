@@ -83,7 +83,7 @@ branding). "Mac" = already in Haul 0.1.0 for Mac; "M#" = Windows milestone that 
 | Site logins (user/password per site), cookies from the browser | cookies ✓ | M3 cookies; M7 logins (kept in Windows Credential Manager) |
 | Proxy: system proxy, manual HTTP/SOCKS | system ✓ | M1 system; M7 manual |
 | FTP downloads | — | M7 |
-| Periodic sync of a file ("synchronization queue": re-download when it changes) | — | M7 |
+| Periodic sync of a file ("synchronization queue": re-download when it changes) | — | M7 ✓ built: "Keep this file up to date" (per file or Settings interval/schedule), ETag → Last-Modified → size check, atomic replace (+ optional backup). Servers sending none of the three can't be checked (no full-file compare, by design) |
 | Start with Windows, tray icon with live speed | menu bar ✓ | M4 |
 | Command line | ✓ | M1 |
 | Light/dark theme, follows Windows | ✓ | M4 |
@@ -241,6 +241,13 @@ Mac app code, the extension's protocol and behaviour, the no-DRM/public-videos-o
   skip rules, categories, links; unit-tested on the Mac) and `src/Haul.App` (WPF). CI's `tests/app_smoke.py`
   starts the real Haul.exe on x64/x86/ARM64 and downloads through its bridge. Not yet clicked through by a person.
   Known gaps: playlist grouping in the list; moving the Main queue vs named queues in the toolbar.
+  M7 (integrator, built on the Mac, compiles; not clicked through on Windows yet): playlists grouped and collapsible with
+  "Pause/Resume group"; Start/Stop queue act on the selected queue or let you pick one; queues with their own "downloads
+  at a time" have their own slots; sortable columns, remembered column widths and window size, Enter/Ctrl+A/Alt+Enter/
+  Shift+Del; tray "Speed limiter" on/off + presets; Download-complete box "don't show again"; sounds per event; optional
+  temporary folder; Redownload; Properties (address, referrer, resume support, unfinished data, description, sync);
+  file-exists box (overwrite / new name / skip); exit confirmation; "Start waiting downloads when Haul starts";
+  Tasks menu and Settings tabs for batch/import/export/grabber/network/site logins (`src/Haul.App/Extensions.cs`).
 - **M5** — installer + install test in CI; manual pass in the UTM VM.
 - **M6** — Haul for Windows 0.1.0: installer attached to a GitHub Release **only after the owner says so**; add a
   Windows section to `AGENTS.md`.

@@ -63,6 +63,8 @@ public static class Tools
             args.AddRange(["--no-js-runtimes", "--js-runtimes", $"quickjs:{qjs}"]);
         if (Find("ffmpeg") is { } ffmpeg)
             args.AddRange(["--ffmpeg-location", Path.GetDirectoryName(ffmpeg)!]);
+        // Proxy settings (Settings › Network), so video lookups go the same way as downloads.
+        args.AddRange(Http.YtdlpProxyArguments());
         return args;
     }
 

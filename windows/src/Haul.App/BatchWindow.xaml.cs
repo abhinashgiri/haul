@@ -1,0 +1,296 @@
+using System.ComponentModel;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Threading;
+using Haul.Core.App;
+using Microsoft.Win32;
+
+namespace Haul.App;
+
+/// <summary>A link in the batch preview, with its tick box.</summary>
+public sealed class BatchPick(LinkEntry entry) : INotifyPropertyChanged
+{
+    public event PropertyChangedEventHandler? PropertyChanged;
+    public LinkEntry Entry { get; } = entry;
+    public string Label { get; } = entry.FileName is { Length: > 0 } name ? $"{entry.Url}   →  {name}" : entry.Url;
+    public string Detail { get; } = string.Join("\n", new[]
+    {
+        entry.Url,
+        entry.FileName is { Length: > 0 } n ? "Save as: " + n : null,
+        entry.Folder is { Length: > 0 } f ? "Folder: " + f : null,
+        entry.Queue is { Length: > 0 } q ? "Queue: " + q : null,
+        entry.Referrer is { Length: > 0 } r ? "Referrer: " + r : null,
+    }.Where(s => s is not null));
+    bool _selected = true;
+    public bool Selected { get => _selected; set { _selected = value; PropertyChanged?.Invoke(this, new(nameof(Selected))); } }
+}
+
+/// <summary>
+/// IDM's "Add batch download" plus link lists: a pattern like file[001-100].zip (or IDM's * with from/to), or a list
+/// of links (pasted text/HTML, a text file, a Haul .json list, an IDM .ef2 file). Shows every link before adding;
+/// adds them to a queue, waiting or started.
+/// </summary>
+public partial class BatchWindow : Window
+{
+    readonly App _app = App.Current;
+    readonly List<BatchPick> _picks = [];
+    readonly DispatcherTimer _debounce = new() { Interval = TimeSpan.FromMilliseconds(300) };
+    readonly bool _ready;
+    /// <summary>Links read from a file (kept apart from the text box, which then only shows a summary).</summary>
+    LinkImport? _fileImport;
+    string? _fileName;
+
+    /// <param name="importFile">Open on the list tab with this file already read.</param>
+    /// <param name="listTab">Open on the list tab.</param>
+    public BatchWindow(string? importFile = null, bool listTab = false)
+    {
+        InitializeComponent();
+        Theme.Attach(this);
+        var s = _app.Settings.Current;
+
+        CategoryBox.Items.Add(new Choice("Automatic (by file type)", null));
+        foreach (var c in s.Categories) CategoryBox.Items.Add(new Choice(c.Name, c.Name));
+        CategoryBox.SelectedIndex = 0;
+        QueueBox.ItemsSource = s.Queues;
+        QueueBox.SelectedIndex = 0;
+        PadBox.Items.Add(new Choice("None", 0));
+        for (int n = 2; n <= 8; n++) PadBox.Items.Add(new Choice($"{n} digits", n));
+        PadBox.SelectedIndex = 0;
+        PreviewList.ItemsSource = _picks;
+
+        _debounce.Tick += (_, _) => { _debounce.Stop(); Refresh(); };
+        _ready = true;
+
+        if (importFile is not null || listTab) Tabs.SelectedIndex = 1;
+        if (importFile is not null) LoadFile(importFile);
+        else if (!listTab) PatternBox.Text = ClipboardLink() is { } link ? link : "";
+        Loaded += (_, _) =>
+        {
+            if (Tabs.SelectedIndex == 0) { PatternBox.Focus(); PatternBox.CaretIndex = PatternBox.Text.Length; }
+            else ListBoxText.Focus();
+            Refresh();
+        };
+        Closed += (_, _) => _debounce.Stop();
+    }
+
+    static string? ClipboardLink()
+    {
+        try { return Clipboard.ContainsText() && LinkDetection.AsWebLink(Clipboard.GetText()) is { } u ? u.AbsoluteUri : null; }
+        catch (Exception) { return null; }
+    }
+
+    // MARK: Building the preview
+
+    void Input_Changed(object sender, RoutedEventArgs e)
+    {
+        if (!_ready) return;
+        if (ReferenceEquals(sender, ListBoxText) && _fileImport is not null && ListBoxText.Text != FileSummary())
+        {
+            _fileImport = null;   // the user typed over the file's summary: use the text instead
+            _fileName = null;
+        }
+        _debounce.Stop();
+        _debounce.Start();
+    }
+
+    void Mode_Changed(object sender, RoutedEventArgs e)
+    {
+        if (!_ready) return;
+        bool wildcard = WildcardMode.IsChecked == true;
+        WildcardPanel.Visibility = wildcard ? Visibility.Visible : Visibility.Collapsed;
+        PatternHint.Text = wildcard
+            ? "Put a * where the number or letter goes, e.g. https://example.com/photos/img*.jpg — every * gets the same value."
+            : "Examples: file[001-100].zip  ·  photo[a-z].jpg  ·  every 5th: img[0-100:5].png  ·  every combination: s[1-3]e[01-10].mp4  ·  choices: logo.{png,svg}";
+        Refresh();
+    }
+
+    void Tabs_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (!_ready || !ReferenceEquals(e.OriginalSource, Tabs)) return;   // ignore drop-downs inside the tabs
+        Refresh();
+    }
+
+    void Refresh()
+    {
+        _picks.Clear();
+        string message;
+        bool bad = false;
+        if (Tabs.SelectedIndex == 0)
+        {
+            BatchExpansion result;
+            if (WildcardMode.IsChecked == true)
+            {
+                int pad = (PadBox.SelectedItem as Choice)?.Value as int? ?? 0;
+                if (!int.TryParse(StepBox.Text.Trim(), out int step)) step = 0;
+                result = string.IsNullOrWhiteSpace(PatternBox.Text)
+                    ? new BatchExpansion { Error = "Type a link with a * in it." }
+                    : Batch.ExpandWildcard(PatternBox.Text, FromBox.Text, ToBox.Text, pad, step);
+            }
+            else result = Batch.Expand(PatternBox.Text);
+            foreach (var u in result.Urls) _picks.Add(new BatchPick(new LinkEntry { Url = u }));
+            if (result.Error is { } error) { message = error; bad = true; }
+            else if (result.TooMany)
+            {
+                message = $"This makes {Count(result.Total)} links. Haul adds at most {Batch.DefaultLimit:N0} at a time — make the range smaller, or add it in parts. The first {Batch.DefaultLimit:N0} are shown.";
+                bad = true;
+            }
+            else message = $"{Count(result.Total)} links. Untick any you don't want.";
+            if (bad && result.Error is not null) _picks.Clear();
+        }
+        else
+        {
+            LinkImport import = _fileImport ?? LinkLists.ParseText(ListBoxText.Text);
+            foreach (var l in import.Links) _picks.Add(new BatchPick(l));
+            message = import.Links.Count == 0
+                ? (ListBoxText.Text.Trim().Length == 0 ? "Paste links above or open a list file." : "No links found. Links must start with http://, https://, ftp:// or ftps://.")
+                : $"{Count(import.Links.Count)} links{(_fileName is not null ? " from " + System.IO.Path.GetFileName(_fileName) : "")}.";
+            if (import.Warnings.Count > 0)
+                message += "\n" + string.Join("\n", import.Warnings.Take(4)) + (import.Warnings.Count > 4 ? $"\n…and {import.Warnings.Count - 4} more notes." : "");
+        }
+        PreviewList.Items.Refresh();
+        PreviewText.Text = message;
+        if (bad) PreviewText.SetResourceReference(TextBlock.ForegroundProperty, "Bad");
+        else PreviewText.ClearValue(TextBlock.ForegroundProperty);
+        AddButton.IsEnabled = StartButton.IsEnabled = !bad && _picks.Count > 0;
+    }
+
+    static string Count(long n) => n == long.MaxValue ? "more than 9 quintillion" : n.ToString("N0");
+
+    // MARK: List tab
+
+    void OpenFile_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = new OpenFileDialog
+        {
+            Title = "Open a list of links",
+            Filter = "Link lists (*.txt;*.json;*.ef2)|*.txt;*.json;*.ef2|Text files (*.txt)|*.txt|Haul lists (*.json)|*.json|IDM export files (*.ef2)|*.ef2|All files (*.*)|*.*",
+        };
+        if (dialog.ShowDialog(this) == true) LoadFile(dialog.FileName);
+    }
+
+    void LoadFile(string path)
+    {
+        try
+        {
+            var info = new FileInfo(path);
+            if (info.Length > 50_000_000)
+            {
+                MessageBox.Show(this, "That file is too big to be a list of links (over 50 MB).", "Haul", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+            _fileImport = LinkLists.ReadFile(path);
+            _fileName = path;
+            ListBoxText.Text = FileSummary();
+            Refresh();
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, $"Haul couldn't read \"{System.IO.Path.GetFileName(path)}\".\n\n{ex.Message}", "Haul", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+    }
+
+    string FileSummary() => _fileImport is null || _fileName is null ? "" :
+        $"# {System.IO.Path.GetFileName(_fileName)}: {_fileImport.Links.Count:N0} links (edit this text to type your own links instead)\r\n" +
+        string.Join("\r\n", _fileImport.Links.Take(200).Select(l => l.Url)) + (_fileImport.Links.Count > 200 ? "\r\n# …" : "");
+
+    void Paste_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            string? text = Clipboard.ContainsText(TextDataFormat.Html) ? HtmlFromClipboard(Clipboard.GetText(TextDataFormat.Html)) : null;
+            text ??= Clipboard.ContainsText() ? Clipboard.GetText() : null;
+            if (text is null) return;
+            _fileImport = null;
+            _fileName = null;
+            ListBoxText.Text = text;
+        }
+        catch (Exception) { }
+    }
+
+    /// <summary>The HTML part of Windows' "HTML Format" clipboard data (after its header lines).</summary>
+    static string HtmlFromClipboard(string data)
+    {
+        int start = data.IndexOf("<html", StringComparison.OrdinalIgnoreCase);
+        if (start < 0) start = data.IndexOf("<!--StartFragment", StringComparison.OrdinalIgnoreCase);
+        string html = start >= 0 ? data[start..] : data;
+        // Relative links resolve against the page the HTML was copied from.
+        int src = data.IndexOf("SourceURL:", StringComparison.OrdinalIgnoreCase);
+        if (src >= 0)
+        {
+            int end = data.IndexOfAny(['\r', '\n'], src);
+            string url = data[(src + 10)..(end < 0 ? data.Length : end)].Trim();
+            if (LinkDetection.AsWebLink(url) is { } page && !html.Contains("<base", StringComparison.OrdinalIgnoreCase))
+                html = $"<base href=\"{System.Net.WebUtility.HtmlEncode(page.AbsoluteUri)}\">" + html;
+        }
+        return html;
+    }
+
+    void Clear_Click(object sender, RoutedEventArgs e)
+    {
+        _fileImport = null;
+        _fileName = null;
+        ListBoxText.Text = "";
+    }
+
+    // MARK: Selecting, folder
+
+    void SelectAll_Click(object sender, RoutedEventArgs e) { foreach (var p in _picks) p.Selected = true; }
+    void SelectNone_Click(object sender, RoutedEventArgs e) { foreach (var p in _picks) p.Selected = false; }
+
+    void Browse_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = new OpenFolderDialog { Title = "Choose where to save", InitialDirectory = Directory.Exists(FolderBox.Text) ? FolderBox.Text : _app.Settings.Current.DownloadFolder };
+        if (dialog.ShowDialog(this) == true) FolderBox.Text = dialog.FolderName;
+    }
+
+    // MARK: Adding
+
+    void Add_Click(object sender, RoutedEventArgs e) => Add(start: false);
+    void Start_Click(object sender, RoutedEventArgs e) => Add(start: true);
+
+    void Add(bool start)
+    {
+        var chosen = _picks.Where(p => p.Selected).Select(p => p.Entry).ToList();
+        if (chosen.Count == 0)
+        {
+            MessageBox.Show(this, "Tick at least one link.", "Haul", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+        string? folder = FolderBox.Text.Trim() is { Length: > 0 } f ? f : null;
+        if (folder is not null)
+        {
+            try { Directory.CreateDirectory(folder); }
+            catch (Exception)
+            {
+                MessageBox.Show(this, "Haul can't save to that folder. Please choose another one.", "Haul", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+        }
+        bool useSaved = Tabs.SelectedIndex == 1 && UseSavedBox.IsChecked == true;
+        var options = new LinkAddOptions
+        {
+            Folder = folder,
+            QueueId = (QueueBox.SelectedItem as QueueSettings)?.Id ?? QueueSettings.MainId,
+            Category = (CategoryBox.SelectedItem as Choice)?.Value as string,
+            UseSavedFolders = useSaved && folder is null,   // a folder chosen here wins
+            UseSavedQueues = useSaved,
+            SkipExisting = SkipExistingBox.IsChecked == true,
+            Start = start,
+        };
+        LinkAddResult result;
+        Mouse.OverrideCursor = Cursors.Wait;
+        try { result = LinkLists.AddToStore(_app.Store, chosen, options); }
+        finally { Mouse.OverrideCursor = null; }
+
+        if (result.SkippedExisting > 0 || result.Invalid > 0)
+        {
+            var lines = new List<string> { $"Added {result.Added:N0} download{(result.Added == 1 ? "" : "s")}." };
+            if (result.SkippedExisting > 0) lines.Add($"{result.SkippedExisting:N0} were already in the list and were left out.");
+            if (result.Invalid > 0) lines.Add($"{result.Invalid:N0} couldn't be used (not http, https, ftp or ftps links).");
+            if (!start && result.Added > 0) lines.Add("They wait in the queue until you start it.");
+            MessageBox.Show(this, string.Join("\n", lines), "Haul", MessageBoxButton.OK, MessageBoxImage.Information);
+        }
+        Close();
+    }
+}
