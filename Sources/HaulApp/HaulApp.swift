@@ -36,6 +36,8 @@ struct HaulApp: App {
                 Button("Pause All") { store.pauseAll() }.keyboardShortcut("p", modifiers: [.command, .shift])
                 Button("Start Scheduled Now") { store.startScheduledNow() }
                 Divider()
+                QueueCommands().environmentObject(store)
+                Divider()
                 Button("Clear Finished") { store.clearCompleted() }
             }
         }
@@ -55,6 +57,26 @@ struct HaulApp: App {
             MenuBarLabel().environmentObject(store)
         }
         .menuBarExtraStyle(.window)
+    }
+}
+
+/// Downloads menu › Start Queue / Stop Queue for each queue, and New Queue….
+struct QueueCommands: View {
+    @EnvironmentObject var store: DownloadStore
+    @ObservedObject private var queues = QueueStore.shared
+
+    var body: some View {
+        Menu("Start Queue") {
+            ForEach(queues.queues) { q in Button(q.name) { store.startQueue(q.id) } }
+        }
+        Menu("Stop Queue") {
+            ForEach(queues.queues) { q in Button(q.name) { store.stopQueue(q.id) } }
+        }
+        Button("New Queue…") {
+            let q = queues.add(name: "New queue")
+            queues.editingQueueID = q.id
+            AppActions.showMainWindow()
+        }
     }
 }
 
@@ -139,6 +161,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         Task { @MainActor in
             ClipboardWatcher.shared.start()
             _ = DownloadStore.shared
+            QueueScheduler.shared.start()
+            SyncChecker.shared.start()
             if Prefs.d.bool(forKey: Prefs.autoUpdateTools) { _ = await ToolUpdater.updateIfDue() }
         }
         if Bundle.main.bundleIdentifier != nil {

@@ -82,7 +82,7 @@ public enum HaulError: Error, LocalizedError, Equatable {
 
     public var errorDescription: String? {
         switch self {
-        case .notHTTP: return "Only http and https links are supported."
+        case .notHTTP: return "Only http, https and ftp links are supported."
         case .badStatus(let code): return "The server answered with HTTP \(code) (\(HTTPURLResponse.localizedString(forStatusCode: code)))."
         case .serverIgnoredRange: return "The file changed on the server, or the server stopped accepting split downloads."
         case .unexpectedRange(let expected, let got): return "The server sent the wrong part of the file (wanted byte \(expected), got \(got))."

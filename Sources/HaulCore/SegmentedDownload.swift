@@ -11,6 +11,8 @@ import Foundation
 /// - Progress is saved every second, so a paused, crashed or interrupted download resumes.
 ///
 /// All mutable state lives on one serial queue; URLSession delegate callbacks are delivered there.
+/// ftp:// links use the same segments, re-splitting, resume state, limits and ramp; only fetching a range differs
+/// (each worker keeps a logged-in FTP control connection and sends REST + RETR per range, see the FTP section).
 public final class SegmentedDownload: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     public struct Options: Sendable {
         public var connections = 8
@@ -41,6 +43,9 @@ public final class SegmentedDownload: NSObject, URLSessionDataDelegate, @uncheck
         /// With `adaptive`, the connection count to start at (for example what worked last time
         /// on this site). The engine still backs off if the server objects.
         public var startConnections: Int?
+        /// Proxy, site logins (HTTP Basic/Digest and FTP) and user agent. Defaults to `NetworkConfig.current`
+        /// at the time the options are made.
+        public var network: NetworkConfig = .current
         public init() {}
     }
 
@@ -94,6 +99,24 @@ public final class SegmentedDownload: NSObject, URLSessionDataDelegate, @uncheck
         var requestEnd: Int64 = 0
         var failures = 0
         var holdsGateSlot = false
+        /// FTP: the logged-in control connection (kept between ranges) and the running transfer.
+        var ftp: FTPSession?
+        var ftpTask: Task<Void, Never>?
+        var ftpRun = 0
+        /// A request or FTP transfer is running.
+        var busy: Bool { task != nil || ftpTask != nil }
+        /// Stops whatever is running; `closeFTP` also logs out of the FTP server.
+        func cancelWork(closeFTP: Bool) {
+            task?.cancel()
+            task = nil
+            ftpTask?.cancel()
+            ftpTask = nil
+            ftpRun = 0
+            if closeFTP {
+                ftp?.close()
+                ftp = nil
+            }
+        }
         /// Has received data (the ramp measures a level once all its connections flow).
         var gotBytes = false
         init(id: Int) { self.id = id }
@@ -116,7 +139,7 @@ public final class SegmentedDownload: NSObject, URLSessionDataDelegate, @uncheck
     public func run(info knownInfo: RemoteInfo? = nil) async throws -> URL {
         let info: RemoteInfo
         if let knownInfo { info = knownInfo } else {
-            info = try await Prober.probe(url: url, headers: options.headers, timeout: options.timeout)
+            info = try await Prober.probe(url: url, headers: options.headers, timeout: options.timeout, network: options.network)
         }
         self.info = info
         return try await withTaskCancellationHandler {
@@ -203,6 +226,7 @@ public final class SegmentedDownload: NSObject, URLSessionDataDelegate, @uncheck
         config.httpMaximumConnectionsPerHost = 1
         config.urlCache = nil
         config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        options.network.apply(to: config, for: info?.finalURL ?? url)
         return URLSession(configuration: config, delegate: self, delegateQueue: delegateQueue)
     }
 
@@ -214,7 +238,7 @@ public final class SegmentedDownload: NSObject, URLSessionDataDelegate, @uncheck
             startRequest(worker, segment: index)
         } else {
             worker.segmentIndex = nil
-            worker.task = nil
+            worker.cancelWork(closeFTP: false)
             checkCompletion()
         }
     }
@@ -243,9 +267,11 @@ public final class SegmentedDownload: NSObject, URLSessionDataDelegate, @uncheck
 
     private func startRequest(_ worker: Worker, segment index: Int) {
         guard let info else { return }
+        if isFTP { return startFTP(worker, segment: index) }
         worker.segmentIndex = index
         var request = URLRequest(url: info.finalURL)
         for (key, value) in options.headers { request.setValue(value, forHTTPHeaderField: key) }
+        options.network.prepare(&request)
         request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         if rangeMode {
             let segment = segments[index]
@@ -255,7 +281,9 @@ public final class SegmentedDownload: NSObject, URLSessionDataDelegate, @uncheck
             if let cap { end = min(end, segment.position + cap - 1) }
             worker.requestEnd = end
             request.setValue("bytes=\(segment.position)-\(end)", forHTTPHeaderField: "Range")
-            if let validator = info.ifRangeValidator {
+            let validator = options.network.ignoreModifiedTimeOnResume
+                ? info.etag.flatMap { $0.hasPrefix("W/") ? nil : $0 } : info.ifRangeValidator
+            if let validator {
                 request.setValue(validator, forHTTPHeaderField: "If-Range")
             }
         }
@@ -282,6 +310,17 @@ public final class SegmentedDownload: NSObject, URLSessionDataDelegate, @uncheck
 
     // MARK: - URLSession delegate (runs on `queue`)
 
+    public func urlSession(_ session: URLSession, task: URLSessionTask, didReceive challenge: URLAuthenticationChallenge,
+                           completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        let (disposition, credential) = options.network.answer(challenge, task: task, link: url)
+        completionHandler(disposition, credential)
+    }
+
+    public func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                           newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(options.network.redirected(request))
+    }
+
     public func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
                            completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
         guard !finished, let worker = worker(for: dataTask), let index = worker.segmentIndex,
@@ -300,6 +339,10 @@ public final class SegmentedDownload: NSObject, URLSessionDataDelegate, @uncheck
                     return stop(with: .failure(HaulError.unexpectedRange(expected: expected, got: contentRange)),
                                 keepPartial: true)
                 }
+            case 401, 407:
+                // The login is missing or wrong; retrying won't change that.
+                completionHandler(.cancel)
+                return stop(with: .failure(HaulError.badStatus(http.statusCode)), keepPartial: true)
             case 200:
                 completionHandler(.cancel)
                 // Either If-Range failed (file changed) or the server dropped range support.
@@ -308,6 +351,9 @@ public final class SegmentedDownload: NSObject, URLSessionDataDelegate, @uncheck
                 completionHandler(.cancel)
                 return retry(worker, error: HaulError.badStatus(http.statusCode))
             }
+        } else if http.statusCode == 401 || http.statusCode == 407 {
+            completionHandler(.cancel)
+            return stop(with: .failure(HaulError.badStatus(http.statusCode)), keepPartial: false)
         } else if !(200..<300).contains(http.statusCode) {
             completionHandler(.cancel)
             return retry(worker, error: HaulError.badStatus(http.statusCode))
@@ -351,7 +397,11 @@ public final class SegmentedDownload: NSObject, URLSessionDataDelegate, @uncheck
             if (error as NSError).code == NSURLErrorCancelled { return }
             return retry(worker, error: HaulError.network(error.localizedDescription))
         }
+        transferEnded(worker, segment: index)
+    }
 
+    /// A request or FTP transfer reached the end of its data.
+    private func transferEnded(_ worker: Worker, segment index: Int) {
         if rangeMode {
             if segments[index].isDone {
                 assignWork(worker)
@@ -368,13 +418,139 @@ public final class SegmentedDownload: NSObject, URLSessionDataDelegate, @uncheck
         }
     }
 
+    // MARK: - FTP
+
+    private var isFTP: Bool { ["ftp", "ftps"].contains((info?.finalURL ?? url).scheme?.lowercased() ?? "") }
+    private var nextFTPRun = 0
+
+    private enum FTPStep { case keepReading, segmentDone, stop }
+    private enum FTPEnd { case bodyEnded, segmentDone, failed(Error) }
+
+    /// Fetches one range over FTP: REST <start> + RETR on a new passive data connection, on the worker's own
+    /// control connection. FTP can't ask for an end, so the transfer is stopped when the range is done (the data
+    /// connection is reset and the control connection resynchronised), except for the file's last range, which
+    /// reads to the end so the server confirms the transfer. Runs in a Task; all engine state is touched on `queue`.
+    private func startFTP(_ worker: Worker, segment index: Int) {
+        guard let info else { return }
+        worker.segmentIndex = index
+        nextFTPRun += 1
+        let run = nextFTPRun
+        worker.ftpRun = run
+        let start = rangeMode ? segments[index].position : 0
+        let session = worker.ftp
+        let target = info.finalURL
+        worker.ftpTask = Task { [weak self, weak worker] in
+            guard let self, let worker else { return }
+            await self.runFTP(worker, run: run, session: session, target: target, start: start, index: index)
+        }
+    }
+
+    private func onQueue<T>(_ body: @escaping () -> T) async -> T {
+        await withCheckedContinuation { cont in queue.async { cont.resume(returning: body()) } }
+    }
+
+    private func isCurrent(_ worker: Worker, run: Int) -> Bool {
+        !finished && worker.ftpRun == run && workers.contains { $0 === worker }
+    }
+
+    private func runFTP(_ worker: Worker, run: Int, session existing: FTPSession?, target: URL, start: Int64, index: Int) async {
+        var session = existing
+        do {
+            let path = try FTPParse.path(of: target)
+            if session == nil || session!.broken {
+                session?.close()
+                let fresh = try await FTPSession.open(url: target, network: options.network, link: url, timeout: options.timeout)
+                let keep = await onQueue { () -> Bool in
+                    guard self.isCurrent(worker, run: run) else { return false }
+                    worker.ftp = fresh
+                    return true
+                }
+                if !keep { fresh.close(); return }
+                session = fresh
+            }
+            guard let session else { return }
+            let data = try await session.retrieve(path, offset: start)
+            while true {
+                let chunk = try await data.receive(max: 256 * 1024, timeout: options.timeout)
+                if chunk.isEmpty {
+                    try await session.finishTransfer()
+                    await onQueue { self.ftpEnded(worker, run: run, index: index, .bodyEnded) }
+                    return
+                }
+                switch await onQueue({ self.ftpReceived(worker, run: run, index: index, chunk) }) {
+                case .stop:
+                    data.close(reset: true)
+                    return
+                case .segmentDone:
+                    await session.abortTransfer()
+                    await onQueue { self.ftpEnded(worker, run: run, index: index, .segmentDone) }
+                    return
+                case .keepReading:
+                    // Under a speed limit: hold off reading while throttled (the server stops when buffers fill).
+                    while await onQueue({ self.throttled && self.isCurrent(worker, run: run) }) {
+                        try await Task.sleep(nanoseconds: 20_000_000)
+                    }
+                }
+            }
+        } catch {
+            if Task.isCancelled { return }
+            session?.close()
+            await onQueue { self.ftpEnded(worker, run: run, index: index, .failed(error)) }
+        }
+    }
+
+    /// Writes FTP data like `didReceive data` does for HTTP (on `queue`).
+    private func ftpReceived(_ worker: Worker, run: Int, index: Int, _ data: Data) -> FTPStep {
+        guard isCurrent(worker, run: run), worker.segmentIndex == index else { return .stop }
+        let position = segments[index].position
+        var count = Int64(data.count)
+        if segments[index].end != .max { count = max(0, min(count, segments[index].end - position + 1)) }
+        if count > 0 {
+            do {
+                try write(data, count: Int(count), at: position)
+            } catch {
+                stop(with: .failure(error), keepPartial: true)
+                return .stop
+            }
+            segments[index].received += count
+            worker.failures = 0
+            worker.gotBytes = true
+            applySpeedLimit(adding: count)
+        }
+        guard rangeMode, segments[index].isDone else { return .keepReading }
+        // The file's last range: the next read should be the end of the data; let the server confirm it.
+        if let size = info?.size, segments[index].end >= size - 1, count == Int64(data.count) { return .keepReading }
+        return .segmentDone
+    }
+
+    private func ftpEnded(_ worker: Worker, run: Int, index: Int, _ end: FTPEnd) {
+        guard isCurrent(worker, run: run) else { return }
+        worker.ftpTask = nil
+        worker.ftpRun = 0
+        switch end {
+        case .bodyEnded:
+            transferEnded(worker, segment: index)
+        case .segmentDone:
+            assignWork(worker)
+        case .failed(let error):
+            worker.ftp?.close()
+            worker.ftp = nil
+            let converted = FTPProber.engineError(error)
+            // A wrong password or a missing file won't get better by retrying. With other connections working,
+            // a refused login is most likely the server's per-user connection limit, which retry handles.
+            if let ftpError = error as? FTPError, ftpError.isPermanent, workers.count <= 1 {
+                return stop(with: .failure(converted), keepPartial: true)
+            }
+            retry(worker, error: converted)
+        }
+    }
+
     // MARK: - Errors and retries
 
     private func retry(_ worker: Worker, error: Error) {
         guard !finished else { return }
         lastError = error
-        worker.task?.cancel()
-        worker.task = nil
+        worker.cancelWork(closeFTP: false)
         worker.failures += 1
 
         if workers.count > 1 {
@@ -393,7 +569,7 @@ public final class SegmentedDownload: NSObject, URLSessionDataDelegate, @uncheck
         let index = worker.segmentIndex
         queue.asyncAfter(deadline: .now() + delay) { [weak self, weak worker] in
             guard let self, let worker, !self.finished, self.workers.contains(where: { $0 === worker }),
-                  worker.task == nil, worker.segmentIndex == index, let index else { return }
+                  !worker.busy, worker.segmentIndex == index, let index else { return }
             if !self.rangeMode {
                 // No range support: the only way to retry is from the beginning.
                 self.segments[index].received = 0
@@ -440,7 +616,7 @@ public final class SegmentedDownload: NSObject, URLSessionDataDelegate, @uncheck
         if let gate = options.connectionGate, !gate.acquire(host: url.host, force: force) { return nil }
         let worker = Worker(id: nextWorkerID)
         nextWorkerID += 1
-        worker.session = makeSession()
+        if !isFTP { worker.session = makeSession() }
         worker.holdsGateSlot = options.connectionGate != nil
         workers.append(worker)
         return worker
@@ -453,8 +629,7 @@ public final class SegmentedDownload: NSObject, URLSessionDataDelegate, @uncheck
     }
 
     private func retire(_ worker: Worker) {
-        worker.task?.cancel()
-        worker.task = nil
+        worker.cancelWork(closeFTP: true)
         worker.segmentIndex = nil
         worker.session?.invalidateAndCancel()
         releaseGateSlot(worker)
@@ -465,12 +640,12 @@ public final class SegmentedDownload: NSObject, URLSessionDataDelegate, @uncheck
             fresh.failures = worker.failures
             let delay = min(30, 0.5 * pow(2, Double(max(0, worker.failures - 1))))
             queue.asyncAfter(deadline: .now() + delay) { [weak self] in
-                guard let self, !self.finished, fresh.task == nil else { return }
+                guard let self, !self.finished, !fresh.busy else { return }
                 self.assignWork(fresh)
             }
             return
         }
-        for idle in workers where idle.task == nil && idle.segmentIndex == nil { assignWork(idle) }
+        for idle in workers where !idle.busy && idle.segmentIndex == nil { assignWork(idle) }
     }
 
     /// Doubles the connection count while that helps (decisions in `ConnectionRamp`).
@@ -558,12 +733,12 @@ public final class SegmentedDownload: NSObject, URLSessionDataDelegate, @uncheck
     }
 
     private func emitProgress() {
-        let owned = Set(workers.compactMap { $0.task == nil ? nil : $0.segmentIndex })
+        let owned = Set(workers.compactMap { $0.busy ? $0.segmentIndex : nil })
         let snapshot = DownloadProgress(
             received: receivedBytes,
             total: info?.size,
             bytesPerSecond: smoothedSpeed,
-            activeConnections: workers.filter { $0.task != nil }.count,
+            activeConnections: workers.filter(\.busy).count,
             segments: segments.enumerated().map { index, s in
                 SegmentSnapshot(start: s.start, end: s.end, received: s.received, active: owned.contains(index))
             }
@@ -579,7 +754,7 @@ public final class SegmentedDownload: NSObject, URLSessionDataDelegate, @uncheck
         if let key = options.resumeKey { return state.key == key ? state.segments : nil }
         guard state.url == info.originalURL else { return nil }
         if let old = state.etag, let new = info.etag, old != new { return nil }
-        if state.etag == nil, let old = state.lastModified, let new = info.lastModified, old != new { return nil }
+        if state.etag == nil, !options.network.ignoreModifiedTimeOnResume, let old = state.lastModified, let new = info.lastModified, old != new { return nil }
         return state.segments
     }
 
@@ -641,7 +816,7 @@ public final class SegmentedDownload: NSObject, URLSessionDataDelegate, @uncheck
         timer?.cancel()
         timer = nil
         for worker in workers {
-            worker.task?.cancel()
+            worker.cancelWork(closeFTP: true)
             worker.session?.invalidateAndCancel()
             releaseGateSlot(worker)
         }

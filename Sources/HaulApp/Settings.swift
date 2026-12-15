@@ -14,9 +14,29 @@ enum Prefs {
     static let askBeforeBrowserDownloads = "askBeforeBrowserDownloads"
     static let defaultQuality = "defaultQuality"         // "1080", "720", "best", "audio", "mp3"
     static let sortIntoFolders = "sortIntoFolders"
+    // Old single schedule; read once to make the main queue (QueueStore.load), no longer used after that.
     static let whenDone = "whenDone"                     // "nothing" | "sleep"
     static let scheduleEnabled = "scheduleEnabled"
     static let scheduleTime = "scheduleTime"             // seconds since midnight
+    /// Named queues with their schedules and "when done" (JSON array of DownloadQueue).
+    static let queues = "queues"
+    /// When the file to save already exists: "ask" | "rename" | "overwrite" | "skip".
+    static let fileExistsAction = "fileExistsAction"
+    static let showCompleteDialog = "showCompleteDialog"
+    static let soundOnComplete = "soundOnComplete"
+    static let soundOnFail = "soundOnFail"
+    /// Run the user's own checker on finished files (macOS already checks them with XProtect when opened).
+    static let antivirusEnabled = "antivirusEnabled"
+    static let antivirusProgram = "antivirusProgram"     // path of an executable
+    static let antivirusArguments = "antivirusArguments" // "[File]" is replaced by the file's path
+    /// Download quota: at most quotaMB megabytes in each quotaMinutes, then wait.
+    static let quotaEnabled = "quotaEnabled"
+    static let quotaMB = "quotaMB"
+    static let quotaMinutes = "quotaMinutes"
+    /// Synchronization ("keep this file up to date"): master switch, check interval, keep the previous version.
+    static let syncEnabled = "syncEnabled"
+    static let syncIntervalMinutes = "syncIntervalMinutes"
+    static let syncKeepBackup = "syncKeepBackup"
     static let autoUpdateTools = "autoUpdateTools"
     static let notifyOnComplete = "notifyOnComplete"
 
@@ -40,6 +60,19 @@ enum Prefs {
             scheduleTime: 2 * 3600,
             autoUpdateTools: true,
             notifyOnComplete: true,
+            fileExistsAction: "ask",
+            showCompleteDialog: true,
+            soundOnComplete: true,
+            soundOnFail: true,
+            antivirusEnabled: false,
+            antivirusProgram: "",
+            antivirusArguments: "[File]",
+            quotaEnabled: false,
+            quotaMB: 500,
+            quotaMinutes: 60,
+            syncEnabled: true,
+            syncIntervalMinutes: 24 * 60,
+            syncKeepBackup: false,
         ])
     }
 

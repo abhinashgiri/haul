@@ -12,6 +12,12 @@ usage: haul [options] <url>
   -q, --quiet           no progress bar
       --info            only show what the server reports, then exit
       --fixed           use all connections at once instead of ramping up
+      --proxy URL       http://[user:pass@]host:port or socks5://[user:pass@]host:port;
+                        "none" = direct, "system" = macOS' proxy settings (the default)
+      --no-proxy LIST   comma-separated hosts that skip --proxy ("example.com,*.corp,<local>"; default: none)
+  -A, --user-agent UA   User-Agent to send (also given to yt-dlp)
+
+ftp:// links work too (anonymous, or ftp://user:password@host/path).
 
 video pages (YouTube and ~1000 other sites, via yt-dlp):
   -f, --quality Q       1080, 720p60, 4k, best, audio (M4A) or mp3 (default: best up to 1080p)
@@ -35,6 +41,38 @@ var infoOnly = false
 var quality: String?
 var listOnly = false
 var forceVideo = false
+var network = NetworkConfig()
+network.secrets = MemorySecrets()   // the CLI never reads the Keychain: logins come from the link or --proxy
+var noProxy: [String]?
+
+/// "http://user:pass@host:port", "socks5://host:1080", "none", "system".
+func parseProxy(_ text: String) -> NetworkConfig {
+    var config = network
+    switch text.lowercased() {
+    case "none", "direct", "": config.proxyMode = .none; return config
+    case "system": config.proxyMode = .system; return config
+    default: break
+    }
+    let withScheme = text.contains("://") ? text : "http://" + text
+    guard let parts = URLComponents(string: withScheme), let host = parts.host, !host.isEmpty else {
+        fail("bad proxy \(text): use http://host:port or socks5://host:port", code: 2)
+    }
+    switch parts.scheme?.lowercased() {
+    case "http", "https": config.proxyKind = .http
+    case "socks5", "socks5h", "socks": config.proxyKind = .socks5
+    default: fail("proxy must be http:// or socks5://", code: 2)
+    }
+    config.proxyMode = .manual
+    config.proxyHost = host
+    config.proxyPort = parts.port ?? (config.proxyKind == .socks5 ? 1080 : 8080)
+    config.proxyUsername = parts.user?.removingPercentEncoding ?? ""
+    config.bypass = []
+    if !config.proxyUsername.isEmpty {
+        config.secrets = MemorySecrets([NetworkConfig.proxyAccount: parts.password?.removingPercentEncoding ?? ""])
+    }
+    if let problem = config.validateProxy() { fail("bad proxy: \(problem)", code: 2) }
+    return config
+}
 
 var args = Array(CommandLine.arguments.dropFirst())
 while !args.isEmpty {
@@ -60,6 +98,11 @@ while !args.isEmpty {
     case "-q", "--quiet": quiet = true
     case "--info": infoOnly = true
     case "--fixed": options.adaptive = false
+    case "--proxy": network = parseProxy(value())
+    case "--no-proxy": noProxy = value().split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+    case "-A", "--user-agent":
+        network.userAgent = value()
+        if let problem = network.validateUserAgent() { fail(problem, code: 2) }
     case "-f", "--quality": quality = value()
     case "--list": listOnly = true
     case "--video": forceVideo = true
@@ -71,6 +114,9 @@ while !args.isEmpty {
 }
 
 guard let urlString, let url = URL(string: urlString) else { fail(usageText, code: 2) }
+if let noProxy { network.bypass = noProxy }
+options.network = network
+NetworkConfig.current = network
 
 let isTTY = isatty(STDERR_FILENO) != 0
 let start = Date()
@@ -114,10 +160,10 @@ let videoHosts = ["youtube.com", "youtu.be", "vimeo.com", "dailymotion.com", "tw
 let host = url.host?.lowercased() ?? ""
 var isVideoPage = forceVideo || quality != nil || listOnly || videoHosts.contains { host == $0 || host.hasSuffix("." + $0) }
 
-func runVideo() async -> Never {
+@MainActor func runVideo() async -> Never {
     if !quiet { FileHandle.standardError.write("looking up the video…\n".data(using: .utf8)!) }
     let media: MediaInfo
-    do { media = try await MediaDownload.fetchInfo(url: url) } catch { fail("error: \(error.localizedDescription)") }
+    do { media = try await MediaDownload.fetchInfo(url: url, network: options.network) } catch { fail("error: \(error.localizedDescription)") }
     let choices = QualityPicker.options(for: media)
     guard !choices.isEmpty else { fail("error: no downloadable formats on this page") }
     if listOnly {
@@ -131,6 +177,7 @@ func runVideo() async -> Never {
     print("\(media.displayTitle)\n→ \(choice.label)  (\(choice.detail))")
     let job = MediaDownload(info: media, option: choice, directory: URL(fileURLWithPath: directory), connections: options.connections)
     job.adaptive = options.adaptive
+    job.network = options.network
     // One limit for the whole video: its video and audio streams share it.
     if let limit = options.speedLimit { job.limiters = [SpeedLimiter(bytesPerSecond: limit)] }
     if !quiet {
@@ -158,7 +205,7 @@ if isVideoPage { await runVideo() }
 
 let info: RemoteInfo
 do {
-    info = try await Prober.probe(url: url, headers: options.headers)
+    info = try await Prober.probe(url: url, headers: options.headers, network: options.network)
 } catch {
     fail("error: \(error.localizedDescription)")
 }

@@ -50,6 +50,29 @@ enum FileCategory: String, CaseIterable, Codable, Identifiable {
     ]
 }
 
+/// "Keep this file up to date" (IDM's synchronization queue): options and what the last check found.
+struct SyncInfo: Codable, Equatable {
+    var enabled = true
+    /// Minutes between checks; nil = Settings › Synchronization.
+    var intervalMinutes: Int?
+    /// Keep the previous version as "name (previous).ext"; nil = Settings.
+    var keepBackup: Bool?
+    var lastChecked: Date?
+    /// When a changed version was last downloaded.
+    var lastChanged: Date?
+    /// What the last check found, in words ("Up to date", "Changed on the server", "Check failed: …").
+    var lastResult: String?
+    var lastCheckFailed: Bool?
+}
+
+/// Why a download will replace an existing file when it completes.
+enum ReplaceMode: String, Codable {
+    /// "Redownload", or "Overwrite" when the file already existed.
+    case overwrite
+    /// The synchronization check found a newer version on the server.
+    case syncUpdate
+}
+
 struct DownloadItem: Codable, Identifiable, Equatable {
     enum Kind: String, Codable { case file, media }
     enum Status: String, Codable {
@@ -82,6 +105,19 @@ struct DownloadItem: Codable, Identifiable, Equatable {
     var connectionLimit: Int?
     /// KB/s for this download only; nil = use Settings, 0 = no limit.
     var speedLimitKB: Int?
+    /// Which queue it belongs to; nil = the main queue (lists saved before queues existed).
+    var queueID: String?
+    /// Files: the server's validators for the downloaded version (synchronization compares them).
+    var etag: String?
+    var lastModified: String?
+    /// Nil = not kept up to date.
+    var sync: SyncInfo?
+    /// Set while a new version downloads to replace the existing file (in one step, when complete).
+    var replace: ReplaceMode?
+    /// Automatic tries used since the last success or user action.
+    var retryCount: Int?
+    /// A failed download that will be tried again by itself at this time.
+    var retryAt: Date?
 
     // Live values, not saved.
     var speed: Double = 0
@@ -92,8 +128,15 @@ struct DownloadItem: Codable, Identifiable, Equatable {
 
     enum CodingKeys: String, CodingKey {
         case id, kind, url, title, folder, fileName, savedPath, status, received, total, error, added, completed,
-             headers, qualityID, qualityLabel, thumbnail, connectionLimit, speedLimitKB
+             headers, qualityID, qualityLabel, thumbnail, connectionLimit, speedLimitKB,
+             queueID, etag, lastModified, sync, replace, retryCount, retryAt
     }
+
+    var queueKey: String { queueID ?? DownloadQueue.mainID }
+    var keepsInSync: Bool { sync?.enabled == true }
+    var waitingToRetry: Bool { status == .failed && retryAt != nil }
+    /// Lower-cased host of the link.
+    var host: String? { url.host?.lowercased() }
 
     var category: FileCategory {
         if kind == .media {

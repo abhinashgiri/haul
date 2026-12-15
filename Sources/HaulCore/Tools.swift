@@ -56,6 +56,11 @@ public enum Tools {
         return args
     }
 
+    /// `ytdlpBaseArguments` plus the network settings (proxy, user agent; see `NetworkConfig.ytdlpArguments`).
+    public static func ytdlpArguments(network: NetworkConfig = .current) -> [String] {
+        ytdlpBaseArguments + network.ytdlpArguments()
+    }
+
     /// PATH for child processes, so yt-dlp can find deno and ffmpeg next to it.
     static var childEnvironment: [String: String] {
         var env = ProcessInfo.processInfo.environment

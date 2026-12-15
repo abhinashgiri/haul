@@ -3,24 +3,31 @@ import Foundation
 public enum Prober {
     /// Asks the server for the first byte only, which tells us the size, whether ranges work,
     /// the validators (ETag / Last-Modified), the final URL after redirects and the file name.
-    public static func probe(url: URL, headers: [String: String] = [:], timeout: TimeInterval = 30) async throws -> RemoteInfo {
-        guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
-            throw HaulError.notHTTP
+    /// FTP links (ftp://) are probed with SIZE/MDTM/REST instead. `network` gives the proxy, site logins and
+    /// user agent.
+    public static func probe(url: URL, headers: [String: String] = [:], timeout: TimeInterval = 30,
+                             network: NetworkConfig = .current) async throws -> RemoteInfo {
+        guard let scheme = url.scheme?.lowercased() else { throw HaulError.notHTTP }
+        if scheme == "ftp" || scheme == "ftps" {
+            return try await FTPProber.probe(url: url, network: network, timeout: timeout)
         }
+        guard scheme == "http" || scheme == "https" else { throw HaulError.notHTTP }
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = timeout
         config.urlCache = nil
+        network.apply(to: config, for: url)
         let session = URLSession(configuration: config)
         defer { session.finishTasksAndInvalidate() }
 
         var request = URLRequest(url: url)
         for (key, value) in headers { request.setValue(value, forHTTPHeaderField: key) }
+        network.prepare(&request)
         request.setValue("bytes=0-0", forHTTPHeaderField: "Range")
         request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
 
         let (bytes, response): (URLSession.AsyncBytes, URLResponse)
         do {
-            (bytes, response) = try await session.bytes(for: request)
+            (bytes, response) = try await session.bytes(for: request, delegate: NetworkAuthDelegate(network: network, link: url))
         } catch {
             throw HaulError.network(error.localizedDescription)
         }

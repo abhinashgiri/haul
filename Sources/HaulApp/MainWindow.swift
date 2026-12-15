@@ -5,14 +5,19 @@ import SwiftUI
 enum SidebarFilter: Hashable {
     case all, active, completed, unfinished
     case category(FileCategory)
+    case queue(String)
+    /// Files kept up to date (IDM's synchronization queue).
+    case synced
 
-    var title: String {
+    @MainActor var title: String {
         switch self {
         case .all: return "All Downloads"
         case .active: return "In Progress"
         case .completed: return "Finished"
         case .unfinished: return "Paused & Failed"
         case .category(let c): return c.title
+        case .queue(let id): return QueueStore.shared.name(of: id)
+        case .synced: return "Kept Up to Date"
         }
     }
 
@@ -23,7 +28,14 @@ enum SidebarFilter: Hashable {
         case .completed: return "checkmark.circle"
         case .unfinished: return "pause.circle"
         case .category(let c): return c.symbol
+        case .queue: return "list.bullet"
+        case .synced: return "arrow.triangle.2.circlepath"
         }
+    }
+
+    var queueID: String? {
+        if case .queue(let id) = self { return id }
+        return nil
     }
 
     func includes(_ item: DownloadItem) -> Bool {
@@ -33,19 +45,24 @@ enum SidebarFilter: Hashable {
         case .completed: return item.status == .completed
         case .unfinished: return item.status == .paused || item.status == .failed
         case .category(let c): return item.category == c
+        case .queue(let id): return item.queueKey == id
+        case .synced: return item.keepsInSync
         }
     }
 }
 
 struct MainWindow: View {
     @EnvironmentObject var store: DownloadStore
+    @ObservedObject private var queues = QueueStore.shared
     @Environment(\.openWindow) private var openWindow
     @State private var filter: SidebarFilter = .all
     @State private var search = ""
     @State private var selection = Set<UUID>()
 
     private var visible: [DownloadItem] {
-        store.items.filter { filter.includes($0) }
+        // A queue shows its downloads in start order (first to start on top); other views newest first.
+        let source = filter.queueID.map { store.queueOrder($0) } ?? store.items
+        return source.filter { filter.includes($0) }
             .filter { search.isEmpty || $0.displayName.localizedCaseInsensitiveContains(search) || $0.url.absoluteString.localizedCaseInsensitiveContains(search) }
     }
 
@@ -57,17 +74,39 @@ struct MainWindow: View {
                         sidebarRow(f)
                     }
                 }
+                Section {
+                    ForEach(queues.queues) { q in
+                        QueueSidebarRow(queue: q, count: store.items.filter { $0.queueKey == q.id && $0.status != .completed }.count)
+                            .tag(SidebarFilter.queue(q.id))
+                    }
+                    sidebarRow(.synced)
+                } header: {
+                    HStack {
+                        Text("Queues")
+                        Spacer()
+                        Button {
+                            let q = queues.add(name: "New queue")
+                            queues.editingQueueID = q.id
+                        } label: { Image(systemName: "plus") }
+                        .buttonStyle(.borderless)
+                        .help("New queue")
+                    }
+                }
                 Section("Categories") {
                     ForEach(FileCategory.allCases) { c in sidebarRow(.category(c)) }
                 }
             }
-            .navigationSplitViewColumnWidth(min: 180, ideal: 200)
+            .navigationSplitViewColumnWidth(min: 180, ideal: 210)
             .onAppear {
                 // First launch: walk the user through adding the browser extension.
                 if !Prefs.d.bool(forKey: ExtensionSetupView.shownKey) {
                     Prefs.d.set(true, forKey: ExtensionSetupView.shownKey)
                     openWindow(id: ExtensionSetupView.windowID)
                 }
+            }
+            .onChange(of: queues.queues) { list in
+                // The queue shown was deleted.
+                if let id = filter.queueID, !list.contains(where: { $0.id == id }) { filter = .all }
             }
         } detail: {
             VStack(spacing: 0) {
@@ -79,14 +118,19 @@ struct MainWindow: View {
                 } else {
                     List(selection: $selection) {
                         ForEach(visible) { item in
-                            DownloadRow(item: item)
+                            DownloadRow(item: item, showQueue: filter.queueID == nil)
                                 .tag(item.id)
-                                .contextMenu { RowMenu(item: item) }
                         }
                     }
                     .listStyle(.inset(alternatesRowBackgrounds: true))
-                    .onDeleteCommand { selection.forEach { store.remove($0) } }
+                    .contextMenu(forSelectionType: UUID.self) { ids in
+                        SelectionMenu(ids: ids, inQueue: filter.queueID != nil)
+                    } primaryAction: { ids in
+                        for item in store.items where ids.contains(item.id) && item.status == .completed { store.open(item) }
+                    }
+                    .onDeleteCommand { store.remove(selection) }
                 }
+                StatusBar(shown: visible.count, selected: selection.intersection(visible.map(\.id)).count)
             }
             .navigationTitle(filter.title)
             .navigationSubtitle(subtitle)
@@ -97,14 +141,26 @@ struct MainWindow: View {
                         Label("Add Download", systemImage: "plus")
                     }
                     .help("Add a download (⌘N)")
-                    Button { store.resumeAll(); store.startScheduledNow() } label: {
-                        Label("Resume All", systemImage: "play.fill")
+                    if let id = filter.queueID {
+                        if store.isQueueRunning(id) {
+                            Button { store.stopQueue(id) } label: { Label("Stop Queue", systemImage: "stop.fill") }
+                                .help("Stop this queue: its downloads wait until it starts again")
+                        } else {
+                            Button { store.startQueue(id) } label: { Label("Start Queue", systemImage: "play.fill") }
+                                .help("Start this queue's waiting, paused and failed downloads")
+                        }
+                        Button { queues.editingQueueID = id } label: { Label("Queue Settings", systemImage: "slider.horizontal.3") }
+                            .help("Files at a time, schedule, when done, retries")
+                    } else {
+                        Button { store.resumeAll(); store.startScheduledNow() } label: {
+                            Label("Resume All", systemImage: "play.fill")
+                        }
+                        .help("Resume all paused downloads")
+                        Button { store.pauseAll() } label: {
+                            Label("Pause All", systemImage: "pause.fill")
+                        }
+                        .help("Pause all downloads")
                     }
-                    .help("Resume all paused downloads")
-                    Button { store.pauseAll() } label: {
-                        Label("Pause All", systemImage: "pause.fill")
-                    }
-                    .help("Pause all downloads")
                     Button { store.clearCompleted() } label: {
                         Label("Clear Finished", systemImage: "checkmark.circle.badge.xmark")
                     }
@@ -115,10 +171,21 @@ struct MainWindow: View {
         .sheet(item: $store.pendingAdd) { pending in
             AddDownloadSheet(pending: pending)
         }
+        .sheet(isPresented: Binding(get: { queues.editingQueueID != nil }, set: { if !$0 { queues.editingQueueID = nil } })) {
+            if let id = queues.editingQueueID, let q = queues.queue(id) {
+                QueueEditor(queue: q) { queues.editingQueueID = nil }
+            } else {
+                Color.clear.frame(width: 1, height: 1).onAppear { queues.editingQueueID = nil }
+            }
+        }
     }
 
     private var subtitle: String {
         let active = store.items.filter { $0.status == .downloading }.count
+        if let id = filter.queueID, let q = queues.queue(id) {
+            let schedule = QueueScheduler.summary(q.schedule)
+            return active > 0 ? "\(active) downloading · \(Format.speed(store.totalSpeed))" : schedule
+        }
         return active > 0 ? "\(active) downloading · \(Format.speed(store.totalSpeed))" : ""
     }
 
@@ -127,6 +194,60 @@ struct MainWindow: View {
         return Label(f.title, systemImage: f.symbol)
             .badge(count)
             .tag(f)
+    }
+}
+
+/// A queue in the sidebar: shows whether it's running or scheduled; right-click to start, stop, edit or delete it.
+struct QueueSidebarRow: View {
+    let queue: DownloadQueue
+    let count: Int
+    @EnvironmentObject var store: DownloadStore
+
+    var body: some View {
+        let running = store.isQueueRunning(queue.id)
+        Label(queue.name, systemImage: running ? "play.circle" : queue.schedule.enabled ? "clock" : "list.bullet")
+            .badge(count)
+            .help(QueueScheduler.summary(queue.schedule))
+            .contextMenu {
+                if running {
+                    Button("Stop Queue") { store.stopQueue(queue.id) }
+                } else {
+                    Button("Start Queue") { store.startQueue(queue.id) }
+                }
+                Button("Queue Settings…") { QueueStore.shared.editingQueueID = queue.id }
+                if !queue.isMain {
+                    Divider()
+                    Button("Move Up") { QueueStore.shared.move(queue.id, by: -1) }
+                    Button("Move Down") { QueueStore.shared.move(queue.id, by: 1) }
+                    Divider()
+                    Button("Delete Queue") { store.deleteQueue(queue.id) }
+                }
+            }
+    }
+}
+
+/// Bottom bar: how many downloads are shown and selected, the quota wait, the total speed.
+struct StatusBar: View {
+    let shown: Int
+    let selected: Int
+    @EnvironmentObject var store: DownloadStore
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Text("\(shown) download\(shown == 1 ? "" : "s")" + (selected > 0 ? " · \(selected) selected" : ""))
+            Spacer()
+            if let until = store.quotaUntil {
+                Label(DownloadStore.quotaNote(until), systemImage: "hourglass").foregroundStyle(.orange)
+            }
+            if store.totalSpeed > 0 { Text(Format.speed(store.totalSpeed)).monospacedDigit() }
+        }
+        .font(.caption)
+        .foregroundStyle(.secondary)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 5)
+        .frame(maxWidth: .infinity)
+        .background(.bar)
+        .overlay(alignment: .top) { Divider() }
     }
 }
 
@@ -182,30 +303,75 @@ struct ClipboardBanner: View {
     }
 }
 
-struct RowMenu: View {
-    let item: DownloadItem
+/// Right-click menu for the list: acts on every selected download (or the one clicked).
+struct SelectionMenu: View {
+    let ids: Set<UUID>
+    /// The list shows one queue in start order (so "Start Earlier/Later" make sense).
+    let inQueue: Bool
     @EnvironmentObject var store: DownloadStore
+    @ObservedObject private var queues = QueueStore.shared
+
+    private var chosen: [DownloadItem] { store.items.filter { ids.contains($0.id) } }
 
     var body: some View {
-        if item.status == .completed {
-            Button("Open") { store.open(item) }
+        let items = chosen
+        let single = items.count == 1 ? items.first : nil
+        if let item = single {
+            if item.status == .completed { Button("Open") { store.open(item) } }
+            Button("Show in Finder") { store.reveal(item) }
+            Divider()
         }
-        Button("Show in Finder") { store.reveal(item) }
+        if items.contains(where: { $0.status.isActive || $0.status == .queued || $0.status == .scheduled || $0.waitingToRetry }) {
+            Button("Pause") { store.pause(ids) }
+        }
+        if items.contains(where: { [.paused, .failed, .scheduled].contains($0.status) }) {
+            Button(items.allSatisfy { $0.status == .failed } ? "Retry" : "Resume") { store.resume(ids) }
+        }
+        if !items.isEmpty {
+            Button("Redownload") { store.redownload(ids) }
+        }
+        Menu("Move to Queue") {
+            ForEach(queues.queues) { q in
+                Button {
+                    store.moveToQueue(ids, queueID: q.id)
+                } label: {
+                    if items.allSatisfy({ $0.queueKey == q.id }) { Label(q.name, systemImage: "checkmark") } else { Text(q.name) }
+                }
+            }
+            Divider()
+            Button("New Queue…") {
+                let q = queues.add(name: "New queue")
+                store.moveToQueue(ids, queueID: q.id)
+                queues.editingQueueID = q.id
+            }
+        }
+        if inQueue, let item = single, item.status != .completed {
+            Button("Start Earlier") { store.moveInQueue(item.id, up: true) }
+            Button("Start Later") { store.moveInQueue(item.id, up: false) }
+        }
+        let files = items.filter { $0.kind == .file }
+        if !files.isEmpty {
+            Divider()
+            if files.allSatisfy(\.keepsInSync) {
+                Button("Stop Keeping Up to Date") { store.setSync(ids, enabled: false) }
+            } else {
+                Button("Keep Up to Date") { store.setSync(ids, enabled: true) }
+            }
+            if files.contains(where: SyncChecker.isEligible) {
+                Button("Check for New Version Now") { SyncChecker.shared.checkNow(ids) }
+            }
+        }
         Divider()
-        if item.status.isActive || item.status == .queued || item.status == .scheduled {
-            Button("Pause") { store.pause(item.id) }
-        }
-        if item.status == .paused || item.status == .failed || item.status == .scheduled {
-            Button(item.status == .failed ? "Retry" : "Resume") { store.resume(item.id) }
-        }
-        Button("Copy Link") {
+        Button(items.count > 1 ? "Copy Links" : "Copy Link") {
             NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(item.url.absoluteString, forType: .string)
+            NSPasteboard.general.setString(items.map(\.url.absoluteString).joined(separator: "\n"), forType: .string)
         }
         Divider()
-        Button("Remove from List") { store.remove(item.id) }
-        if item.status == .completed {
-            Button("Move File to Trash", role: .destructive) { store.remove(item.id, deleteFile: true) }
+        Button("Remove from List") { store.remove(ids) }
+        if items.contains(where: { $0.status == .completed }) {
+            Button(items.count > 1 ? "Move Files to Trash" : "Move File to Trash", role: .destructive) {
+                store.remove(Set(items.filter { $0.status == .completed }.map(\.id)), deleteFile: true)
+            }
         }
     }
 }

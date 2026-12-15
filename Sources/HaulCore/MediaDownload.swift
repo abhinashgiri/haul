@@ -37,6 +37,8 @@ public final class MediaDownload: @unchecked Sendable {
     public var limiters: [SpeedLimiter] = []
     /// Caps connections per server across downloads. nil = no cap.
     public var connectionGate: ConnectionGate?
+    /// Proxy, logins and user agent for the stream downloads and yt-dlp.
+    public var network: NetworkConfig = .current
     public var onProgress: (@Sendable (Progress) -> Void)?
 
     private let lock = NSLock()
@@ -59,9 +61,10 @@ public final class MediaDownload: @unchecked Sendable {
     // MARK: - Looking up a page
 
     /// Asks yt-dlp what is on a page. Throws if the page has no video yt-dlp understands.
-    public static func fetchInfo(url: URL, cookiesFromBrowser: String? = nil) async throws -> MediaInfo {
+    public static func fetchInfo(url: URL, cookiesFromBrowser: String? = nil,
+                                 network: NetworkConfig = .current) async throws -> MediaInfo {
         let ytdlp = try Tools.require("yt-dlp")
-        var args = Tools.ytdlpBaseArguments + ["--dump-json", "--no-playlist", "--no-warnings", "--no-progress"]
+        var args = Tools.ytdlpArguments(network: network) + ["--dump-json", "--no-playlist", "--no-warnings", "--no-progress"]
         if let browser = cookiesFromBrowser { args += ["--cookies-from-browser", browser] }
         args.append(url.absoluteString)
         let result = try await ChildProcess(ytdlp, args).run()
@@ -76,9 +79,9 @@ public final class MediaDownload: @unchecked Sendable {
     }
 
     /// Lists the videos in a playlist or channel without looking each one up.
-    public static func fetchPlaylist(url: URL) async throws -> (title: String, entries: [(id: String, title: String, url: String)]) {
+    public static func fetchPlaylist(url: URL, network: NetworkConfig = .current) async throws -> (title: String, entries: [(id: String, title: String, url: String)]) {
         let ytdlp = try Tools.require("yt-dlp")
-        let result = try await ChildProcess(ytdlp, Tools.ytdlpBaseArguments + ["--flat-playlist", "--dump-single-json", "--no-warnings", url.absoluteString]).run()
+        let result = try await ChildProcess(ytdlp, Tools.ytdlpArguments(network: network) + ["--flat-playlist", "--dump-single-json", "--no-warnings", url.absoluteString]).run()
         guard result.status == 0,
               let json = try? JSONSerialization.jsonObject(with: result.stdout) as? [String: Any] else {
             throw HaulError.tool(cleanError(result.stderr) ?? "Could not read the playlist.")
@@ -156,6 +159,7 @@ public final class MediaDownload: @unchecked Sendable {
                 options.adaptive = adaptive
                 options.limiters = limiters
                 options.connectionGate = connectionGate
+                options.network = network
                 let engine = SegmentedDownload(
                     url: link, destination: work.appendingPathComponent("stream\(index).\(format.ext)"), options: options)
                 engine.onProgress = { [weak self] p in self?.update(stream: index, progress: p) }
@@ -246,7 +250,7 @@ public final class MediaDownload: @unchecked Sendable {
         // limit it downloads one fragment at a time to keep the total within the limit.
         let limit = limiters.map(\.bytesPerSecond).filter { $0 > 0 }.min()
         let parallel = limit == nil ? max(1, connections) : 1
-        var args = Tools.ytdlpBaseArguments + ["--no-playlist", "--no-warnings", "--newline", "--no-mtime",
+        var args = Tools.ytdlpArguments(network: network) + ["--no-playlist", "--no-warnings", "--newline", "--no-mtime",
                     "-N", String(parallel),
                     "-P", work.path, "-o", "output.%(ext)s",
                     "--progress-template",

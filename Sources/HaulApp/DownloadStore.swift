@@ -17,10 +17,13 @@ struct PendingAdd: Identifiable {
 final class DownloadStore: ObservableObject {
     static let shared = DownloadStore()
 
+    /// Newest first. A queue's start order is the reverse (oldest first); see `queueOrder`.
     @Published private(set) var items: [DownloadItem] = []
     @Published private(set) var totalSpeed: Double = 0
     @Published var pendingAdd: PendingAdd?
     @Published var clipboardSuggestion: URL?
+    /// While the download quota holds: when downloads start again (nil = no quota wait).
+    @Published private(set) var quotaUntil: Date?
 
     private enum Job {
         case file(SegmentedDownload)
@@ -31,16 +34,23 @@ final class DownloadStore: ObservableObject {
     private var tasks: [UUID: Task<Void, Never>] = [:]
     private var saveWork: DispatchWorkItem?
     private var sleepActivity: NSObjectProtocol?
-    private var hadWorkSinceIdle = false
-    private var scheduleTimer: Timer?
-    private var lastScheduleRun: Date?
+    private var housekeeping: Timer?
     /// Shared by every running download: Settings › Total speed limit.
     private let totalLimiter = SpeedLimiter()
     /// Each running download's own limit (shared by a video's video and audio streams).
     private var itemLimiters: [UUID: SpeedLimiter] = [:]
     private var defaultsObserver: NSObjectProtocol?
+    /// Queues that finished something since they were last idle: their "when done" runs when they run empty.
+    private var queueCompleted = Set<String>()
+    // Download quota: bytes counted in the current window, and what each running download had reported.
+    private var quotaWindowStart: Date?
+    private var quotaBytes: Int64 = 0
+    private var lastReceived: [UUID: Int64] = [:]
 
+    private var queues: QueueStore { .shared }
     private var storeURL: URL { Tools.supportDirectory.appendingPathComponent("downloads.json") }
+    /// Suffix of the file a new version downloads to while the old file stays usable.
+    static let updateSuffix = ".haul-update"
 
     private init() {
         load()
@@ -50,72 +60,117 @@ final class DownloadStore: ObservableObject {
             forName: UserDefaults.didChangeNotification, object: nil, queue: .main) { _ in
             Task { @MainActor in DownloadStore.shared.applyLimitSettings() }
         }
-        scheduleTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { _ in
-            Task { @MainActor in DownloadStore.shared.checkSchedule() }
+        // Automatic retries and the end of a quota wait.
+        let timer = Timer(timeInterval: 1, repeats: true) { _ in
+            Task { @MainActor in DownloadStore.shared.tick() }
         }
+        RunLoop.main.add(timer, forMode: .common)
+        housekeeping = timer
         pump()
     }
 
     // MARK: - Adding
 
+    /// Adds a file download. When a file with that name already exists in the folder, `ifExists` (or Settings ›
+    /// "When a file already exists", which may ask) decides: a free name "file (2).ext", replace it once the new one
+    /// is complete, or skip. Returns the new item's id, or nil when skipped.
+    @discardableResult
     func addFile(url: URL, name: String, folder: URL, headers: [String: String] = [:], start: Bool = true,
-                 connections: Int? = nil, speedLimitKB: Int? = nil) {
-        var item = DownloadItem(kind: .file, url: url, title: name, folder: folder,
-                                fileName: uniqueName(name, in: folder), status: start ? .queued : .scheduled,
-                                headers: headers)
+                 connections: Int? = nil, speedLimitKB: Int? = nil, queueID: String? = nil,
+                 keepInSync: Bool = false, ifExists: FileExistsChoice? = nil) -> UUID? {
+        var fileName = name
+        var replace: ReplaceMode?
+        let dir = effectiveFolder(folder, forName: name)
+        let onDisk = FileManager.default.fileExists(atPath: dir.appendingPathComponent(name).path)
+        if onDisk, !nameTakenInList(name, folder: folder) {
+            switch ifExists ?? FileExistsPrompt.choice(for: name, in: dir) {
+            case .skip: return nil
+            case .overwrite: replace = .overwrite
+            case .rename: fileName = uniqueName(name, in: folder)
+            }
+        } else {
+            fileName = uniqueName(name, in: folder)
+        }
+        var item = DownloadItem(kind: .file, url: url, title: fileName, folder: folder,
+                                fileName: fileName, status: start ? .queued : .scheduled, headers: headers)
         item.connectionLimit = connections
         item.speedLimitKB = speedLimitKB
+        item.queueID = validQueue(queueID)
+        item.replace = replace
+        if keepInSync { item.sync = SyncInfo() }
         items.insert(item, at: 0)
         changed()
         pump()
+        return item.id
     }
 
+    @discardableResult
     func addMedia(url: URL, title: String, option: QualityOption?, qualityID: String, folder: URL,
                   thumbnail: URL?, headers: [String: String] = [:], start: Bool = true,
-                  connections: Int? = nil, speedLimitKB: Int? = nil) {
+                  connections: Int? = nil, speedLimitKB: Int? = nil, queueID: String? = nil) -> UUID {
         var item = DownloadItem(kind: .media, url: url, title: title, folder: folder, status: start ? .queued : .scheduled,
                                 headers: headers, qualityID: qualityID, qualityLabel: option?.label, thumbnail: thumbnail)
         item.connectionLimit = connections
         item.speedLimitKB = speedLimitKB
+        item.queueID = validQueue(queueID)
         item.total = option?.estimatedSize
         items.insert(item, at: 0)
         changed()
         pump()
+        return item.id
     }
 
-    /// Avoid two downloads writing to the same file name in the same folder.
+    private func validQueue(_ id: String?) -> String? {
+        guard let id, id != DownloadQueue.mainID, queues.queue(id) != nil else { return nil }
+        return id
+    }
+
+    /// The folder a file actually goes to (Settings › Sort into folders by type).
+    private func effectiveFolder(_ folder: URL, forName name: String) -> URL {
+        guard Prefs.d.bool(forKey: Prefs.sortIntoFolders) else { return folder }
+        return folder.appendingPathComponent(FileCategory.forFile(named: name).title, isDirectory: true)
+    }
+
+    private func nameTakenInList(_ name: String, folder: URL) -> Bool {
+        items.contains { $0.folder == folder && $0.status != .completed && $0.fileName == name }
+    }
+
+    /// A name no unfinished download in the list and no file in the folder has: "file (2).ext", "file (3).ext"…
     private func uniqueName(_ name: String, in folder: URL) -> String {
-        let taken = Set(items.filter { $0.folder == folder && !($0.status == .completed) }.compactMap(\.fileName))
-        var candidate = name
-        var n = 1
+        let taken = Set(items.filter { $0.folder == folder && $0.status != .completed }.compactMap(\.fileName))
+        let dir = effectiveFolder(folder, forName: name)
         let base = (name as NSString).deletingPathExtension
         let ext = (name as NSString).pathExtension
-        while taken.contains(candidate) || FileManager.default.fileExists(atPath: folder.appendingPathComponent(candidate).path) {
+        var candidate = name
+        var n = 2
+        while taken.contains(candidate) || FileManager.default.fileExists(atPath: dir.appendingPathComponent(candidate).path) {
             candidate = ext.isEmpty ? "\(base) (\(n))" : "\(base) (\(n)).\(ext)"
             n += 1
         }
         return candidate
     }
 
-    // MARK: - Controls
+    // MARK: - Controls (one item)
 
     func pause(_ id: UUID) {
-        guard let index = indexOf(id),
-              items[index].status.isActive || items[index].status == .queued || items[index].status == .scheduled else { return }
-        switch jobs[id] {
-        case .file(let engine): engine.pause()
-        case .media(let job):
-            if let job { job.pause() } else { tasks[id]?.cancel() }
-        case nil: break
-        }
-        items[index].status = .paused
+        guard let index = indexOf(id) else { return }
+        let status = items[index].status
+        if status.isActive || status == .queued || status == .scheduled {
+            halt(id)
+            items[index].status = .paused
+        } else if items[index].waitingToRetry {
+            items[index].status = .paused   // stops the automatic tries
+        } else { return }
+        resetRetries(index)
         changed()
+        pump()
     }
 
     func resume(_ id: UUID) {
         guard let index = indexOf(id), [.paused, .failed, .scheduled].contains(items[index].status) else { return }
         items[index].status = .queued
         items[index].error = nil
+        resetRetries(index)
         changed()
         pump()
     }
@@ -127,12 +182,7 @@ final class DownloadStore: ObservableObject {
         case .file(let engine): engine.cancel()
         case .media(let job): job?.pause(); tasks[id]?.cancel()
         case nil:
-            if item.kind == .file, item.status != .completed, let name = item.fileName {
-                // Remove partial data of a paused download.
-                let dest = item.folder.appendingPathComponent(name)
-                try? FileManager.default.removeItem(at: dest.appendingPathExtension("haul"))
-                try? FileManager.default.removeItem(at: dest.appendingPathExtension("haul-state"))
-            }
+            if item.kind == .file, item.status != .completed || item.replace != nil { deletePartialFiles(of: item) }
         }
         if deleteFile, let saved = item.savedPath {
             try? FileManager.default.trashItem(at: saved, resultingItemURL: nil)
@@ -140,15 +190,60 @@ final class DownloadStore: ObservableObject {
         jobs[id] = nil
         tasks[id] = nil
         itemLimiters[id] = nil
+        lastReceived[id] = nil
         items.remove(at: index)
         changed()
         pump()
     }
 
-    func pauseAll() { items.filter { $0.status.isActive || $0.status == .queued }.forEach { pause($0.id) } }
+    /// "Redownload": downloads the file again from the start. A finished file stays until the new copy is complete
+    /// and is then replaced in one step; an unfinished one starts over (its partial data is dropped).
+    func redownload(_ id: UUID) {
+        guard let i = indexOf(id) else { return }
+        let hadFile = items[i].status == .completed || items[i].replace != nil
+        if jobs[id] != nil {
+            items[i].status = .queued   // so the stopped job doesn't count as paused; it restarts when it has ended
+            switch jobs[id] {
+            case .file(let engine): engine.cancel()
+            case .media(let job): job?.pause(); tasks[id]?.cancel()
+            case nil: break
+            }
+        } else if items[i].kind == .file, items[i].status != .completed || items[i].replace != nil {
+            deletePartialFiles(of: items[i])
+        }
+        if hadFile {
+            if let saved = items[i].savedPath, FileManager.default.fileExists(atPath: saved.path) {
+                items[i].replace = .overwrite
+                if items[i].kind == .file { items[i].fileName = saved.lastPathComponent }
+            } else {
+                items[i].replace = nil
+                items[i].savedPath = nil
+            }
+        }
+        items[i].status = .queued
+        items[i].error = nil
+        items[i].received = 0
+        items[i].segments = []
+        items[i].completed = nil
+        resetRetries(i)
+        changed()
+        pump()
+    }
+
+    // MARK: - Controls (several items, for the list's selection)
+
+    func pause(_ ids: Set<UUID>) { ordered(ids).forEach { pause($0) } }
+    func resume(_ ids: Set<UUID>) { ordered(ids).forEach { resume($0) } }
+    func redownload(_ ids: Set<UUID>) { ordered(ids).forEach { redownload($0) } }
+    func remove(_ ids: Set<UUID>, deleteFile: Bool = false) { ids.forEach { remove($0, deleteFile: deleteFile) } }
+
+    /// Ids in queue start order, so resuming several keeps their order.
+    private func ordered(_ ids: Set<UUID>) -> [UUID] { items.reversed().map(\.id).filter { ids.contains($0) } }
+
+    func pauseAll() { items.filter { $0.status.isActive || $0.status == .queued || $0.waitingToRetry }.forEach { pause($0.id) } }
     func resumeAll() { items.filter { [.paused, .failed].contains($0.status) }.forEach { resume($0.id) } }
     func clearCompleted() {
-        items.removeAll { $0.status == .completed }
+        items.removeAll { $0.status == .completed && $0.replace == nil }
         changed()
     }
 
@@ -157,6 +252,118 @@ final class DownloadStore: ObservableObject {
         changed()
         pump()
     }
+
+    // MARK: - Queues
+
+    /// A queue's downloads in start order (first to start on top).
+    func queueOrder(_ queueID: String) -> [DownloadItem] { items.reversed().filter { $0.queueKey == queueID } }
+
+    /// True while the queue has something running or waiting to start.
+    func isQueueRunning(_ queueID: String) -> Bool {
+        items.contains { $0.queueKey == queueID && (jobs[$0.id] != nil || $0.status == .queued || $0.waitingToRetry) }
+    }
+
+    func moveToQueue(_ ids: Set<UUID>, queueID: String) {
+        let target = validQueue(queueID)
+        for i in items.indices where ids.contains(items[i].id) { items[i].queueID = target }
+        changed()
+        pump()
+    }
+
+    /// Moves a download one place earlier (`up`) or later in its queue's start order.
+    func moveInQueue(_ id: UUID, up: Bool) {
+        guard let i = indexOf(id) else { return }
+        let q = items[i].queueKey
+        // Start order is the reverse of `items`: earlier = a higher index.
+        let others = up ? Array(items.indices.filter { $0 > i }) : Array(items.indices.filter { $0 < i }.reversed())
+        guard let j = others.first(where: { items[$0].queueKey == q && items[$0].status != .completed }) else { return }
+        items.swapAt(i, j)
+        changed()
+    }
+
+    /// "Start queue": its waiting, paused and failed downloads become queued (like IDM).
+    func startQueue(_ queueID: String) {
+        for i in items.indices where items[i].queueKey == queueID && [.scheduled, .paused, .failed].contains(items[i].status) {
+            items[i].status = .queued
+            items[i].error = nil
+            resetRetries(i)
+        }
+        changed()
+        pump()
+    }
+
+    /// "Stop queue": its running and queued downloads wait (Scheduled) until it starts again. No automatic tries,
+    /// and its "when done" doesn't run.
+    func stopQueue(_ queueID: String) {
+        for i in items.indices where items[i].queueKey == queueID {
+            if items[i].status.isActive || items[i].status == .queued {
+                halt(items[i].id)
+                items[i].status = .scheduled
+                items[i].phaseNote = nil
+            }
+            if items[i].retryAt != nil { items[i].retryAt = nil }
+        }
+        queueCompleted.remove(queueID)
+        changed()
+        pump()
+    }
+
+    /// Deletes a user queue; its downloads move to the main queue.
+    func deleteQueue(_ queueID: String) {
+        guard queueID != DownloadQueue.mainID else { return }
+        for i in items.indices where items[i].queueID == queueID { items[i].queueID = nil }
+        queues.remove(queueID)
+        queueCompleted.remove(queueID)
+        changed()
+        pump()
+    }
+
+    // MARK: - Keep up to date (synchronization)
+
+    /// Turns "Keep this file up to date" on or off (files only). What earlier checks found is kept.
+    func setSync(_ ids: Set<UUID>, enabled: Bool, intervalMinutes: Int? = nil) {
+        for i in items.indices where ids.contains(items[i].id) && items[i].kind == .file {
+            if enabled {
+                var s = items[i].sync ?? SyncInfo()
+                s.enabled = true
+                if let intervalMinutes { s.intervalMinutes = intervalMinutes > 0 ? intervalMinutes : nil }
+                items[i].sync = s
+            } else {
+                items[i].sync = nil
+            }
+        }
+        changed()
+    }
+
+    /// Records a synchronization check. When the file changed, the new version is queued: it downloads like any
+    /// other (queue limits apply) and replaces the file in one step when complete.
+    func applySyncCheck(_ id: UUID, verdict: SyncCheckVerdict, result: String, remote: RemoteInfo?) {
+        guard let i = indexOf(id), var sync = items[i].sync, sync.enabled,
+              items[i].status == .completed, items[i].replace == nil else { return }
+        sync.lastChecked = Date()
+        sync.lastResult = result
+        sync.lastCheckFailed = verdict == .failed || verdict == .unknown
+        items[i].sync = sync
+        if let remote, verdict == .unchanged {
+            // First check of a file downloaded without validators: remember them now.
+            if items[i].etag == nil { items[i].etag = remote.etag }
+            if items[i].lastModified == nil { items[i].lastModified = remote.lastModified }
+        }
+        if verdict == .changed {
+            items[i].replace = .syncUpdate
+            if let saved = items[i].savedPath { items[i].fileName = saved.lastPathComponent }
+            items[i].status = .queued
+            items[i].received = 0
+            items[i].segments = []
+            items[i].error = nil
+            if let size = remote?.size { items[i].total = size }
+            resetRetries(i)
+        }
+        changed()
+        if verdict == .changed { pump() }
+    }
+
+    // MARK: - Finder
 
     func reveal(_ item: DownloadItem) {
         if let saved = item.savedPath, FileManager.default.fileExists(atPath: saved.path) {
@@ -172,45 +379,130 @@ final class DownloadStore: ObservableObject {
 
     /// Before quitting: stop everything so progress is saved and resumes next launch.
     func prepareForQuit() {
-        for (id, job) in jobs {
-            switch job {
-            case .file(let engine): engine.pause()
-            case .media(let media): media?.pause()
-            }
+        for id in jobs.keys {
+            halt(id)
             if let index = indexOf(id) { items[index].status = .queued }
         }
         saveNow()
     }
 
-    // MARK: - Scheduling
+    // MARK: - Queue engine
 
-    private func pump() {
-        let limit = max(1, Prefs.d.integer(forKey: Prefs.maxSimultaneous))
-        var slots = limit - jobs.count
-        for item in items.reversed() where slots > 0 && item.status == .queued && jobs[item.id] == nil {
-            if serverIsFull(for: item) { continue }   // waits until a download from that server ends
-            start(item.id)
-            slots -= 1
-        }
-        updateSleepPrevention()
-        if jobs.isEmpty {
-            if hadWorkSinceIdle, !items.contains(where: { $0.status == .queued }) {
-                hadWorkSinceIdle = false
-                if Prefs.d.string(forKey: Prefs.whenDone) == "sleep" { sleepMac() }
+    /// Starts as many queued downloads as "files at a time", per-queue limits and the per-server cap allow.
+    /// `afterCompletion`: called because a download finished or failed for good (a queue's "when done" may run).
+    private func pump(afterCompletion: Bool = false) {
+        if quotaHolds() {
+            let note = Self.quotaNote(quotaUntil ?? Date())
+            for i in items.indices where items[i].status == .queued && jobs[items[i].id] == nil && items[i].phaseNote != note {
+                items[i].phaseNote = note
             }
         } else {
-            hadWorkSinceIdle = true
+            let running = items.filter { jobs[$0.id] != nil }
+                .map { QueueSlots.Running(queueID: $0.queueKey, host: $0.kind == .file ? $0.host : nil) }
+            let candidates = items.reversed().filter { $0.status == .queued && jobs[$0.id] == nil }
+                .map { QueueSlots.Candidate(id: $0.id, queueID: $0.queueKey, host: $0.kind == .file ? $0.host : nil) }
+            let picked = QueueSlots.pick(
+                candidates: candidates, running: running,
+                globalLimit: Prefs.d.integer(forKey: Prefs.maxSimultaneous),
+                queueLimit: { [queues] in queues.queue($0)?.maxSimultaneous ?? 0 },
+                perServerCap: ConnectionGate.shared.maxPerHost,
+                connectionsInUse: { ConnectionGate.shared.inUse(host: $0) })
+            picked.forEach(start)
+        }
+        updateSleepPrevention()
+        checkQueuesDone(afterCompletion)
+    }
+
+    /// A queue that finished something and now has nothing running, waiting or about to be retried is done: run its
+    /// "when done". A queue that went idle because the user paused or stopped its downloads only forgets.
+    private func checkQueuesDone(_ afterCompletion: Bool) {
+        for queueID in queueCompleted where !isQueueRunning(queueID) {
+            queueCompleted.remove(queueID)
+            guard afterCompletion, let q = queues.queue(queueID), q.whenDone != .nothing else { continue }
+            SystemActions.whenDone(q.whenDone, queueName: q.name)
         }
     }
 
-    /// Settings › Max connections per server: don't start another download from a server whose
-    /// connections are all in use (every download needs at least one).
-    private func serverIsFull(for item: DownloadItem) -> Bool {
-        let cap = ConnectionGate.shared.maxPerHost
-        guard cap > 0, item.kind == .file, let host = item.url.host?.lowercased() else { return false }
-        let running = items.filter { jobs[$0.id] != nil && $0.kind == .file && $0.url.host?.lowercased() == host }.count
-        return max(running, ConnectionGate.shared.inUse(host: host)) >= cap
+    /// Stops a download's engine (keeps its partial data). The caller sets the status it should end in.
+    private func halt(_ id: UUID) {
+        switch jobs[id] {
+        case .file(let engine): engine.pause()
+        case .media(let job):
+            if let job { job.pause() } else { tasks[id]?.cancel() }
+        case nil: break
+        }
     }
+
+    private func resetRetries(_ index: Int) {
+        items[index].retryCount = nil
+        items[index].retryAt = nil
+    }
+
+    /// Once a second: failed downloads whose retry time has come go back in the queue; the quota wait ends.
+    private func tick() {
+        let now = Date()
+        var any = false
+        for i in items.indices where items[i].waitingToRetry && (items[i].retryAt ?? now) <= now {
+            items[i].retryAt = nil   // retryCount stays, so the next failure counts on (3/5…)
+            items[i].status = .queued
+            items[i].error = nil
+            any = true
+        }
+        if let until = quotaUntil, now >= until || !Prefs.d.bool(forKey: Prefs.quotaEnabled) {
+            liftQuota()
+            any = true
+        }
+        if any {
+            changed()
+            pump()
+        }
+    }
+
+    // MARK: - Download quota
+
+    static func quotaNote(_ until: Date) -> String {
+        "Quota reached, resumes at \(until.formatted(date: .omitted, time: .shortened))"
+    }
+
+    private func quotaHolds() -> Bool {
+        guard let until = quotaUntil else { return false }
+        if !Prefs.d.bool(forKey: Prefs.quotaEnabled) || Date() >= until { liftQuota(); return false }
+        return true
+    }
+
+    private func liftQuota() {
+        guard quotaUntil != nil else { return }
+        quotaUntil = nil
+        quotaWindowStart = nil
+        quotaBytes = 0
+        for i in items.indices where items[i].status == .queued && items[i].phaseNote != nil { items[i].phaseNote = nil }
+    }
+
+    /// Counts what arrived since the last report; reaching the quota stops every download until the window ends.
+    private func countForQuota(_ id: UUID, received: Int64) {
+        let previous = lastReceived[id] ?? received
+        lastReceived[id] = received
+        let delta = received - previous
+        guard Prefs.d.bool(forKey: Prefs.quotaEnabled), delta > 0 else { return }
+        let now = Date()
+        let window = TimeInterval(max(1, Prefs.d.integer(forKey: Prefs.quotaMinutes)) * 60)
+        if quotaUntil == nil, quotaWindowStart.map({ now.timeIntervalSince($0) >= window }) ?? true {
+            quotaWindowStart = now
+            quotaBytes = 0
+        }
+        quotaBytes += delta
+        let limit = Int64(max(1, Prefs.d.integer(forKey: Prefs.quotaMB))) * 1_000_000
+        guard quotaUntil == nil, quotaBytes >= limit else { return }
+        let until = (quotaWindowStart ?? now).addingTimeInterval(window)
+        quotaUntil = until
+        for runningID in jobs.keys {
+            halt(runningID)
+            if let i = indexOf(runningID) { items[i].status = .queued }   // starts again by itself
+        }
+        changed()
+    }
+
+    // MARK: - Settings
 
     /// Applies the speed and connection settings, including to downloads already running.
     private func applyLimitSettings() {
@@ -224,30 +516,12 @@ final class DownloadStore: ObservableObject {
         if capChanged { pump() }
     }
 
+    /// Queue limits changed (queue editor): may start more downloads.
+    func queuesChanged() { pump() }
+
     /// Bytes per second for one download: its own setting from the Add dialog, else Settings. 0 = none.
     private func speedLimit(for item: DownloadItem) -> Int64 {
         Int64(max(0, item.speedLimitKB ?? Prefs.d.integer(forKey: Prefs.speedLimitKB))) * 1000
-    }
-
-    private func checkSchedule() {
-        guard Prefs.d.bool(forKey: Prefs.scheduleEnabled) else { return }
-        let seconds = Prefs.d.integer(forKey: Prefs.scheduleTime)
-        let cal = Calendar.current
-        let now = Date()
-        let startOfDay = cal.startOfDay(for: now)
-        let target = startOfDay.addingTimeInterval(TimeInterval(seconds))
-        // Fire once, within a few minutes after the chosen time.
-        guard now >= target, now.timeIntervalSince(target) < 300 else { return }
-        if let last = lastScheduleRun, cal.isDate(last, inSameDayAs: now) { return }
-        lastScheduleRun = now
-        startScheduledNow()
-    }
-
-    private func sleepMac() {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/pmset")
-        p.arguments = ["sleepnow"]
-        try? p.run()
     }
 
     private func updateSleepPrevention() {
@@ -262,10 +536,34 @@ final class DownloadStore: ObservableObject {
 
     // MARK: - Running a download
 
+    /// Where a file download is (or will be) saved for good.
+    private func targetURL(of item: DownloadItem) -> URL? {
+        if let saved = item.savedPath { return saved }
+        guard let name = item.fileName else { return nil }
+        return folderFor(item).appendingPathComponent(name)
+    }
+
+    /// Where the engine writes: the target, or "<target>.haul-update" while a new version replaces an existing file.
+    private func engineDestination(of item: DownloadItem) -> URL? {
+        guard let target = targetURL(of: item) else { return nil }
+        guard item.replace != nil else { return target }
+        return target.deletingLastPathComponent().appendingPathComponent(target.lastPathComponent + Self.updateSuffix)
+    }
+
+    private func deletePartialFiles(of item: DownloadItem) {
+        guard let dest = engineDestination(of: item) else { return }
+        let fm = FileManager.default
+        try? fm.removeItem(at: dest.appendingPathExtension("haul"))
+        try? fm.removeItem(at: dest.appendingPathExtension("haul-state"))
+        if item.replace != nil, !fm.fileExists(atPath: dest.appendingPathExtension("haul").path) { try? fm.removeItem(at: dest) }
+    }
+
     private func start(_ id: UUID) {
         guard let index = indexOf(id) else { return }
         let item = items[index]
         items[index].error = nil
+        items[index].phaseNote = nil
+        lastReceived[id] = item.received
         let folder = folderFor(item)
         let connections = max(1, item.connectionLimit ?? Prefs.d.integer(forKey: Prefs.connections))
         let adaptive = Prefs.d.bool(forKey: Prefs.adaptiveConnections)
@@ -274,7 +572,17 @@ final class DownloadStore: ObservableObject {
 
         switch item.kind {
         case .file:
-            guard let name = item.fileName else { return }
+            guard let destination = engineDestination(of: item), let target = targetURL(of: item) else { return }
+            let replace = item.replace
+            if replace != nil {
+                // A finished update file from an earlier attempt whose replace failed may be stale: start fresh.
+                let fm = FileManager.default
+                if fm.fileExists(atPath: destination.path), !fm.fileExists(atPath: destination.appendingPathExtension("haul").path) {
+                    try? fm.removeItem(at: destination)
+                }
+                if replace == .syncUpdate { items[index].phaseNote = "Downloading the new version…" }
+            }
+            let keepBackup = replace == .syncUpdate && (item.sync?.keepBackup ?? Prefs.d.bool(forKey: Prefs.syncKeepBackup))
             var options = SegmentedDownload.Options()
             options.connections = connections
             options.adaptive = adaptive
@@ -282,7 +590,7 @@ final class DownloadStore: ObservableObject {
             options.limiters = [limiter, totalLimiter]
             options.connectionGate = .shared
             options.startConnections = HostMemory.connections(for: item.url)
-            let engine = SegmentedDownload(url: item.url, destination: folder.appendingPathComponent(name), options: options)
+            let engine = SegmentedDownload(url: item.url, destination: destination, options: options)
             engine.onProgress = { p in
                 Task { @MainActor in DownloadStore.shared.apply(p, to: id) }
             }
@@ -290,10 +598,11 @@ final class DownloadStore: ObservableObject {
             items[index].status = .downloading
             tasks[id] = Task { @MainActor in
                 do {
-                    let saved = try await engine.run()
+                    var saved = try await engine.run()
                     // Only the adaptive ramp learns anything about the server.
                     if adaptive { HostMemory.remember(engine.bestConnections, for: item.url) }
-                    self.finished(id, at: saved)
+                    if replace != nil { saved = try FileReplacer.replace(target, with: saved, keepBackup: keepBackup) }
+                    self.finished(id, at: saved, remote: engine.info)
                 } catch {
                     self.stopped(id, error: error)
                 }
@@ -303,6 +612,7 @@ final class DownloadStore: ObservableObject {
             jobs[id] = .media(nil)
             items[index].status = .fetching
             items[index].phaseNote = "Looking up the video…"
+            let oldFile = item.replace != nil ? item.savedPath : nil
             tasks[id] = Task { @MainActor in
                 do {
                     let info = try await MediaDownload.fetchInfo(url: item.url)
@@ -332,8 +642,13 @@ final class DownloadStore: ObservableObject {
                     self.items[i].status = .downloading
                     self.items[i].phaseNote = nil
                     if let thumb = info.thumbnail { self.items[i].thumbnail = URL(string: thumb) }
-                    let saved = try await job.run()
-                    self.finished(id, at: saved)
+                    var saved = try await job.run()
+                    // Redownload: the pipeline saved under a free name ("Title (1).mp4"); put it in place of the old file.
+                    if let old = oldFile, old != saved, old.pathExtension == saved.pathExtension,
+                       FileManager.default.fileExists(atPath: old.path) {
+                        saved = try FileReplacer.replace(old, with: saved, keepBackup: false)
+                    }
+                    self.finished(id, at: saved, remote: nil)
                 } catch is CancellationError {
                     self.stopped(id, error: HaulError.paused)
                 } catch {
@@ -358,6 +673,7 @@ final class DownloadStore: ObservableObject {
         items[i].connections = p.activeConnections
         items[i].segments = p.segments
         updateTotalSpeed()
+        countForQuota(id, received: p.received)
     }
 
     fileprivate func apply(_ p: MediaDownload.Progress, to id: UUID) {
@@ -370,6 +686,7 @@ final class DownloadStore: ObservableObject {
             items[i].eta = p.eta
             items[i].connections = p.connections
             items[i].phaseNote = nil
+            countForQuota(id, received: p.received)
         case .merging, .converting:
             items[i].status = .merging
             items[i].speed = 0
@@ -384,12 +701,17 @@ final class DownloadStore: ObservableObject {
         totalSpeed = items.filter { $0.status == .downloading }.reduce(0) { $0 + $1.speed }
     }
 
-    private func finished(_ id: UUID, at saved: URL) {
+    private func finished(_ id: UUID, at saved: URL, remote: RemoteInfo?) {
         jobs[id] = nil
         tasks[id] = nil
         itemLimiters[id] = nil
+        lastReceived[id] = nil
+        var afterCompletion = false
         if let i = indexOf(id) {
+            let replaced = items[i].replace
+            items[i].replace = nil
             items[i].status = .completed
+            items[i].error = nil
             items[i].savedPath = saved
             items[i].fileName = saved.lastPathComponent
             items[i].completed = Date()
@@ -397,40 +719,88 @@ final class DownloadStore: ObservableObject {
             items[i].eta = nil
             items[i].connections = 0
             items[i].phaseNote = nil
+            resetRetries(i)
+            if let remote {
+                items[i].etag = remote.etag
+                items[i].lastModified = remote.lastModified
+            }
             if let size = try? FileManager.default.attributesOfItem(atPath: saved.path)[.size] as? Int64 {
                 items[i].total = size
                 items[i].received = size
             }
             FileMarks.mark(saved, from: items[i].url, referrer: items[i].headers["Referer"])
-            notify(title: "Download complete", body: saved.lastPathComponent)
+            if replaced == .syncUpdate, var sync = items[i].sync {
+                sync.lastChanged = Date()
+                sync.lastResult = "Updated to the new version"
+                sync.lastCheckFailed = false
+                items[i].sync = sync
+                notify(title: "File updated", body: saved.lastPathComponent)
+            } else {
+                // Sync updates (often at night) don't count towards a queue's "when done".
+                queueCompleted.insert(items[i].queueKey)
+                afterCompletion = true
+                Feedback.completed(items[i])
+                if !Prefs.d.bool(forKey: Prefs.showCompleteDialog) {
+                    notify(title: "Download complete", body: saved.lastPathComponent)
+                }
+            }
+            Antivirus.scanIfEnabled(saved, itemID: id)
         }
         updateTotalSpeed()
         changed()
-        pump()
+        pump(afterCompletion: afterCompletion)
+    }
+
+    /// The antivirus check's verdict on a finished file (nil = fine).
+    func antivirusResult(_ id: UUID, problem: String?) {
+        guard let i = indexOf(id), items[i].status == .completed else { return }
+        items[i].error = problem
+        changed()
     }
 
     private func stopped(_ id: UUID, error: Error) {
         jobs[id] = nil
         tasks[id] = nil
         itemLimiters[id] = nil
+        lastReceived[id] = nil
+        var failedForGood = false
         if let i = indexOf(id) {
             items[i].speed = 0
             items[i].eta = nil
             items[i].connections = 0
             items[i].phaseNote = nil
-            if items[i].status == .paused || items[i].status == .queued
+            let status = items[i].status
+            if status == .paused || status == .queued || status == .scheduled
                 || (error as? HaulError) == .paused || (error as? HaulError) == .cancelled {
-                // Quitting sets queued so it resumes next launch; otherwise the user paused it.
-                if items[i].status != .queued { items[i].status = .paused }
+                // Quitting/quota set queued and "Stop queue" scheduled, so they start again; otherwise the user paused it.
+                if status != .queued && status != .scheduled { items[i].status = .paused }
             } else {
                 items[i].status = .failed
                 items[i].error = error.localizedDescription
-                notify(title: "Download failed", body: "\(items[i].displayName): \(error.localizedDescription)")
+                let queue = queues.queue(items[i].queueKey) ?? queues.main
+                let tries = items[i].retryCount ?? 0
+                if RetryPolicy.isRetryable(error), tries < queue.retryCount {
+                    // Tried again by itself after a while ("Retrying in 25 s (2/5)").
+                    items[i].retryCount = tries + 1
+                    items[i].retryAt = Date().addingTimeInterval(TimeInterval(max(1, queue.retryDelaySeconds)))
+                } else {
+                    items[i].retryAt = nil
+                    if items[i].replace == .syncUpdate, var sync = items[i].sync {
+                        sync.lastResult = "New version found, but downloading it failed: \(error.localizedDescription)"
+                        sync.lastCheckFailed = true
+                        items[i].sync = sync
+                    } else {
+                        queueCompleted.insert(items[i].queueKey)   // a queue that ends with failures is still done
+                        failedForGood = true
+                    }
+                    Feedback.failed()
+                    notify(title: "Download failed", body: "\(items[i].displayName): \(error.localizedDescription)")
+                }
             }
         }
         updateTotalSpeed()
         changed()
-        pump()
+        pump(afterCompletion: failedForGood)
     }
 
     private func notify(title: String, body: String) {
@@ -442,6 +812,8 @@ final class DownloadStore: ObservableObject {
     }
 
     private func indexOf(_ id: UUID) -> Int? { items.firstIndex { $0.id == id } }
+
+    func item(_ id: UUID) -> DownloadItem? { items.first { $0.id == id } }
 
     // MARK: - Saving
 
@@ -467,7 +839,41 @@ final class DownloadStore: ObservableObject {
         for i in loaded.indices where loaded[i].status.isActive {
             loaded[i].status = .queued   // was running when the app quit: carry on
         }
+        for i in loaded.indices {
+            // A queue deleted while Haul wasn't running (or a list from a newer Haul): back to the main queue.
+            if let q = loaded[i].queueID, QueueStore.shared.queue(q) == nil { loaded[i].queueID = nil }
+            // Waiting to retry when Haul quit: try again shortly.
+            if loaded[i].waitingToRetry, let at = loaded[i].retryAt, at < Date() { loaded[i].retryAt = Date().addingTimeInterval(5) }
+        }
         items = loaded
+    }
+}
+
+/// Puts a completed new version in place of the old file in one step (the old one optionally kept as
+/// "name (previous).ext"). If the old file is gone, the new one simply takes its name.
+enum FileReplacer {
+    static func replace(_ target: URL, with downloaded: URL, keepBackup: Bool) throws -> URL {
+        let fm = FileManager.default
+        guard downloaded.standardizedFileURL != target.standardizedFileURL else { return target }
+        do {
+            try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if fm.fileExists(atPath: target.path) {
+                if keepBackup {
+                    let base = target.deletingPathExtension().lastPathComponent
+                    let ext = target.pathExtension
+                    let backup = target.deletingLastPathComponent()
+                        .appendingPathComponent(ext.isEmpty ? "\(base) (previous)" : "\(base) (previous).\(ext)")
+                    try? fm.removeItem(at: backup)
+                    try fm.copyItem(at: target, to: backup)
+                }
+                _ = try fm.replaceItemAt(target, withItemAt: downloaded)
+            } else {
+                try fm.moveItem(at: downloaded, to: target)
+            }
+            return target
+        } catch {
+            throw HaulError.io("the new version is ready as “\(downloaded.lastPathComponent)”, but “\(target.lastPathComponent)” couldn't be replaced (\(error.localizedDescription)).")
+        }
     }
 }
 
