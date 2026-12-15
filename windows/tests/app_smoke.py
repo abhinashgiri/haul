@@ -121,5 +121,12 @@ finally:
         app.kill()
     server.kill()
 
+log = os.path.join(data, "errors.log")
+if os.path.exists(log):
+    print("---- errors.log ----")
+    with open(log, encoding="utf-8", errors="replace") as f:
+        print(f.read()[-6000:])
+    failures += 1
+    print("FAIL the app logged errors")
 print(f"{failures} failure(s)")
 sys.exit(1 if failures else 0)

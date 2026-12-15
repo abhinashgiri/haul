@@ -79,6 +79,19 @@ jobs:
       - name: Fetch helpers (pinned sha256) + our own ffmpeg builds
         run: python -I scripts/fetch-tools.py --built built x64 x86
 
+      - name: Haul app (WPF) starts and downloads, x64 and 32-bit
+        shell: pwsh
+        run: |
+          foreach ($rid in "win-x64", "win-x86") {
+            dotnet publish src/Haul.App -c Release -r $rid -o "app/$rid"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $env:DOTNET_ROOT = "C:\does-not-exist"
+            python -I tests/app_smoke.py "$PWD/app/$rid/Haul.exe" "$PWD/../Tests/rangeserver.py"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            Remove-Item Env:DOTNET_ROOT
+          }
+
+
       - name: Unit and engine tests
         env:
           HAUL_BIG_TEST: "1"   # also download a 2 GB file over 8 connections (sparse-file check)
@@ -130,18 +143,6 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node run.mjs "$PWD/../../artifacts/win-x64/haul.exe"
 
-      - name: Haul app (WPF) starts and downloads, x64 and 32-bit
-        shell: pwsh
-        run: |
-          foreach ($rid in "win-x64", "win-x86") {
-            dotnet publish src/Haul.App -c Release -r $rid -o "app/$rid"
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            $env:DOTNET_ROOT = "C:\does-not-exist"
-            python -I tests/app_smoke.py "$PWD/app/$rid/Haul.exe" "$PWD/../Tests/rangeserver.py"
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            Remove-Item Env:DOTNET_ROOT
-          }
-
       - name: Real YouTube video (on request)
         if: github.event_name == 'workflow_dispatch' && inputs.youtube
         shell: pwsh
@@ -190,6 +191,13 @@ jobs:
           path: windows/built/tools-win-arm64
       - name: Fetch helpers (pinned sha256) + our own ffmpeg/QuickJS builds
         run: python -I scripts/fetch-tools.py --built built arm64
+      - name: Haul app (WPF) starts and downloads, ARM64
+        shell: pwsh
+        run: |
+          dotnet publish src/Haul.App -c Release -r win-arm64 -o app/win-arm64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:DOTNET_ROOT = "C:\does-not-exist"
+          python -I tests/app_smoke.py "$PWD/app/win-arm64/Haul.exe" "$PWD/../Tests/rangeserver.py"
       - name: Unit and engine tests
         env:
           HAUL_BIG_TEST: "1"
@@ -201,13 +209,6 @@ jobs:
           $env:DOTNET_ROOT = "C:\does-not-exist"
           python -I tests/cli_e2e.py "$PWD/artifacts/win-arm64/haul.exe" "$PWD/../Tests/rangeserver.py"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Haul app (WPF) starts and downloads, ARM64
-        shell: pwsh
-        run: |
-          dotnet publish src/Haul.App -c Release -r win-arm64 -o app/win-arm64
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $env:DOTNET_ROOT = "C:\does-not-exist"
-          python -I tests/app_smoke.py "$PWD/app/win-arm64/Haul.exe" "$PWD/../Tests/rangeserver.py"
       - name: Video end to end, ARM64 (bundled helpers only)
         shell: pwsh
         run: |
