@@ -180,8 +180,15 @@ def run_uninstall(target, log, extra=""):
         return check(False, "uninstaller unins000.exe exists")
     code = subprocess.run(f'"{unins}" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG="{log}" {extra}',
                           timeout=600).returncode
-    # The uninstaller hands over to a copy of itself in %TEMP%; wait until it removed its own file.
-    gone = wait_for(lambda: not os.path.exists(unins), 120)
+    # The uninstaller hands over to a copy of itself in %TEMP% and removes unins000.exe *before* its last cleanup
+    # steps, so wait until its log says it is completely finished.
+    def finished():
+        try:
+            with open(log, encoding="utf-8", errors="replace") as f:
+                return "Log closed." in f.read()
+        except OSError:
+            return False
+    gone = wait_for(lambda: not os.path.exists(unins) and finished(), 120)
     check(code == 0 and bool(gone), f"silent uninstall finished (exit code {code})")
     if code != 0 or not gone:
         show_log(log)

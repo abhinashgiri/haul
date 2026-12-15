@@ -319,8 +319,6 @@ begin
   end;
 
   if CurUninstallStep = usPostUninstall then begin
-    { Haul may not have been stopped by the first pass, or was started again since. }
-    StopRunningHaul;
     RemoveRunEntry('after uninstall');
     { haul:// links (also listed in [Registry]; Haul.exe may have re-written it). }
     RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Classes\haul');
