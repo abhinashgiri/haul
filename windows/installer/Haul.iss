@@ -257,12 +257,12 @@ end;
 
 { Stops Haul and its helpers if they run from the install folder (the uninstaller itself is left alone),
   so every file can be removed. Uses Windows' process list (WMI), which works for 32- and 64-bit processes alike. }
-procedure StopRunningHaul;
+procedure StopProcessesIn(Folder: String);
 var
   Dir, Script: String;
   Code: Integer;
 begin
-  Dir := AddBackslash(ExpandConstant('{app}'));
+  Dir := AddBackslash(Folder);
   StringChangeEx(Dir, '''', '''''', True);
   { Paths are compared in their short (8.3) form too: Windows may report a running program's path in long form
     while the install folder is in short form (or the other way round). Each process is stopped and waited for. }
@@ -282,6 +282,14 @@ begin
     Log('Stopped running Haul processes (PowerShell exit code ' + IntToStr(Code) + ')')
   else
     Log('Could not run PowerShell to stop Haul: ' + SysErrorMessage(Code));
+end;
+
+{ Haul itself runs from the install folder; its helpers (yt-dlp, ffmpeg, qjs) may run from its working copies in
+  %LOCALAPPDATA%\Haul\bin, which can't be removed while one of them runs. }
+procedure StopRunningHaul;
+begin
+  StopProcessesIn(ExpandConstant('{app}'));
+  StopProcessesIn(ExpandConstant('{localappdata}\Haul\bin'));
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);

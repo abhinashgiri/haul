@@ -301,7 +301,10 @@ if not check(reg_value(RUN_KEY, "Haul") is None, "start-with-Windows entry remov
     show_log(os.path.join(logs, "uninstall.log"))
 check(uninstall_entry() is None, "uninstall entry removed")
 check(os.path.isfile(keep), r"settings in %LOCALAPPDATA%\Haul kept")
-check(not os.path.exists(os.path.join(DATA, "bin")), r"helper copies in %LOCALAPPDATA%\Haul\bin removed")
+if not check(not os.path.exists(os.path.join(DATA, "bin")), r"helper copies in %LOCALAPPDATA%\Haul\bin removed"):
+    print(f"   left in bin: {os.listdir(os.path.join(DATA, 'bin'))}", flush=True)
+    show_processes()
+    show_log(os.path.join(logs, "uninstall.log"))
 
 # 6. Uninstall with "also remove my settings" (CI only: it deletes the real %LOCALAPPDATA%\Haul) -------------------
 if os.environ.get("GITHUB_ACTIONS") == "true":
