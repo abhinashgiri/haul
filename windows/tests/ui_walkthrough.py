@@ -22,6 +22,9 @@ Every step prints PASS/FAIL/WARN/SKIP and the run goes on after a failure. The e
 failed (downloads, windows opening), if Haul showed its "Something went wrong" box or crashed, or if errors.log was
 written. On failure, errors.log and Haul's entries in the Windows Application event log are saved to --out too.
 """
+import sys as _sys
+_sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+_sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 import argparse, ctypes, hashlib, http.server, json, os, re, shutil, socket, socketserver, struct, subprocess, sys, \
     tempfile, threading, time, traceback, zlib
 from ctypes import wintypes
@@ -777,6 +780,10 @@ def row_of(name):
 
 def context_menu(step):
     front(main_hwnd[0])
+    lst = child(main_hwnd[0], auto_id="List")
+    texts = [t.window_text() for t in lst.descendants(control_type="Text")]
+    step.expect(not any("DownloadRow" in t for t in texts) and "big-file.bin" in texts,
+                f"the list shows columns (name, size, status), not the row's type name: {texts[:8]}")
     row = step.require(wait_until(lambda: row_of("big-file.bin"), 10), "the download is in the list")
     row.click_input()
     row.click_input(button="right")

@@ -110,7 +110,9 @@
           <KeyBinding Key="Return" Command="{x:Static local:MainWindow.OpenCommand}" />
         </ListView.InputBindings>
         <ListView.ItemContainerStyle>
-          <Style TargetType="ListViewItem" BasedOn="{StaticResource {x:Type ListViewItem}}">
+          <!-- Based on the GridView row style (GridViewRowPresenter): the plain ListViewItem style shows only the row's
+               ToString(), "Haul.App.DownloadRow", instead of the columns. -->
+          <Style TargetType="ListViewItem" BasedOn="{StaticResource {x:Static GridView.GridViewItemContainerStyleKey}}">
             <Setter Property="HorizontalContentAlignment" Value="Stretch" />
             <Setter Property="ToolTip" Value="{Binding ToolTip}" />
             <Setter Property="AutomationProperties.Name" Value="{Binding Name}" />
