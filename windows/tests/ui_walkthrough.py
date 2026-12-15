@@ -1072,7 +1072,9 @@ def export_list(step):
     shot("export-list-after-ctrl-a", main_hwnd[0])
     time.sleep(2)
     print(f"   selected rows 2 s later: {selected_count()}", flush=True)
-    item = main_menu("MenuTasks", "MenuExportList")
+    # Like a person: just click Tasks (main_menu's window focus + Esc are measured separately below).
+    click(child(main_hwnd[0], auto_id="MenuTasks"))
+    item = step.require(find_anywhere(auto_id="MenuExportList"), "Tasks menu has Export list…")
     print(f"   selected rows with the Tasks menu open: {selected_count()}", flush=True)
     shot("export-list-tasks-menu-open")
     click(item)
@@ -1089,8 +1091,16 @@ def export_list(step):
         click(main_menu("MenuDownloads", "MenuSelectAll"))
         time.sleep(0.3)
         print(f"   selected rows after Downloads › Select all: {selected_count()}", flush=True)
+        front(main_hwnd[0])
+        print(f"   ... after the test focuses the window: {selected_count()}", flush=True)
+        send_keys("{ESC}")
+        time.sleep(0.3)
+        print(f"   ... after Esc: {selected_count()}", flush=True)
+        click(main_menu("MenuDownloads", "MenuSelectAll"))
+        time.sleep(0.3)
         shot("export-list-after-select-all-menu", main_hwnd[0])
-        main_menu("MenuTasks", "MenuExportList").invoke()   # this time without a mouse click
+        click(child(main_hwnd[0], auto_id="MenuTasks"))
+        find_anywhere(auto_id="MenuExportList").invoke()   # this time without a mouse click on the item
         dialog = step.require(find_top(title_re=r"^Export \d", timeout=20), "Export list asks again")
         print(f"   with Invoke instead of a click: {window_text(dialog)}", flush=True)
         title = window_text(dialog)
