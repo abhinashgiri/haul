@@ -224,6 +224,10 @@ public class AppCoreTestsIdm
         f.Store.Wake();   // too early
         Thread.Sleep(50);
         Assert.Equal(0, f.Store.RunningCount);
+        f.Store.StartNow(a.Id);   // "Start now" respects the quota too
+        Thread.Sleep(50);
+        Assert.Equal(0, f.Store.RunningCount);
+        Assert.Equal(DownloadStore.QuotaNote(T0.AddMinutes(30)), f.Store.Get(a.Id)!.Note);
 
         clock.Advance(TimeSpan.FromMinutes(25));
         f.Store.Wake();
@@ -288,16 +292,30 @@ public class AppCoreTestsIdm
     // MARK: Antivirus
 
     [Theory]
-    [InlineData("[File]", @"C:\Down\a.zip", @"C:\Down\a.zip")]
+    [InlineData("[File]", @"C:\Down\a.zip", "\"C:\\Down\\a.zip\"")]
     [InlineData("/scan [File] /quiet", @"C:\My Downloads\a b.zip", "/scan \"C:\\My Downloads\\a b.zip\" /quiet")]
     [InlineData("/scan \"[File]\"", @"C:\My Downloads\a.zip", "/scan \"C:\\My Downloads\\a.zip\"")]
-    [InlineData("/scan \"[file]\"", @"C:\x.zip", "/scan C:\\x.zip")]
+    [InlineData("/scan \"[file]\"", @"C:\x.zip", "/scan \"C:\\x.zip\"")]
     [InlineData("--scan", @"C:\x y.zip", "--scan \"C:\\x y.zip\"")]
-    [InlineData("", @"C:\x.zip", @"C:\x.zip")]
+    [InlineData("", @"C:\x.zip", "\"C:\\x.zip\"")]
+    [InlineData("-File [File]", @"C:\d\a&calc&.zip", "-File \"C:\\d\\a&calc&.zip\"")]
     [InlineData("[File]", "C:\\dir with space\\", "\"C:\\dir with space\\\\\"")]
     [InlineData("[File]", "C:\\a\"b.zip", "\"C:\\a\\\"b.zip\"")]
     public void AntivirusArguments(string template, string path, string expected) =>
         Assert.Equal(expected, Antivirus.Arguments(template, path));
+
+    [Fact]
+    public void AntivirusGetsThePathAsOneArgumentAndOnlyRealPrograms()
+    {
+        // Passed as a list: the path is one argument whatever it contains; nothing re-parses it.
+        Assert.Equal(["-Scan", "-File", @"C:\d\a&calc&.zip"], Antivirus.ArgumentList("-Scan -File [File]", @"C:\d\a&calc&.zip"));
+        Assert.Equal(["/p=C:\\x %y%.zip", "/q"], Antivirus.ArgumentList("\"/p=[File]\" /q", @"C:\x %y%.zip"));
+        Assert.Equal(["--x", @"C:\a^b.zip"], Antivirus.ArgumentList("--x", @"C:\a^b.zip"));
+        Assert.True(Antivirus.IsAllowedProgram(@"C:\Program Files\Windows Defender\MpCmdRun.exe"));
+        Assert.True(Antivirus.IsAllowedProgram("\"C:\\av\\scan.COM\""));
+        foreach (var bad in new[] { @"C:\av\scan.bat", @"C:\av\scan.cmd", @"C:\av\scan.ps1", @"C:\av\scan.vbs", @"C:\av\scan", "", null })
+            Assert.False(Antivirus.IsAllowedProgram(bad));
+    }
 
     // MARK: Updates
 
@@ -329,7 +347,16 @@ public class AppCoreTestsIdm
         Assert.Null(await new UpdateChecker(new FakeGitHub(HttpStatusCode.OK, """{ "tag_name": "v9.0.0", "prerelease": true }""")).CheckAsync("0.1.0"));
         // A page link elsewhere is never offered.
         var odd = await new UpdateChecker(new FakeGitHub(HttpStatusCode.OK, """{ "tag_name": "v1.0", "html_url": "https://evil.test/x" }""")).CheckAsync("0.1.0");
-        Assert.Equal("https://github.com/abhinashgiri/haul/releases/tag/v1.0", odd!.PageUrl);
+        Assert.Equal("https://github.com/abhinashgiri/haul/releases", odd!.PageUrl);
+        foreach (var bad in new[] { "https://github.com/someone/else/releases/tag/v1.0", "https://github.com.evil.test/abhinashgiri/haul/releases/x",
+                                    "http://github.com/abhinashgiri/haul/releases/tag/v1", "https://x@github.com/abhinashgiri/haul/releases/tag/v1",
+                                    "https://github.com:8443/abhinashgiri/haul/releases/tag/v1", "https://github.com/abhinashgiri/haul/issues/1" })
+        {
+            Assert.False(UpdateChecker.IsReleasePage(bad), bad);
+            var r = await new UpdateChecker(new FakeGitHub(HttpStatusCode.OK, $$"""{ "tag_name": "v1.0", "html_url": "{{bad}}" }""")).CheckAsync("0.1.0");
+            Assert.Equal(UpdateChecker.ReleasesPage, r!.PageUrl);
+        }
+        Assert.True(UpdateChecker.IsReleasePage("https://github.com/abhinashgiri/haul/releases/tag/windows-v0.3.1"));
     }
 
     [Theory]
@@ -409,5 +436,14 @@ public class AppCoreTestsIdm
         Assert.Equal("A", texts["https://site.test/a.zip"]);
         // Without a cookie function nothing gets cookies.
         Assert.All(PageLinks.Entries([("https://site.test/a.zip", null)], "https://site.test/").Entries, e => Assert.Null(e.Cookies));
+    }
+
+    [Fact]
+    public void ZipTotalsDontOverflow()
+    {
+        ZipEntry E(long size, bool folder = false) => new("f", size, 0, null, folder, false);
+        Assert.Equal(long.MaxValue, ZipSummary.UnpackedSize([E(long.MaxValue), E(long.MaxValue), E(5)]));
+        Assert.Equal(15, ZipSummary.UnpackedSize([E(10), E(-7), E(5), E(1000, folder: true)]));
+        Assert.Equal(Format.Bytes(0), ZipSummary.Size(-1));
     }
 }

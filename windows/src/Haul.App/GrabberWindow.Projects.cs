@@ -183,9 +183,38 @@ public partial class GrabberWindow
     void ProjectSave_Click(object sender, RoutedEventArgs e)
     {
         if (_project is null) { ProjectSaveAs_Click(sender, e); return; }
-        var p = _projects.Get(_project.Id) ?? _project;   // keep what scheduled runs recorded meanwhile
-        if (!Collect(p)) return;
-        Save(p);
+        var choices = new GrabberProject();
+        if (!Collect(choices)) return;
+        GrabberProject? saved;
+        try
+        {
+            // Read-change-write under the projects' lock: keeps what a scheduled run recorded meanwhile.
+            saved = _projects.Update(_project.Id, q => CopyChoices(choices, q));
+            if (saved is null)
+            {
+                // Deleted meanwhile (by another window): save it again as it is shown here.
+                choices.Id = _project.Id;
+                choices.Name = _project.Name;
+                _projects.Save(choices);
+            }
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, "Haul couldn't save the project.\n\n" + ex.Message, "Haul", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+        ReloadProjects(_project.Id);
+    }
+
+    /// <summary>Everything the window edits (not the name, run history or seen files).</summary>
+    static void CopyChoices(GrabberProject from, GrabberProject to)
+    {
+        to.SetOptions(from.ToOptions());
+        to.Schedule = from.Schedule;
+        to.StartDownloads = from.StartDownloads;
+        to.Folder = from.Folder;
+        to.Category = from.Category;
+        to.QueueId = from.QueueId;
     }
 
     void ProjectSaveAs_Click(object sender, RoutedEventArgs e)
@@ -193,7 +222,7 @@ public partial class GrabberWindow
         string suggestion = LinkDetection.AsWebLink(UrlBox.Text) is { } u ? u.Host : "Grabber project";
         if (Ask("Save grabber project", "Name for this project:", _project is null ? suggestion : _project.Name + " (copy)") is not { } name) return;
         var p = new GrabberProject { Name = name };
-        if (_project is not null && _projects.Get(_project.Id) is { } old) p.Seen = new HashSet<string>(old.Seen, StringComparer.Ordinal);
+        if (_project is not null && _projects.Get(_project.Id) is { } old) foreach (var seen in old.Seen) p.Seen.Add(seen);
         if (!Collect(p)) return;
         Save(p);
     }
@@ -233,11 +262,14 @@ public partial class GrabberWindow
         if (_project is null || result is null) return;
         try
         {
-            var p = _projects.Get(_project.Id) ?? _project;
-            foreach (var f in result.Files) p.Seen.Add(f.Url.AbsoluteUri);
-            p.LastRun = DateTimeOffset.Now;
-            p.LastResult = $"{result.Files.Count:N0} file(s) found; {added:N0} added by hand.";
-            _projects.Save(p);
+            // The user has looked at every file of this search, so a scheduled run won't offer them again.
+            _projects.Update(_project.Id, p =>
+            {
+                foreach (var f in result.Files) p.Seen.Add(f.Url.AbsoluteUri);
+                p.Seen.TrimTo(GrabberProjects.MaxSeen);
+                p.LastRun = DateTimeOffset.Now;
+                p.LastResult = $"{result.Files.Count:N0} file(s) found; {added:N0} added by hand.";
+            });
         }
         catch (Exception) { }
     }

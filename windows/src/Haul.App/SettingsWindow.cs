@@ -594,7 +594,7 @@ public sealed class SettingsWindow : Window
         var avRow = new DockPanel();
         var avBrowse = Shell.Button("Browse…", () =>
         {
-            var d = new OpenFileDialog { Title = "Antivirus program", Filter = "Programs (*.exe)|*.exe|All files|*.*" };
+            var d = new OpenFileDialog { Title = "Antivirus program", Filter = "Programs (*.exe;*.com)|*.exe;*.com" };
             if (d.ShowDialog(this) == true) av.Text = d.FileName;
         });
         DockPanel.SetDock(avBrowse, Dock.Right);
@@ -602,12 +602,13 @@ public sealed class SettingsWindow : Window
         avRow.Children.Add(av);
         p.Children.Add(Row("Use this program instead (optional)", avRow));
         p.Children.Add(Row("Its arguments", avArgs));
-        p.Children.Add(Note("[File] is replaced by the downloaded file (quoted for you). Example for Defender: C:\\Program Files\\Windows Defender\\MpCmdRun.exe with -Scan -ScanType 3 -File [File]. Haul tells you when the program reports a problem."));
+        p.Children.Add(Note("[File] is replaced by the downloaded file (quoted for you). Example for Defender: C:\\Program Files\\Windows Defender\\MpCmdRun.exe with -Scan -ScanType 3 -File [File]. Haul tells you when the program reports a problem. Only .exe/.com programs (no batch files or scripts)."));
         _validators.Add(() =>
         {
             string path = av.Text.Trim().Trim('"');
             _s.AntivirusProgram = path.Length > 0 ? path : null;
             _s.AntivirusArguments = avArgs.Text.Trim().Length > 0 ? avArgs.Text.Trim() : "[File]";
+            if (path.Length > 0 && !Antivirus.IsAllowedProgram(path)) return Antivirus.NotAllowedMessage;
             if (path.Length > 0 && !File.Exists(path)) return "The antivirus program you chose isn't there. Choose it again, or leave the box empty.";
             return null;
         });

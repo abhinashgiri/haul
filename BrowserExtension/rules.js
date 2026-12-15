@@ -23,7 +23,6 @@
   const KEY_HELD_MAX_MS = 10000;    // a key held down (no key-up seen) counts for at most this long
   const FORCE_URL_MS = 15000;       // force-click on a link: Haul takes that address for this long
   const POST_URL_MS = 15000;        // a form sent with POST: its answer can't be fetched again with GET
-  const POST_ANY_MS = 3000;
 
   function hostOf(url) {
     try {
@@ -151,7 +150,9 @@
     const fromTab = (m, ms) => tabId !== null && m.tabId === tabId && age(m) >= -1000 && age(m) < ms;
 
     // A form sent with POST: Haul could only send a GET, which isn't the same request.
-    if ((ctx.posts || []).some((m) => forUrl(m, POST_URL_MS) || fromTab(m, POST_ANY_MS))) return "form sent with POST";
+    // Matched on the address the form was sent to (the browser's download keeps it as its first address, also when
+    // the answer redirects).
+    if ((ctx.posts || []).some((m) => forUrl(m, POST_URL_MS))) return "form sent with POST";
     // Force key (Ctrl / ⌘) on this very link: Haul takes it whatever the rules below say.
     if ((ctx.clicks || []).some((c) => forceHeld(c.mods, s, ctx.mac) && forUrl(c, FORCE_URL_MS))) return "";
 
@@ -171,9 +172,58 @@
     return "";
   }
 
+  // --- "Download all links on this page" (POST /links) -------------------------------------------------------
+  const LINKS_MAX = 5000;                            // the bridges take at most this many
+  const LINKS_MAX_BYTES = 2 * 1024 * 1024 - 16 * 1024;   // their limit is 2 MiB of UTF-8; keep a little room
+  const utf8Length = (text) => new TextEncoder().encode(text).length;
+
+  // The request body, made to fit: first without the link texts, then with fewer links (always the first ones,
+  // in page order). Measured in UTF-8 bytes, as the bridge counts them.
+  function fitLinks(body, maxBytes = LINKS_MAX_BYTES) {
+    const total = body.links.length;
+    let links = body.links.slice(0, LINKS_MAX);
+    const make = (list) => JSON.stringify({ ...body, links: list });
+    let json = make(links);
+    let textsDropped = false;
+    if (utf8Length(json) > maxBytes) {
+      links = links.map(({ url }) => ({ url }));
+      textsDropped = true;
+      json = make(links);
+    }
+    if (utf8Length(json) > maxBytes) {
+      let lo = 0, hi = links.length;   // the most links that fit
+      while (lo < hi) {
+        const mid = Math.ceil((lo + hi) / 2);
+        if (utf8Length(make(links.slice(0, mid))) <= maxBytes) lo = mid; else hi = mid - 1;
+      }
+      links = links.slice(0, lo);
+      json = make(links);
+    }
+    return { json, sent: links.length, total, textsDropped };
+  }
+
+  const NOT_YET = "Your Haul version can't pick from page links yet. Select part of the page, then right-click › " +
+    "“Download all links in the selection with Haul”.";
+
+  // What to tell the user after POST /links. status 0: no answer (Haul dropped the request: older Haul).
+  function linksMessage(status, sent, total) {
+    const s = (n) => (n === 1 ? "" : "s");
+    if (status >= 200 && status < 300) {
+      return sent < total
+        ? `Sent the first ${sent} of ${total} links to Haul (the page has too many to send at once): pick the ones to download there.`
+        : `Sent ${sent} link${s(sent)} to Haul: pick the ones to download there.`;
+    }
+    if (status === 0 || status === 404 || status === 501) return NOT_YET;
+    if (status === 413) return "This page has too many links for Haul. Select part of the page, then right-click › " +
+      "“Download all links in the selection with Haul”.";
+    if (status === 400) return "Haul couldn't read the links from this page.";
+    return `Haul couldn't take the links (error ${status}). Try again.`;
+  }
+
   const api = {
     DEFAULTS, PAUSE_MS, hostOf, normalizeSite, parseSites, removeSites, siteMatches, matchingSite, siteForUrl,
     fileName, extensionOf, skipReason, bypassHeld, forceHeld, sameUrl, BYPASS_KEYS, FORCE_KEYS,
+    LINKS_MAX, LINKS_MAX_BYTES, utf8Length, fitLinks, linksMessage,
   };
   root.HaulRules = api;
   if (typeof module === "object" && module.exports) module.exports = api;

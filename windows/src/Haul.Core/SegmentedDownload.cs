@@ -63,7 +63,7 @@ public sealed partial class SegmentedDownload
     public Action<DownloadProgress>? OnProgress { get; set; }
     public RemoteInfo? Info { get; private set; }
     /// <summary>The connection count that worked best, for remembering per site. Read after RunAsync.</summary>
-    public int BestConnections { get { lock (_lock) return _learnedLevel; } }
+    public int BestConnections { get { lock (_lock) return _ramp.Learned; } }
 
     public string PartPath => Destination + ".haul";
     public string StatePath => Destination + ".haul-state";
@@ -81,7 +81,6 @@ public sealed partial class SegmentedDownload
     bool _finished;
     bool _started;
     Exception? _lastError;
-    int _learnedLevel = 1;
     int _ticks;
 
     // Speed measurement
@@ -90,19 +89,13 @@ public sealed partial class SegmentedDownload
     double _smoothedSpeed;
 
     // Adaptive connection count
+    readonly ConnectionRamp _ramp = new();
     int _level = 1;              // connections we want right now
-    int _maxLevel = 1;           // ceiling, lowered when the server pushes back
     int _nextWorkerId;
-    (long Time, long Bytes)? _probeStart;
-    long _probeReadyAt = Stopwatch.GetTimestamp();
-    long _levelSetAt = Stopwatch.GetTimestamp();
-    (int Level, double Speed)? _baseline;
-    long? _holdUntil;
-    double _holdSeconds = 10;
+    static double Now => Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency;
 
     // Speed limit
     long _throttledUntil;
-    bool _limitedSinceProbe;
     bool _waitingForGate;
 
     sealed class Worker(int id, HttpClient? client)
@@ -224,8 +217,8 @@ public sealed partial class SegmentedDownload
         if (_segments.All(s => s.IsDone)) { Complete(); return; }
 
         _lastSampleBytes = ReceivedBytes;
-        _maxLevel = _rangeMode ? Math.Max(1, Settings.Connections) : 1;
-        SetLevel(Settings.Adaptive ? Settings.StartConnections ?? 1 : _maxLevel);
+        _ramp.MaxLevel = _rangeMode ? Math.Max(1, Settings.Connections) : 1;
+        SetLevel(Settings.Adaptive ? Settings.StartConnections ?? 1 : _ramp.MaxLevel);
         _ = Task.Run(TimerLoop);
     }
 
@@ -535,13 +528,8 @@ public sealed partial class SegmentedDownload
         {
             // Other connections are still working, so this is most likely the server limiting how many
             // connections it accepts. Drop this one and stop growing past what works.
-            _maxLevel = Math.Max(1, _workers.Count - 1);
-            _learnedLevel = Math.Min(_learnedLevel, _maxLevel);
-            _level = Math.Min(_level, _maxLevel);
-            _baseline = null;
-            _holdUntil = Stopwatch.GetTimestamp() + Ticks(_holdSeconds);
-            _holdSeconds = Math.Min(120, _holdSeconds * 2);
-            _probeStart = null;
+            _ramp.ServerPushedBack(Now, _workers.Count);
+            _level = Math.Min(_level, _ramp.MaxLevel);
             Retire(w);
             return false;
         }
@@ -560,7 +548,7 @@ public sealed partial class SegmentedDownload
 
     void SetLevel(int target)
     {
-        _level = Math.Max(1, Math.Min(target, _maxLevel));
+        _level = Math.Max(1, Math.Min(target, _ramp.MaxLevel));
         GrowWorkers();
         if (_waitingForGate && Settings.Adaptive)
         {
@@ -568,10 +556,8 @@ public sealed partial class SegmentedDownload
             _level = Math.Max(1, _workers.Count);
         }
         while (_workers.Count > _level) Retire(_workers[^1]);
-        // Measure the new level once its connections have had a moment to get going (see EvaluateLevel).
-        _levelSetAt = Stopwatch.GetTimestamp();
-        _probeReadyAt = _levelSetAt + Ticks(0.25);
-        _probeStart = null;
+        // Measure the new level once its connections get going (see ConnectionRamp).
+        _ramp.LevelSet(Now, _level);
     }
 
     /// <summary>Opens connections until there are _level of them, as far as the per-server cap allows.</summary>
@@ -631,56 +617,12 @@ public sealed partial class SegmentedDownload
         }
     }
 
-    /// <summary>
-    /// Doubles the connection count while each doubling makes the download meaningfully faster; goes
-    /// back to the previous count when it doesn't, and tries again later.
-    /// </summary>
+    /// <summary>Doubles the connection count while that helps (decisions in <see cref="ConnectionRamp"/>).</summary>
     void EvaluateLevel()
     {
         if (!Settings.Adaptive || !_rangeMode || Throttled) return;
-        long now = Stopwatch.GetTimestamp();
-        if (_limitedSinceProbe)
-        {
-            // The speed limit, not the connection count, holds the download back: more connections won't help.
-            _limitedSinceProbe = false;
-            _probeStart = null;
-            return;
-        }
-        if (_holdUntil is { } hold && now < hold) return;
-        if (now < _probeReadyAt) return;
-        if (_probeStart is not { } start)
-        {
-            // New connections need a TCP (+TLS, + FTP login) round trip or more before data flows; measuring before
-            // that makes a doubling look useless (seen on slow CI and high-latency links). Start the measurement
-            // once every connection has received data, or after 3 s with whatever is flowing by then.
-            bool allFlowing = _workers.TrueForAll(w => w.GotBytes);
-            if (!allFlowing && Stopwatch.GetElapsedTime(_levelSetAt, now).TotalSeconds < MaxWaitForFirstBytes) return;
-            _probeStart = (now, ReceivedBytes);
-            return;
-        }
-        double seconds = Stopwatch.GetElapsedTime(start.Time, now).TotalSeconds;
-        if (seconds < MeasureSeconds) return;
-        double speed = (ReceivedBytes - start.Bytes) / seconds;
-        _probeStart = null;
-
-        if (_baseline is { } b && _level > b.Level && speed < b.Speed * 1.15)
-        {
-            // More connections did not help (or made it worse): go back and wait before retrying.
-            SetLevel(b.Level);
-            _learnedLevel = b.Level;
-            _holdUntil = now + Ticks(_holdSeconds);
-            _holdSeconds = Math.Min(120, _holdSeconds * 2);
-            _baseline = null;
-            return;
-        }
-        _holdUntil = null;
-        _baseline = (_level, speed);
-        _learnedLevel = _level;
-        if (_level < _maxLevel) SetLevel(_level * 2);
+        if (_ramp.Evaluate(Now, ReceivedBytes, _workers.TrueForAll(w => w.GotBytes)) is { } target) SetLevel(target);
     }
-
-    const double MaxWaitForFirstBytes = 3.0;
-    const double MeasureSeconds = 1.0;
 
     static long Ticks(double seconds) => (long)(seconds * Stopwatch.Frequency);
 
@@ -697,7 +639,7 @@ public sealed partial class SegmentedDownload
             if (w > wait) wait = w;
         }
         if (wait <= TimeSpan.Zero) return;
-        _limitedSinceProbe = true;
+        _ramp.Limited();
         if (Throttled) return;
         Volatile.Write(ref _throttledUntil, Stopwatch.GetTimestamp() + Ticks(wait.TotalSeconds));
     }

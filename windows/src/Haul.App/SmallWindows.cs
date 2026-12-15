@@ -460,17 +460,17 @@ public sealed class ZipPreviewWindow : Window
                     return;
                 }
                 int files = listing.Entries.Count(e => !e.IsFolder);
-                long total = listing.Entries.Where(e => !e.IsFolder).Sum(e => e.Size);
+                long total = ZipSummary.UnpackedSize(listing.Entries);   // saturating: sizes come from the server
                 bool encrypted = listing.Entries.Any(e => e.IsEncrypted);
                 status.Text = $"{files} file(s), {Format.Bytes(total)} when unpacked"
-                    + (listing.FileSize is { } z ? $" · {Format.Bytes(z)} to download" : "")
+                    + (listing.FileSize is { } z ? $" · {ZipSummary.Size(z)} to download" : "")
                     + (encrypted ? " · 🔒 some files need a password to unpack" : "")
                     + (string.IsNullOrWhiteSpace(listing.Comment) ? "" : "\nComment: " + listing.Comment.Trim());
                 list.ItemsSource = listing.Entries
                     .OrderBy(e => e.Name, StringComparer.OrdinalIgnoreCase)
                     .Select(e => new Row(
                         (e.IsFolder ? "📁 " : "") + e.Name,
-                        e.IsFolder ? "" : Format.Bytes(e.Size),
+                        e.IsFolder ? "" : ZipSummary.Size(e.Size),
                         e.Modified is { } m ? m.ToString("g", System.Globalization.CultureInfo.CurrentCulture) : "",
                         e.IsEncrypted ? "🔒 password" : ""))
                     .ToList();

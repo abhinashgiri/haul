@@ -10,6 +10,10 @@
 <p><img id="pic" src="http://127.0.0.1:8780/none.png" alt="A  picture" width="1" height="1">
    <video id="media" width="1" height="1"><source src="http://127.0.0.1:8780/clip.mp4"></video>
    <a href="mailto:me@example.com">mail</a> <a href="javascript:void(0)">script</a></p>
+<p><a id="handled" href="http://127.0.0.1:8765/handled.bin" onclick="if (event.altKey) event.preventDefault()">handled.bin (the page handles Alt-click itself)</a></p>
+<!-- Forms sent with POST (answered by a small server in the test on port 8790): a button, and a script's form.submit(). -->
+<form id="form1" method="post" action="http://127.0.0.1:8790/post1.bin"><input type="hidden" name="a" value="1"><button id="post1">Send form (POST)</button></form>
+<form id="form2" method="post" action="http://127.0.0.1:8790/post2.bin"><input type="hidden" name="b" value="2"></form>
 <p><a id="after" href="http://127.0.0.1:8765/after.bin">after.bin</a></p>
 <p id="sel">Select me: <a href="http://127.0.0.1:8765/sel1.bin">first</a>, <a href="http://127.0.0.1:8765/sel2.bin">second</a>,
    <a href="http://127.0.0.1:8765/sel1.bin">first again</a> and <a href="#top">a jump on this page</a>.</p>

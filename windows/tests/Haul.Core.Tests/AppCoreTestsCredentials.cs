@@ -87,6 +87,43 @@ public class AppCoreTestsCredentials
     }
 
     [Fact]
+    public void OldVideoTitlesAndNotesLoseThePasswordToo()
+    {
+        using var f = new AppFixture();
+        var video = Guid.NewGuid();
+        var file = Guid.NewGuid();
+        f.Store.Dispose();
+        string folder = f.Downloads.Replace("\\", "\\\\");
+        File.WriteAllText(f.ListPath, $$"""
+            { "version": 1, "items": [
+              { "id": "{{video}}", "kind": "Video", "url": "https://bob:s3cret@videos.example/watch?v=1", "title": "https://bob:s3cret@videos.example/watch?v=1",
+                "qualityId": "1080", "folder": "{{folder}}", "state": "Failed", "error": "GET https://bob:s3cret@videos.example/watch?v=1 failed",
+                "description": "from https://bob:s3cret@videos.example/" },
+              { "id": "{{file}}", "url": "https://h.example/a.zip", "fileName": "a.zip", "title": "see ftp://amy:hunter22@old.example/a.zip", "folder": "{{folder}}", "state": "Paused" }
+            ] }
+            """);
+        using var store = f.NewStore();
+        var v = store.Get(video)!;
+        Assert.Equal("https://bob@videos.example/watch?v=1", v.Url);
+        Assert.Equal(v.Url, v.Title);
+        Assert.DoesNotContain("s3cret", v.DisplayName + v.Error + v.Description + v.Note);
+        Assert.DoesNotContain("hunter22", store.Get(file)!.Title);
+        string saved = File.ReadAllText(f.ListPath);
+        Assert.DoesNotContain("s3cret", saved);
+        Assert.DoesNotContain("hunter22", saved);
+        var entries = LinkLists.FromItems(store.Items, f.Settings.Current);
+        foreach (var format in new[] { LinkListFormat.Json, LinkListFormat.Text, LinkListFormat.Ef2 })
+        {
+            string text = LinkLists.Write(entries, format);
+            Assert.DoesNotContain("s3cret", text);
+            Assert.DoesNotContain("hunter22", text);
+        }
+        // Export also cleans entries that come from elsewhere (e.g. an imported list with such a title).
+        var foreign = new LinkEntry { Url = "https://u:p4ssw0rd@x.example/v", Kind = "video", Title = "https://u:p4ssw0rd@x.example/v" };
+        Assert.DoesNotContain("p4ssw0rd", LinkLists.ToJson([foreign]));
+    }
+
+    [Fact]
     public async Task RealFtpDownloadStillLogsIn()
     {
         using var files = new TestFiles();

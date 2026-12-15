@@ -223,6 +223,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     ahead = sent / RATE - (time.monotonic() - began)
                     if ahead > 0:
                         time.sleep(ahead)
+                    elif ahead < -0.1:
+                        # Fell behind (the client read slowly, or the machine was busy): forget the debt beyond
+                        # 0.1 s instead of bursting to catch up, so the rate per connection stays a steady cap.
+                        began -= ahead + 0.1
 
 
 class Server(http.server.ThreadingHTTPServer):

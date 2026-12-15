@@ -224,16 +224,17 @@ public partial class App : Application
         if (fromOtherLaunch && !handled) ShowMain();
     }
 
-    // /q: close Haul when these downloads have finished successfully (and nothing else is running).
+    // /q: close Haul when these downloads have ended — finished, or failed for good (DownloadFailed only fires once
+    // no automatic retry is left; while one waits, the item isn't done) — and nothing else is running or waiting.
     readonly HashSet<Guid> _quitAfter = [];
     bool _quitWhenIdle;
 
     void QuitIfAsked(Guid id, bool succeeded)
     {
         if (!_quitAfter.Remove(id)) return;
-        if (succeeded) _quitWhenIdle = true;
-        if (_quitAfter.Count > 0 || !_quitWhenIdle) return;
-        if (Store.RunningCount == 0 && !Store.Items.Any(i => i.State == DownloadState.Queued)) ExitHaul(confirm: false);
+        _quitWhenIdle = true;
+        if (_quitAfter.Count > 0) return;
+        if (!Store.Items.Any(i => i.State is DownloadState.Running or DownloadState.Queued || i.WaitingToRetry)) ExitHaul(confirm: false);
         // otherwise AllDone closes Haul when the rest has finished
     }
 

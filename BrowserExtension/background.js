@@ -70,49 +70,89 @@ async function sendToHaul({ url, filename, referrer, pageTitle, direct = false, 
 }
 
 // --- What happens on the pages (catch.js): modifier keys, clicks, forms sent with POST; and which tab loads what.
-// Only real key presses and clicks reach here (catch.js ignores events a page script makes up). Key state is kept
-// per tab, so a key held in one tab never changes what happens to a download from another.
-// Kept in memory and mirrored to storage.session so a service worker that restarts in between still knows them.
-const MARK_TTL = 30000;
-const MAX_MARKS = 300;
-const hints = { keys: {}, clicks: [], posts: [], requests: [] };
+// Only real key presses and clicks reach here (catch.js ignores events a page script makes up). Everything is kept
+// per tab, so a key held in one tab never changes what happens to a download from another, and a busy tab can't
+// push out another tab's notes. In memory; saved to storage.session (at most once a second) and read back once
+// when the service worker / event page starts, so a restart in between loses nothing.
+const HINT_TTL = 30000;     // notes older than this no longer matter
+const PER_TAB = 40;         // newest notes kept per tab and kind
+const NO_TAB = "none";      // clicks from frames the browser gives no tab for
 const session = chrome.storage.session;
 const mac = /Mac/i.test(navigator.userAgent);
+let hintTabs = {};          // {[tabId]: {keys?: {mods, at}, clicks: [], posts: [], requests: []}}
 
-function trim(list) {
-  const now = Date.now();
-  return list.filter((m) => now - m.at < MARK_TTL).slice(-MAX_MARKS);
-}
-
-function saveHints() {
-  hints.clicks = trim(hints.clicks);
-  hints.posts = trim(hints.posts);
-  hints.requests = trim(hints.requests);
-  session?.set({ hints }).catch(() => {});
-}
-
-async function loadHints() {
+const hintsReady = (async () => {
   let saved = {};
-  try { saved = (await session?.get("hints"))?.hints || {}; } catch {}
-  const merge = (a = [], b = []) => trim([...new Map([...b, ...a].map((m) => [m.at + "|" + m.url + "|" + m.tabId, m])).values()]);
-  return {
-    keys: { ...(saved.keys || {}), ...hints.keys },
-    clicks: merge(hints.clicks, saved.clicks),
-    posts: merge(hints.posts, saved.posts),
-    requests: merge(hints.requests, saved.requests),
-  };
+  try { saved = (await session?.get("hintTabs"))?.hintTabs || {}; } catch {}
+  // Notes that arrived while loading are newer: keep both, saved ones first.
+  for (const [tabId, old] of Object.entries(saved)) {
+    const now = hintTabs[tabId] || {};
+    hintTabs[tabId] = {
+      keys: now.keys || old.keys,
+      clicks: [...(old.clicks || []), ...(now.clicks || [])],
+      posts: [...(old.posts || []), ...(now.posts || [])],
+      requests: [...(old.requests || []), ...(now.requests || [])],
+    };
+  }
+})();
+
+let saveTimer = 0;
+function saveHintsSoon() {
+  if (saveTimer) return;
+  saveTimer = setTimeout(async () => {
+    saveTimer = 0;
+    await hintsReady;
+    pruneHints();
+    session?.set({ hintTabs }).catch(() => {});
+  }, 1000);
 }
 
-// Pages and frames loading, per tab: a download that starts as a navigation shows up here with its tab.
+function pruneHints() {
+  const now = Date.now();
+  for (const [tabId, t] of Object.entries(hintTabs)) {
+    for (const kind of ["clicks", "posts", "requests"]) t[kind] = (t[kind] || []).filter((m) => now - m.at < HINT_TTL).slice(-PER_TAB);
+    if (t.keys && now - t.keys.at > HINT_TTL) delete t.keys;
+    if (!t.keys && !t.clicks.length && !t.posts.length && !t.requests.length) delete hintTabs[tabId];
+  }
+}
+
+function note(tabId, kind, entry) {
+  const key = tabId ?? NO_TAB;
+  const t = (hintTabs[key] ||= { clicks: [], posts: [], requests: [] });
+  if (kind === "keys") {
+    if (entry) t.keys = entry; else delete t.keys;
+  } else {
+    t[kind] = [...(t[kind] || []), { tabId: tabId ?? null, ...entry }].slice(-PER_TAB);
+  }
+  saveHintsSoon();
+}
+
+// The notes as rules.js wants them (flat lists).
+async function hintsNow() {
+  await hintsReady;
+  pruneHints();
+  const flat = { keys: {}, clicks: [], posts: [], requests: [] };
+  for (const [tabId, t] of Object.entries(hintTabs)) {
+    if (t.keys) flat.keys[tabId] = t.keys;
+    flat.clicks.push(...t.clicks);
+    flat.posts.push(...t.posts);
+    flat.requests.push(...t.requests);
+  }
+  return flat;
+}
+
+// Pages and frames loading: a download that starts as a navigation shows up here with its tab. Requests that aren't
+// GET (forms sent with POST, also by script) are noted as such: Haul could only repeat them as a GET.
 chrome.webRequest.onBeforeRequest.addListener((details) => {
   if (details.tabId < 0) return;
-  hints.requests.push({ tabId: details.tabId, url: details.url, at: Date.now() });
-  saveHints();
-}, { urls: ["http://*/*", "https://*/*"], types: ["main_frame", "sub_frame", "other"] });
+  const entry = { url: details.url, at: Date.now() };
+  note(details.tabId, "requests", entry);
+  if (details.method && details.method !== "GET") note(details.tabId, "posts", entry);
+}, { urls: ["http://*/*", "https://*/*"], types: ["main_frame", "sub_frame"] });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
-  delete hints.keys[tabId];
-  saveHints();
+  delete hintTabs[tabId];
+  saveHintsSoon();
 });
 
 // The tab a download came from: the newest page load or link click for its address. Unknown → null, and then
@@ -128,27 +168,30 @@ async function tabOf(item, h) {
 }
 
 async function reasonToSkip(item, s) {
-  const h = await loadHints();
+  const h = await hintsNow();
   const ctx = { now: Date.now(), pausedUntil: await pausedUntil(), mac, ...h, ...(await tabOf(item, h)) };
   return HaulRules.skipReason(item, s, ctx);
 }
 
 // --- Catch downloads the moment the browser starts them and give them to Haul instead. ----------------------
-// The browser's download is only paused while Haul is asked; it is removed once Haul has accepted it, and resumed
-// if Haul can't take it, so no download is ever lost and it keeps its cookies, referrer and private/container profile.
+// Chrome/Edge: the browser's download is only paused while Haul is asked; it is removed once Haul has accepted it
+// and resumed if Haul can't take it, so it keeps its cookies, referrer and incognito profile.
+// Firefox: pausing a download the server can't resume cancels it, so there Haul is asked (fresh /ping) first, the
+// download cancelled, and only if Haul then refuses is it started again in Firefox with its cookie store, private
+// flag and referrer. (Downloads that answer a POST are never taken, so nothing needs a request body repeated.)
 chrome.downloads.onCreated.addListener(async (item) => {
   const url = item.finalUrl || item.url;
   const s = await settings();
   let why = await reasonToSkip(item, s);
   if (why) return console.debug("Haul: left to the browser (" + why + "):", url);
-  appUp.at = 0;   // ask afresh: a stale "running" would pause downloads for nothing
+  appUp.at = 0;   // ask afresh: a stale "running" would hold downloads for nothing
   if (!(await haulRunning())) return;   // Haul closed: the browser downloads as usual
   // The click note from the page may arrive just after the download starts: look once more.
   why = await reasonToSkip(item, s);
   if (why) return console.debug("Haul: left to the browser (" + why + "):", url);
 
   try {
-    await chrome.downloads.pause(item.id);
+    await (isFirefox ? chrome.downloads.cancel(item.id) : chrome.downloads.pause(item.id));
   } catch {
     return;   // couldn't hold it (finished already, or not pausable): the browser keeps it
   }
@@ -162,7 +205,7 @@ chrome.downloads.onCreated.addListener(async (item) => {
       storeId: await cookieStoreFor(item),
     });
   } catch (e) {
-    console.warn("Haul: could not hand over the download, the browser continues it", e);
+    console.warn("Haul: could not hand over the download, the browser does it", e);
     giveBack(item);
     return;
   }
@@ -171,14 +214,17 @@ chrome.downloads.onCreated.addListener(async (item) => {
 });
 
 // Haul couldn't take it: let the browser carry on with its own download (same request, same profile). Only if
-// that is impossible, start it again in the browser with as much of the original context as the API allows.
+// that is impossible (Firefox: it was cancelled), start it again in the browser with as much of the original
+// context as the API allows.
 async function giveBack(item) {
-  try {
-    await chrome.downloads.resume(item.id);
-    return;
-  } catch {}
-  const [now] = await chrome.downloads.search({ id: item.id }).catch(() => []);
-  if (now && (now.state === "in_progress" || now.state === "complete")) return;
+  if (!isFirefox) {
+    try {
+      await chrome.downloads.resume(item.id);
+      return;
+    } catch {}
+    const [now] = await chrome.downloads.search({ id: item.id }).catch(() => []);
+    if (now && (now.state === "in_progress" || now.state === "complete")) return;
+  }
   restartInBrowser(item.finalUrl || item.url, { cookieStoreId: item.cookieStoreId, incognito: item.incognito, referrer: item.referrer });
 }
 
@@ -252,10 +298,6 @@ async function downloadSelectionLinks(info, tab, storeId) {
 
 // "Download all links on this page": the page (catch.js) lists its links, images, videos and sounds; Haul shows them
 // as a list to pick from (POST /links). Haul versions without that list answer 404/501 (or drop the large request).
-const NOT_YET = "Your Haul version can't pick from page links yet. Select part of the page, then right-click › " +
-  "“Download all links in the selection with Haul”.";
-const MAX_LINKS_BYTES = 2 * 1024 * 1024 - 64 * 1024;
-
 async function sendPageLinks(info, tab, storeId) {
   if (!tab?.id) return;
   if (!(await haulRunning())) return notifyNotRunning(tab);
@@ -265,32 +307,27 @@ async function sendPageLinks(info, tab, storeId) {
   } catch {
     return toast(tab, "Haul can't read this page. Reload it and try again.");
   }
-  let links = (page?.links || []).slice(0, 5000);
-  if (!links.length) return toast(tab, "There are no links on this page.");
+  if (!page?.links?.length) return toast(tab, "There are no links on this page.");
   const pageUrl = page.pageUrl || info.pageUrl || tab.url;
-  const body = {
-    links, pageUrl, pageTitle: page.pageTitle || tab.title, referrer: pageUrl,
-    // The page's own cookies: Haul sends them only to links on the page's site.
+  const fit = HaulRules.fitLinks({
+    links: page.links, pageUrl, pageTitle: page.pageTitle || tab.title, referrer: pageUrl,
+    // The page's own cookies: Haul sends them only to links on the page's site (BridgeLinksRequest.CookiesFor).
     cookies: (await cookieHeader(pageUrl, storeId)) || undefined,
     userAgent: navigator.userAgent,
-  };
-  let json = JSON.stringify(body);
-  if (json.length > MAX_LINKS_BYTES) {   // too much text: keep the addresses
-    body.links = links = links.map(({ url }) => ({ url }));
-    while ((json = JSON.stringify(body)).length > MAX_LINKS_BYTES) body.links = links = links.slice(0, Math.floor(links.length * 0.9));
-  }
+  });
   let status = 0;
   try {
-    const r = await fetch(HAUL + "/links", { method: "POST", headers: { "Content-Type": "application/json" }, body: json });
+    const r = await fetch(HAUL + "/links", { method: "POST", headers: { "Content-Type": "application/json" }, body: fit.json });
     status = r.status;
   } catch {}
-  if (status >= 200 && status < 300) {
-    toast(tab, `Sent ${links.length} link${links.length === 1 ? "" : "s"} to Haul: pick the ones to download there.`);
-  } else if (status === 0 && !(await haulRunning())) {
-    notifyNotRunning(tab);
-  } else {
-    toast(tab, NOT_YET);   // 404 (older Haul), 501 (no list window), 413, or the request was dropped
+  if (status === 0) {
+    appUp.at = 0;
+    if (!(await haulRunning())) {
+      notifyNotRunning(tab);
+      return status;
+    }
   }
+  toast(tab, HaulRules.linksMessage(status, fit.sent, fit.total));
   return status;
 }
 
@@ -301,17 +338,15 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
       const tabId = sender.tab?.id;
       if (tabId == null) return;
       const mods = msg.mods || {};
-      if (mods.alt || mods.shift || mods.ctrl || mods.meta) hints.keys[tabId] = { mods, at: Date.now() };
-      else delete hints.keys[tabId];
-      saveHints();
+      note(tabId, "keys", mods.alt || mods.shift || mods.ctrl || mods.meta ? { mods, at: Date.now() } : null);
       return;
     }
-    case "click": {   // a real click on a link, or with a modifier key
-      const tabId = sender.tab?.id ?? null;
-      hints.clicks.push({ tabId, url: msg.url || "", mods: msg.mods || {}, at: Date.now() });
-      saveHints();
+    case "click":   // a real click on a link, or with a modifier key
+      note(sender.tab?.id, "clicks", { url: msg.url || "", mods: msg.mods || {}, at: Date.now() });
+      return;
+    case "alt-link":   // a real Alt-click on a link that the page didn't handle itself (Firefox only sends it)
       // Firefox ignores Alt-click on links (Chrome and Edge download the link): do what they do.
-      if (isFirefox && msg.link && msg.mods?.alt && /^https?:/i.test(msg.url || "")) {
+      if (isFirefox && msg.mods?.alt && /^https?:/i.test(msg.url || "")) {
         settings().then((s) => {
           if (s.bypassKey === "alt" && HaulRules.bypassHeld(msg.mods, s)) {
             restartInBrowser(msg.url, { cookieStoreId: sender.tab?.cookieStoreId, incognito: sender.tab?.incognito, referrer: sender.url });
@@ -319,10 +354,8 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
         });
       }
       return;
-    }
     case "form-post":
-      hints.posts.push({ tabId: sender.tab?.id ?? null, url: msg.url || "", at: Date.now() });
-      saveHints();
+      note(sender.tab?.id, "posts", { url: msg.url || "", at: Date.now() });
       return;
     case "download-page":
       cookieStoreFor(sender.tab)

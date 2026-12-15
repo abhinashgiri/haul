@@ -40,8 +40,7 @@ public sealed class UpdateChecker(HttpMessageHandler? handler = null)
             string? tag = root.TryGetProperty("tag_name", out var t) && t.ValueKind == JsonValueKind.String ? t.GetString() : null;
             if (tag is null || ParseTag(tag) is not { } latest || latest <= current) return null;
             string page = root.TryGetProperty("html_url", out var h) && h.ValueKind == JsonValueKind.String && h.GetString() is { } url
-                && url.StartsWith("https://github.com/", StringComparison.OrdinalIgnoreCase)
-                ? url : $"https://github.com/{Repository}/releases/tag/{Uri.EscapeDataString(tag)}";
+                && IsReleasePage(url) ? url : ReleasesPage;
             string? name = root.TryGetProperty("name", out var n) && n.ValueKind == JsonValueKind.String ? n.GetString() : null;
             return new UpdateInfo(latest, tag, page, name);
         }
@@ -50,6 +49,17 @@ public sealed class UpdateChecker(HttpMessageHandler? handler = null)
             return null;
         }
     }
+
+    /// <summary>Haul's releases on GitHub (shown when the answer's own link isn't one of Haul's release pages).</summary>
+    public static string ReleasesPage => $"https://github.com/{Repository}/releases";
+
+    /// <summary>Only a page under https://github.com/abhinashgiri/haul/releases/ is opened (no other site, repo, port or login).</summary>
+    public static bool IsReleasePage(string url) =>
+        Uri.TryCreate(url, UriKind.Absolute, out var u)
+        && u.Scheme == Uri.UriSchemeHttps && u.IsDefaultPort && u.UserInfo.Length == 0
+        && string.Equals(u.Host, "github.com", StringComparison.OrdinalIgnoreCase)
+        && u.AbsolutePath.StartsWith($"/{Repository}/releases/", StringComparison.OrdinalIgnoreCase)
+        && !u.AbsolutePath.Contains("/../", StringComparison.Ordinal);
 
     /// <summary>Whether the weekly check is due.</summary>
     public static bool IsDue(DateTimeOffset? lastCheck, DateTimeOffset now) => lastCheck is not { } last || now - last >= Interval || last > now;

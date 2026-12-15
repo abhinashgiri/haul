@@ -16,6 +16,7 @@ import { chromium } from "playwright";
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -41,6 +42,25 @@ const odd = randomBytes(3_333_333);
 fs.writeFileSync(path.join(files, "odd.bin"), odd);
 fs.writeFileSync(path.join(files, "evil.bin"), Buffer.alloc(1000, 1));
 const small = ["alt", "held", "except1", "except2", "paused", "after", "sel1", "sel2", "synthetic", "forced", "refused"];
+// A server that answers forms sent with POST with a file (rangeserver.py only does GET/HEAD); port 8790.
+const postAnswers = { "/post1.bin": randomBytes(200_000), "/post2.bin": randomBytes(200_000) };
+const postServer = http.createServer((req, res) => {
+  const data = req.method === "POST" && postAnswers[req.url];
+  req.resume();
+  if (!data) return res.writeHead(405).end();
+  res.writeHead(200, { "Content-Type": "application/octet-stream", "Content-Length": data.length,
+    "Content-Disposition": `attachment; filename="${req.url.slice(1)}"` });
+  // Slowly (about 1.5 s), so the download is still running when the extension decides what to do with it.
+  let sent = 0;
+  const step = () => {
+    if (res.destroyed) return;
+    const end = Math.min(sent + 20_000, data.length);
+    res.write(data.subarray(sent, end));
+    sent = end;
+    if (sent < data.length) setTimeout(step, 150); else res.end();
+  };
+  step();
+});
 for (const name of small) fs.writeFileSync(path.join(files, name + ".bin"), randomBytes(200_000));
 
 const children = [];
@@ -108,6 +128,7 @@ async function rulesChecks(ctx, sw) {
   check(held, "Alt held leaves the download to the browser");
   await sleep(300);
 
+  await sleep(3500);   // a bypass-key click leaves the next 3 s of downloads from its tab to the browser
   // 6. Site exceptions: the page's site (localhost, from the referrer) and the file's site.
   await setSync({ siteExceptions: "example.org\nlocalhost" });
   await tab.goto(page);
@@ -127,6 +148,12 @@ async function rulesChecks(ctx, sw) {
   await tab.goto(page);
   await tab.click("#after");
   check(await caughtByHaul("after"), "after the exceptions are removed, downloads go to Haul again");
+  // The notes about tabs survive a service-worker restart: saved (within ~1 s) per tab in storage.session.
+  await sleep(1500);
+  const saved = await sw.evaluate(async () => (await chrome.storage.session.get("hintTabs")).hintTabs || {});
+  const savedTab = Object.values(saved).find((t) => (t.requests || []).some((r) => r.url === "http://127.0.0.1:8765/after.bin"));
+  check(!!savedTab && (savedTab.clicks || []).some((c) => c.url === "http://127.0.0.1:8765/after.bin"),
+    "tab notes (page loads, link clicks) are saved per tab for a restarted service worker");
 
   // 8a. Haul answers the ping but refuses the download: the browser's own download (only paused meanwhile) carries on.
   await sw.evaluate(() => { self.__send = sendToHaul; sendToHaul = async () => { throw new Error("test: Haul refused"); }; });
@@ -135,6 +162,14 @@ async function rulesChecks(ctx, sw) {
   const refusedKept = await keptByBrowser(tab, "refused", () => tab.click("#refused"));
   await sw.evaluate(() => { sendToHaul = self.__send; });
   check(refusedKept, "Haul refuses the download: the browser finishes it itself (nothing lost)");
+
+  // 8a'. Forms sent with POST stay in the browser (Haul could only send a GET): a button, and a script's
+  // form.submit() (no submit event: noticed from the request itself).
+  await tab.goto(page);
+  check(await keptByBrowser(tab, "post1", () => tab.click("#post1")), "form sent with POST (button): the browser downloads");
+  await tab.goto(page);
+  check(await keptByBrowser(tab, "post2", () => tab.evaluate(() => document.getElementById("form2").submit())),
+    "form sent with POST (script): the browser downloads");
 
   // 8b. A page can't fake the bypass key: a script-made Alt keydown and Alt-click change nothing (Haul still catches).
   await tab.goto(page);
@@ -261,6 +296,7 @@ function check(ok, what) {
 
 try {
   start(python, ["-I", path.join(root, "Tests", "rangeserver.py"), "--port", "8765", files], "rangeserver");
+  await new Promise((resolve) => postServer.listen(8790, "127.0.0.1", resolve));
   start(python, ["-I", "-m", "http.server", "8780", "--bind", "127.0.0.1", "--directory", page], "page server");
   const bridge = start(haul, ["--bridge", "-d", out], "haul");
   bridge.stdout.on("data", (d) => { bridgeLog += d; process.stdout.write("  haul: " + d); });
@@ -332,6 +368,7 @@ try {
   failed++;
 } finally {
   stopAll();
+  postServer.close();
   await sleep(500);
   fs.rmSync(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 500 });
 }

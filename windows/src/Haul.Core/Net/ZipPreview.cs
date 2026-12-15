@@ -67,18 +67,41 @@ public static class ZipPreview
         }
     }
 
+    const string Damaged = "This ZIP archive is damaged.";
+
+    /// <summary>
+    /// Every number in the archive is untrusted: offsets, sizes and counts are checked against the file before any
+    /// read, without arithmetic that can overflow, and anything impossible gives a "damaged" result. Only network
+    /// errors (<see cref="HaulException"/>), <see cref="RangeRefusedException"/> and cancellation leave this method.
+    /// </summary>
     internal static async Task<ZipListing> ListAsync(RangeReader reader, long size, int maxDirectoryBytes, CancellationToken ct)
     {
+        try
+        {
+            return await ParseAsync(reader, size, maxDirectoryBytes, ct).ConfigureAwait(false);
+        }
+        catch (Exception e) when (e is ArgumentException or OverflowException or IndexOutOfRangeException or InvalidCastException
+                                      or FormatException or DecoderFallbackException)
+        {
+            // A check below was missed: still never crash the caller on a hostile archive.
+            return ZipListing.Fail(Damaged, size);
+        }
+    }
+
+    static async Task<ZipListing> ParseAsync(RangeReader reader, long size, int maxDirectoryBytes, CancellationToken ct)
+    {
+        if (size < EocdSize) return ZipListing.Fail("This is not a ZIP archive.", size);
         int tailLength = (int)Math.Min(size, EocdSize + 0xFFFF + Zip64LocatorSize);
         long tailStart = size - tailLength;
         byte[] tail = await reader.ReadAsync(tailStart, tailLength, ct).ConfigureAwait(false);
+        if (tail.Length != tailLength) return ZipListing.Fail(Damaged, size);
 
         int eocd = FindEocd(tail);
         if (eocd < 0) return ZipListing.Fail("This is not a ZIP archive (or it is damaged).", size);
         var e = tail.AsSpan(eocd);
         ushort disk = U16(e, 4), directoryDisk = U16(e, 6);
-        long total = U16(e, 10);
-        long directorySize = U32(e, 12), directoryOffset = U32(e, 16);
+        ulong total = U16(e, 10);
+        ulong directorySize = U32(e, 12), directoryOffset = U32(e, 16);
         int commentLength = U16(e, 20);
         string comment = DecodeName(e.Slice(EocdSize, Math.Min(commentLength, e.Length - EocdSize)), utf8: false);
         long eocdAbsolute = tailStart + eocd;
@@ -89,26 +112,27 @@ public static class ZipPreview
         byte[]? locator = eocd >= Zip64LocatorSize ? tail[(eocd - Zip64LocatorSize)..eocd]
             : eocdAbsolute >= Zip64LocatorSize ? await reader.ReadAsync(eocdAbsolute - Zip64LocatorSize, Zip64LocatorSize, ct).ConfigureAwait(false)
             : null;
-        if (locator is not null && U32(locator, 0) == Zip64LocatorSignature)
+        if (locator is { Length: Zip64LocatorSize } && U32(locator, 0) == Zip64LocatorSignature)
         {
-            long recordOffset = (long)U64(locator, 8);
             long locatorAbsolute = eocdAbsolute - Zip64LocatorSize;
-            // Self-extracting archives: offsets can be relative to the ZIP part; the record ends at the locator.
-            if (recordOffset + Zip64EocdSize > locatorAbsolute || recordOffset < 0) recordOffset = locatorAbsolute - Zip64EocdSize;
-            if (recordOffset < 0) return ZipListing.Fail("This ZIP archive is damaged.", size);
-            byte[] record = await Slice(reader, tail, tailStart, recordOffset, Zip64EocdSize, ct).ConfigureAwait(false);
-            if (U32(record, 0) != Zip64EocdSignature)
+            // The record must end at or before the locator. Self-extracting archives: offsets can be relative to the
+            // ZIP part; then the record is the one that ends right at the locator.
+            long lastRecordStart = locatorAbsolute - Zip64EocdSize;
+            if (lastRecordStart < 0) return ZipListing.Fail("This ZIP64 archive is damaged.", size);
+            ulong declared = U64(locator, 8);
+            long recordOffset = declared <= (ulong)lastRecordStart ? (long)declared : lastRecordStart;
+            byte[] record = await Slice(reader, tail, tailStart, size, recordOffset, Zip64EocdSize, ct).ConfigureAwait(false);
+            if (U32(record, 0) != Zip64EocdSignature && recordOffset != lastRecordStart)
             {
-                long fixedOffset = locatorAbsolute - Zip64EocdSize;
-                record = await Slice(reader, tail, tailStart, fixedOffset, Zip64EocdSize, ct).ConfigureAwait(false);
-                if (U32(record, 0) != Zip64EocdSignature) return ZipListing.Fail("This ZIP64 archive is damaged.", size);
-                recordOffset = fixedOffset;
+                recordOffset = lastRecordStart;
+                record = await Slice(reader, tail, tailStart, size, recordOffset, Zip64EocdSize, ct).ConfigureAwait(false);
             }
+            if (U32(record, 0) != Zip64EocdSignature) return ZipListing.Fail("This ZIP64 archive is damaged.", size);
             disk = (ushort)Math.Min(U32(record, 16), ushort.MaxValue);
             directoryDisk = (ushort)Math.Min(U32(record, 20), ushort.MaxValue);
-            total = (long)U64(record, 32);
-            directorySize = (long)U64(record, 40);
-            directoryOffset = (long)U64(record, 48);
+            total = U64(record, 32);
+            directorySize = U64(record, 40);
+            directoryOffset = U64(record, 48);
             directoryEnd = recordOffset;
         }
         else if (needs64)
@@ -118,26 +142,34 @@ public static class ZipPreview
 
         if (disk != 0 || directoryDisk != 0)
             return ZipListing.Fail("This is one part of a split archive (.z01, .z02…); its contents can't be listed on their own.", size);
-        if (directorySize > maxDirectoryBytes)
-            return ZipListing.Fail($"This archive lists too many files to preview ({Format.Bytes(directorySize)} of file names).", size);
-        if (directorySize < 0 || directorySize > directoryEnd) return ZipListing.Fail("This ZIP archive is damaged.", size);
+        // All three are unsigned here, so values past long.MaxValue can't turn negative.
+        if (directorySize > (ulong)directoryEnd) return ZipListing.Fail(Damaged, size);
+        if (directorySize > (ulong)maxDirectoryBytes)
+            return ZipListing.Fail($"This archive lists too many files to preview ({Format.Bytes((long)directorySize)} of file names).", size);
+        // Each entry takes at least 46 bytes, so a count the directory can't hold is a lie.
+        if (total > directorySize / 46) return ZipListing.Fail(Damaged, size);
         // Data in front of the archive (self-extracting .exe): the directory ends where the end record starts.
-        long shift = directoryEnd - (directoryOffset + directorySize);
-        if (shift != 0) directoryOffset = directoryEnd - directorySize;
-        if (directoryOffset < 0) return ZipListing.Fail("This ZIP archive is damaged.", size);
+        long length = (long)directorySize;
+        long start = directoryEnd - length;
+        if (directoryOffset != (ulong)start) directoryOffset = (ulong)start;
 
-        byte[] directory = directorySize == 0 ? []
-            : await Slice(reader, tail, tailStart, directoryOffset, (int)directorySize, ct).ConfigureAwait(false);
-        var entries = ParseDirectory(directory, total);
+        byte[] directory = length == 0 ? []
+            : await Slice(reader, tail, tailStart, size, start, (int)length, ct).ConfigureAwait(false);
+        var entries = ParseDirectory(directory, (long)total);
         if (entries is null) return ZipListing.Fail("This ZIP archive is damaged (its list of files can't be read).", size);
         return new ZipListing(true, null, size, entries, comment);
     }
 
-    static async Task<byte[]> Slice(RangeReader reader, byte[] tail, long tailStart, long offset, int count, CancellationToken ct)
+    /// <summary>Bytes [offset, offset+count) of the file, from the tail already read when possible. The caller has
+    /// checked the range; this checks it again (without overflow) so a slip can never read outside the file.</summary>
+    static async Task<byte[]> Slice(RangeReader reader, byte[] tail, long tailStart, long fileSize, long offset, int count, CancellationToken ct)
     {
-        if (offset >= tailStart && offset + count <= tailStart + tail.Length)
-            return tail.AsSpan((int)(offset - tailStart), count).ToArray();
-        return await reader.ReadAsync(offset, count, ct).ConfigureAwait(false);
+        if (offset < 0 || count < 0 || offset > fileSize || count > fileSize - offset) throw new ArgumentOutOfRangeException(nameof(offset));
+        if (offset >= tailStart && offset - tailStart <= tail.Length - count)
+            return tail.AsSpan(checked((int)(offset - tailStart)), count).ToArray();
+        byte[] bytes = await reader.ReadAsync(offset, count, ct).ConfigureAwait(false);
+        if (bytes.Length != count) throw new ArgumentOutOfRangeException(nameof(count));
+        return bytes;
     }
 
     /// <summary>The end record nearest the end whose comment reaches exactly to the end (else the last plausible one).</summary>
@@ -156,7 +188,8 @@ public static class ZipPreview
 
     internal static List<ZipEntry>? ParseDirectory(ReadOnlySpan<byte> d, long expected)
     {
-        var entries = new List<ZipEntry>((int)Math.Min(expected, 100_000));
+        if (expected < 0) return null;
+        var entries = new List<ZipEntry>((int)Math.Min(expected, Math.Min(d.Length / 46, 100_000)));
         int p = 0;
         while (p + 46 <= d.Length && entries.Count < expected)
         {
@@ -181,12 +214,13 @@ public static class ZipPreview
                 {
                     case 0x0001: // ZIP64: the 64-bit values for the fields that were 0xFFFFFFFF, in order
                         int at = 0;
-                        if (size == 0xFFFFFFFF && at + 8 <= data.Length) { size = (long)U64(data, at); at += 8; }
-                        if (compressed == 0xFFFFFFFF && at + 8 <= data.Length) { compressed = (long)U64(data, at); at += 8; }
+                        if (size == 0xFFFFFFFF && at + 8 <= data.Length) { size = Signed(U64(data, at)); at += 8; }
+                        if (compressed == 0xFFFFFFFF && at + 8 <= data.Length) { compressed = Signed(U64(data, at)); at += 8; }
+                        if (size < 0 || compressed < 0) return null;
                         break;
                     case 0x000a when data.Length >= 32 && U16(data, 4) == 1 && U16(data, 6) >= 24: // NTFS times
-                        long fileTime = (long)U64(data, 8);
-                        if (fileTime > 0 && fileTime < DateTime.MaxValue.ToFileTime()) modified = DateTime.FromFileTime(fileTime);
+                        long fileTime = Signed(U64(data, 8));
+                        if (fileTime > 0 && fileTime < MaxFileTime) modified = DateTime.FromFileTime(fileTime);
                         break;
                     case 0x5455 when data.Length >= 5 && (data[0] & 1) != 0: // Unix time
                         modified = DateTimeOffset.FromUnixTimeSeconds(BinaryPrimitives.ReadInt32LittleEndian(data[1..])).LocalDateTime;
@@ -221,6 +255,12 @@ public static class ZipPreview
         if (day == 0 || month is 0 or > 12 || hour > 23 || minute > 59 || second > 59 || day > DateTime.DaysInMonth(year, month)) return null;
         return new DateTime(year, month, day, hour, minute, second, DateTimeKind.Local);
     }
+
+    /// <summary>Year 9000: far from DateTime's end, so the conversion to local time can't overflow.</summary>
+    static readonly long MaxFileTime = new DateTime(9000, 1, 1, 0, 0, 0, DateTimeKind.Utc).ToFileTimeUtc();
+
+    /// <summary>A 64-bit size or time from the archive; -1 (rejected by the caller) when it doesn't fit a long.</summary>
+    static long Signed(ulong value) => value > long.MaxValue ? -1 : (long)value;
 
     static ushort U16(ReadOnlySpan<byte> b, int at) => BinaryPrimitives.ReadUInt16LittleEndian(b[at..]);
     static uint U32(ReadOnlySpan<byte> b, int at) => BinaryPrimitives.ReadUInt32LittleEndian(b[at..]);

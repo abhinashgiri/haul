@@ -4,6 +4,52 @@ using Haul.Core.App;
 
 namespace Haul.Core.Grabber;
 
+/// <summary>
+/// File addresses a project has found, oldest first (saved as a JSON array in that order), with fast lookups.
+/// <see cref="TrimTo"/> forgets the oldest.
+/// </summary>
+public sealed class SeenAddresses : ICollection<string>
+{
+    readonly List<string> _order = [];
+    readonly HashSet<string> _set = new(StringComparer.Ordinal);
+
+    public int Count => _order.Count;
+    public bool IsReadOnly => false;
+    public bool Contains(string url) => _set.Contains(url);
+
+    /// <summary>Adds at the newest end; false (and no change of age) when already known.</summary>
+    public bool Add(string url)
+    {
+        if (!_set.Add(url)) return false;
+        _order.Add(url);
+        return true;
+    }
+
+    void ICollection<string>.Add(string url) => Add(url);
+
+    public bool Remove(string url)
+    {
+        if (!_set.Remove(url)) return false;
+        _order.Remove(url);
+        return true;
+    }
+
+    public void Clear() { _order.Clear(); _set.Clear(); }
+
+    /// <summary>Keeps the newest <paramref name="max"/> addresses.</summary>
+    public void TrimTo(int max)
+    {
+        int extra = _order.Count - Math.Max(0, max);
+        if (extra <= 0) return;
+        foreach (var old in _order.Take(extra)) _set.Remove(old);
+        _order.RemoveRange(0, extra);
+    }
+
+    public void CopyTo(string[] array, int index) => _order.CopyTo(array, index);
+    public IEnumerator<string> GetEnumerator() => _order.GetEnumerator();
+    System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
+}
+
 public enum GrabberScheduleKind { Off, Daily, Weekly, EveryHours }
 
 /// <summary>When a saved grabber project runs by itself (IDM's scheduled grabber projects).</summary>
@@ -62,7 +108,7 @@ public sealed class GrabberProject
     /// <summary>One line about the last run, for the window.</summary>
     public string? LastResult { get; set; }
     /// <summary>File addresses found by earlier runs (added, or already in the list); never added again.</summary>
-    public HashSet<string> Seen { get; set; } = new(StringComparer.Ordinal);
+    public SeenAddresses Seen { get; set; } = [];
 
     public GrabberOptions ToOptions(string? cookies = null) => new()
     {
@@ -208,7 +254,7 @@ public sealed class GrabberProjects
         {
             var p = JsonSerializer.Deserialize<GrabberProject>(File.ReadAllText(file), Json);
             if (p is null || string.IsNullOrWhiteSpace(p.Id)) return null;
-            p.Seen = new HashSet<string>(p.Seen ?? [], StringComparer.Ordinal);
+            p.Seen ??= [];
             p.Schedule ??= new GrabberSchedule();
             p.Schedule.Days ??= [];
             p.Extensions ??= [];
@@ -232,21 +278,37 @@ public sealed class GrabberProjects
         }
     }
 
-    public GrabberProject? Rename(string id, string name)
+    /// <summary>
+    /// Reads the saved project, changes it and saves it, all under one lock, so changes from a window and a
+    /// scheduled run never overwrite each other. Null (nothing written) when the project was deleted.
+    /// </summary>
+    public GrabberProject? Update(string id, Action<GrabberProject> change)
     {
-        if (Get(id) is not { } p || string.IsNullOrWhiteSpace(name)) return null;
-        p.Name = name.Trim();
-        Save(p);
-        return p;
+        lock (_lock)
+        {
+            if (Get(id) is not { } p) return null;
+            change(p);
+            Save(p);
+            return p;
+        }
     }
+
+    public GrabberProject? Rename(string id, string name) =>
+        string.IsNullOrWhiteSpace(name) ? null : Update(id, p => p.Name = name.Trim());
 
     public bool Delete(string id)
     {
-        string path = PathFor(id);
-        if (!File.Exists(path)) return false;
-        File.Delete(path);
-        return true;
+        lock (_lock)
+        {
+            string path = PathFor(id);
+            if (!File.Exists(path)) return false;
+            File.Delete(path);
+            return true;
+        }
     }
+
+    /// <summary>Adds the links to the store (tests replace it to make some adds fail).</summary>
+    internal Func<DownloadStore, IEnumerable<LinkEntry>, LinkAddOptions, LinkAddResult> AddLinks { get; set; } = LinkLists.AddToStore;
 
     /// <summary>Projects whose scheduled time has come (and that aren't running now).</summary>
     public IReadOnlyList<GrabberProject> DueProjects(DateTimeOffset now, TimeZoneInfo? zone = null)
@@ -286,8 +348,11 @@ public sealed class GrabberProjects
         }
         try
         {
-            // Work on the saved copy when there is one, so edits in an open window don't race with the run.
-            var p = Get(project.Id) ?? project;
+            // Read the saved copy for the grab's choices; what the run learns is merged into a fresh copy at the end.
+            var saved = Get(project.Id);
+            bool savedAtStart = saved is not null;
+            var p = saved ?? project;
+            var newlySeen = new List<string>();
             GrabberProjectRun run;
             try
             {
@@ -296,7 +361,8 @@ public sealed class GrabberProjects
                     return Finish(new GrabberProjectRun(p.Id, p.Name, result.Files.Count, 0, true, "Stopped before it finished; nothing was added."));
 
                 var fresh = result.Files.Where(f => !p.Seen.Contains(f.Url.AbsoluteUri)).ToList();
-                var added = fresh.Count == 0 ? new LinkAddResult(0, 0, 0, []) : LinkLists.AddToStore(store, fresh.Select(f => new LinkEntry
+                var inListBefore = store.Items.Select(i => i.Url).ToHashSet(StringComparer.Ordinal);
+                var added = fresh.Count == 0 ? new LinkAddResult(0, 0, 0, []) : AddLinks(store, fresh.Select(f => new LinkEntry
                 {
                     Url = f.Url.AbsoluteUri,
                     FileName = f.FileName,
@@ -312,8 +378,9 @@ public sealed class GrabberProjects
                     SkipExisting = true,
                     Start = p.StartDownloads,
                 });
-                foreach (var f in result.Files) p.Seen.Add(f.Url.AbsoluteUri);
-                if (p.Seen.Count > MaxSeen) p.Seen = p.Seen.Skip(p.Seen.Count - MaxSeen).ToHashSet(StringComparer.Ordinal);
+                // Seen = added now, or already in the download list. A file whose add failed is tried again next run.
+                var addedUrls = added.Items.Select(i => i.Url).ToHashSet(StringComparer.Ordinal);
+                newlySeen.AddRange(fresh.Select(f => f.Url.AbsoluteUri).Where(u => addedUrls.Contains(u) || inListBefore.Contains(u)));
                 string summary = $"{result.Files.Count:N0} file(s) found on {result.PagesRead:N0} page(s); {added.Added:N0} new added.";
                 run = new GrabberProjectRun(p.Id, p.Name, result.Files.Count, added.Added, false, summary);
             }
@@ -325,10 +392,18 @@ public sealed class GrabberProjects
             {
                 return Finish(new GrabberProjectRun(p.Id, p.Name, 0, 0, true, "Stopped before it finished; nothing was added."));
             }
-            // Record the run even when it failed, so a broken site isn't retried every minute.
-            p.LastRun = _time.GetLocalNow();
-            p.LastResult = run.Summary;
-            Save(p);
+            // Record the run even when it failed, so a broken site isn't retried every minute. Merge into the
+            // project as saved now (renamed or edited meanwhile); a project deleted meanwhile stays deleted.
+            var now = _time.GetLocalNow();
+            void Merge(GrabberProject q)
+            {
+                foreach (var u in newlySeen) q.Seen.Add(u);
+                q.Seen.TrimTo(MaxSeen);
+                q.LastRun = now;
+                q.LastResult = run.Summary;
+            }
+            if (savedAtStart) Update(p.Id, Merge);   // null = deleted meanwhile: nothing is written back
+            else Merge(project);                     // a project that was never saved: only the caller's copy
             return Finish(run);
         }
         finally

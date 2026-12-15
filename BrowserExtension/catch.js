@@ -53,10 +53,15 @@
       return;
     }
     if (e.type === "mousedown" || (e.type === "click" && !url)) report(mods);
-    // A plain-left-button click on a link (not one the page already handled) is what may start a download.
-    const link = e.type !== "mousedown" && !!url && !e.defaultPrevented;
-    send({ type: "click", url, mods, button: e.button, link: link && e.button === 0 && e.type === "click" });
+    send({ type: "click", url, mods, button: e.button });
+    // An Alt-click with the left button on a link: Firefox does nothing with it, so the extension downloads the link
+    // there. Only if the page didn't handle the click itself: that is known once the click has gone through every
+    // listener (this one runs first, in the capture phase), so look after it.
+    if (e.type === "click" && e.button === 0 && url && mods.alt && isFirefox) {
+      setTimeout(() => { if (!e.defaultPrevented) send({ type: "alt-link", url, mods }); }, 0);
+    }
   }
+  const isFirefox = chrome.runtime.getURL("").startsWith("moz-extension:");
   addEventListener("mousedown", onPointer, true);
   addEventListener("click", onPointer, true);
   addEventListener("auxclick", onPointer, true);

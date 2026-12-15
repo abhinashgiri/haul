@@ -384,7 +384,7 @@ public static partial class LinkLists
             Size = i.Size,
             Kind = i.Kind == DownloadKind.Video ? "video" : null,
             Quality = i.Kind == DownloadKind.Video ? i.QualityId : null,
-            Title = i.Kind == DownloadKind.Video ? i.Title : null,
+            Title = i.Kind == DownloadKind.Video && i.Title is { } t ? LinkCredentials.Redact(t) : null,
         }).ToList();
 
     /// <summary>
@@ -539,6 +539,8 @@ public static partial class LinkLists
     {
         Url = WithoutUserInfo(e.Url),
         Referrer = e.Referrer is null ? null : WithoutUserInfo(e.Referrer),
+        Title = e.Title is null ? null : LinkCredentials.Redact(e.Title),   // older lists used the link (with its login) as title
+        FileName = e.FileName is null ? null : LinkCredentials.Redact(e.FileName),
         Cookies = null,
     };
 

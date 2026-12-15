@@ -198,6 +198,95 @@ public class GrabberTestsProjects
         Assert.NotEqual(DownloadState.Scheduled, f.Store.Items.Single().State);
     }
 
+    static GrabberProject ZipProject(SiteServer site, string name, string? queue = null)
+    {
+        var p = new GrabberProject { Name = name, QueueId = queue };
+        p.SetOptions(new GrabberOptions { StartUrl = site.Url(), Depth = 1, Extensions = FileTypes.ParseList("zip"), PerHostDelay = TimeSpan.Zero });
+        return p;
+    }
+
+    [Fact]
+    public async Task ChangesMadeDuringARunAreKeptAndDeletedProjectsStayDeleted()
+    {
+        using var site = new SiteServer("--delay", "0.4");
+        using var f = new AppFixture();
+        var projects = new GrabberProjects(Path.Combine(f.Root, "Grabber projects"));
+
+        var p = ZipProject(site, "Before");
+        p.Schedule = new GrabberSchedule { Kind = GrabberScheduleKind.EveryHours, Hours = 2 };
+        projects.Save(p);
+        var running = projects.RunAsync(p, f.Store);
+        await Task.Delay(150);
+        Assert.True(projects.IsRunning(p.Id));
+        projects.Rename(p.Id, "After");
+        projects.Update(p.Id, q => { q.Folder = Path.Combine(f.Downloads, "New"); q.Schedule.Hours = 5; });
+        var run = await running;
+        Assert.Equal(3, run.Added);
+        var saved = projects.Get(p.Id)!;
+        Assert.Equal("After", saved.Name);                                  // the rename survived the run
+        Assert.Equal(Path.Combine(f.Downloads, "New"), saved.Folder);
+        Assert.Equal(5, saved.Schedule.Hours);
+        Assert.NotNull(saved.LastRun);                                     // and the run's results were merged in
+        Assert.Equal(3, saved.Seen.Count);
+
+        var gone = ZipProject(site, "Deleted while running");
+        gone.Schedule = new GrabberSchedule { Kind = GrabberScheduleKind.EveryHours, Hours = 1 };
+        projects.Save(gone);
+        var running2 = projects.RunAsync(gone, f.Store);
+        await Task.Delay(150);
+        Assert.True(projects.Delete(gone.Id));
+        await running2;
+        Assert.Null(projects.Get(gone.Id));                                 // not written back, so its schedule stopped
+        Assert.DoesNotContain(projects.List(), x => x.Id == gone.Id);
+    }
+
+    [Fact]
+    public void SeenForgetsTheOldestAndKeepsItsOrderOnDisk()
+    {
+        var seen = new SeenAddresses();
+        foreach (var u in new[] { "u1", "u2", "u3", "u4", "u5" }) seen.Add(u);
+        Assert.False(seen.Add("u2"));                // already known: doesn't become newer
+        seen.TrimTo(3);
+        Assert.Equal(["u3", "u4", "u5"], seen);
+        Assert.DoesNotContain("u1", seen);
+        Assert.True(seen.Add("u1"));                 // forgotten, so new again, at the newest end
+        seen.TrimTo(3);
+        Assert.Equal(["u4", "u5", "u1"], seen);
+        Assert.True(seen.Remove("u5"));
+        Assert.Equal(["u4", "u1"], seen);
+
+        using var f = new AppFixture();
+        var projects = new GrabberProjects(Path.Combine(f.Root, "Grabber projects"));
+        var p = new GrabberProject { StartUrl = "https://x.test/", Seen = ["z", "a", "m"] };
+        projects.Save(p);
+        Assert.Equal(["z", "a", "m"], projects.Get(p.Id)!.Seen);
+    }
+
+    [Fact]
+    public async Task FilesWhoseAddFailedAreTriedAgain()
+    {
+        using var site = new SiteServer();
+        using var f = new AppFixture();
+        var projects = new GrabberProjects(Path.Combine(f.Root, "Grabber projects"));
+        var p = ZipProject(site, "Flaky adds");
+        projects.Save(p);
+        f.Add(site.Url("files/a.zip").AbsoluteUri, b => b.Start = false);   // already in the list: counts as seen
+
+        // open.zip fails to be added this time.
+        projects.AddLinks = (store, links, options) => LinkLists.AddToStore(store, links.Where(l => !l.Url.Contains("open.zip")), options);
+        var first = await projects.RunAsync(p, f.Store);
+        Assert.Equal(1, first.Added);                                       // report.zip
+        var seen = projects.Get(p.Id)!.Seen;
+        Assert.Contains(site.Url("files/a.zip").AbsoluteUri, seen);
+        Assert.DoesNotContain(seen, u => u.Contains("open.zip"));
+
+        projects.AddLinks = LinkLists.AddToStore;
+        var second = await projects.RunAsync(p, f.Store);
+        Assert.Equal(1, second.Added);                                      // open.zip, now that adding works
+        Assert.Contains(f.Store.Items, i => i.FileName == "open.zip");
+        Assert.Equal(3, projects.Get(p.Id)!.Seen.Count);
+    }
+
     [Fact]
     public async Task CancelledOrFailedRuns()
     {

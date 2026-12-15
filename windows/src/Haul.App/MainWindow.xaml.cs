@@ -479,7 +479,13 @@ public partial class MainWindow : Window
     void Pause_Click(object sender, RoutedEventArgs e) { foreach (var id in SelectedIds()) _app.Store.Pause(id); }
     void StopAll_Click(object sender, RoutedEventArgs e) => _app.Store.PauseAll();
     void ResumeAll_Click(object sender, RoutedEventArgs e) => _app.Store.ResumeAll();
-    void StartNow_Click(object sender, RoutedEventArgs e) { foreach (var id in SelectedIds()) _app.Store.StartNow(id); }
+    void StartNow_Click(object sender, RoutedEventArgs e)
+    {
+        foreach (var id in SelectedIds()) _app.Store.StartNow(id);
+        if (_app.Store.QuotaResumesAt is { } at)
+            MessageBox.Show(this, $"The download quota is used up, so downloads wait until {at.ToLocalTime():HH:mm} and then start by themselves.\n\n" +
+                "To download now, raise or turn off the quota in Settings › Connections.", "Haul", MessageBoxButton.OK, MessageBoxImage.Information);
+    }
     void Scheduler_Click(object sender, RoutedEventArgs e) => _app.ShowSettings("queues");
     void Settings_Click(object sender, RoutedEventArgs e) => _app.ShowSettings();
     void SelectAll_Click(object sender, RoutedEventArgs e) { List.SelectAll(); List.Focus(); }

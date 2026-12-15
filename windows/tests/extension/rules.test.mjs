@@ -82,8 +82,8 @@ test("forms sent with POST", () => {
   const url = item().url;
   assert.equal(skip({}, {}, { posts: [{ url, at: now - 8000 }] }), "form sent with POST");
   assert.equal(skip({}, {}, { posts: [{ url: "https://x/form", at: now - 8000 }] }), "");
-  assert.equal(skip({}, {}, { tabId: 2, posts: [{ tabId: 2, url: "https://x/form", at: now - 1000 }] }), "form sent with POST");
-  assert.equal(skip({}, {}, { tabId: 5, posts: [{ tabId: 2, url: "https://x/form", at: now - 1000 }] }), "");
+  assert.equal(skip({}, {}, { tabId: 2, posts: [{ tabId: 2, url: "https://x/form", at: now - 1000 }] }), "");   // another address
+  assert.equal(skip({ finalUrl: "https://cdn.example.com/after-redirect.zip" }, {}, { posts: [{ url, at: now - 1000 }] }), "form sent with POST");
 });
 
 test("site exceptions: download host, redirect host, page (referrer) host, the download's own tab", () => {
@@ -108,4 +108,43 @@ test("site patterns", () => {
   assert.equal(R.siteForUrl("https://www.example.com/a"), "example.com");
   assert.equal(R.siteForUrl("chrome://extensions"), "");
   assert.equal(R.removeSites("example.com, a.com # note\nb.com\n# hi\n*.x.org", ["a.com", "b.com"]), "example.com # note\n# hi\n*.x.org");
+});
+
+test("page links: the /links body fits the bridge's 2 MiB of UTF-8 (texts dropped first, then the last links)", () => {
+  const page = { pageUrl: "https://example.com/", pageTitle: "東京", referrer: "https://example.com/", userAgent: "UA" };
+  const small = R.fitLinks({ ...page, links: [{ url: "https://example.com/a", text: "東京" }] });
+  assert.deepEqual([small.sent, small.total, small.textsDropped], [1, 1, false]);
+  assert.deepEqual(JSON.parse(small.json).links, [{ url: "https://example.com/a", text: "東京" }]);
+
+  // 5,000 links with 300 CJK characters each: ~4.5 MB of UTF-8 although JSON.stringify(...).length is only ~1.7 M.
+  const cjk = "東".repeat(300);
+  const links = Array.from({ length: 5000 }, (_, i) => ({ url: `https://example.com/files/${i}.zip`, text: cjk }));
+  assert.ok(JSON.stringify(links).length < 2 * 1024 * 1024);
+  const texts = R.fitLinks({ ...page, links });
+  assert.equal(texts.textsDropped, true);
+  assert.equal(texts.sent, 5000);
+  assert.ok(R.utf8Length(texts.json) <= R.LINKS_MAX_BYTES);
+
+  // Long addresses: only the first links that fit, in page order.
+  const long = Array.from({ length: 5000 }, (_, i) => ({ url: `https://example.com/${i}/${"東".repeat(200)}` }));
+  const cut = R.fitLinks({ ...page, links: long });
+  assert.ok(cut.sent > 1000 && cut.sent < 5000, String(cut.sent));
+  assert.ok(R.utf8Length(cut.json) <= R.LINKS_MAX_BYTES);
+  assert.ok(R.utf8Length(R.fitLinks({ ...page, links: long.slice(0, cut.sent + 1) }).json) <= R.LINKS_MAX_BYTES);
+  assert.deepEqual(JSON.parse(cut.json).links.map((l) => l.url), long.slice(0, cut.sent).map((l) => l.url));
+
+  // More than 5,000: the first 5,000.
+  const many = R.fitLinks({ ...page, links: Array.from({ length: 6000 }, (_, i) => ({ url: `https://e.com/${i}` })) });
+  assert.deepEqual([many.sent, many.total], [5000, 6000]);
+});
+
+test("page links: what the user is told for each answer", () => {
+  assert.match(R.linksMessage(200, 12, 12), /^Sent 12 links to Haul/);
+  assert.match(R.linksMessage(200, 1, 1), /^Sent 1 link to Haul/);
+  assert.match(R.linksMessage(200, 4000, 5000), /first 4000 of 5000/);
+  for (const status of [0, 404, 501]) assert.match(R.linksMessage(status, 3, 3), /can't pick from page links yet/);
+  assert.match(R.linksMessage(413, 3, 3), /too many links/);
+  assert.match(R.linksMessage(400, 3, 3), /couldn't read the links/);
+  assert.match(R.linksMessage(500, 3, 3), /error 500/);
+  for (const status of [400, 413, 500]) assert.doesNotMatch(R.linksMessage(status, 3, 3), /can't pick from page links yet/);
 });

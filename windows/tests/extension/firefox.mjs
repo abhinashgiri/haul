@@ -36,7 +36,7 @@ fs.mkdirSync(files);
 fs.mkdirSync(out);
 const odd = randomBytes(3_333_333);
 fs.writeFileSync(path.join(files, "odd.bin"), odd);
-for (const name of ["alt", "except1", "synthetic"]) fs.writeFileSync(path.join(files, name + ".bin"), randomBytes(200_000));
+for (const name of ["alt", "except1", "synthetic", "handled", "refused"]) fs.writeFileSync(path.join(files, name + ".bin"), randomBytes(200_000));
 
 // The Firefox package, unpacked.
 execFileSync(process.execPath, [path.join(root, "BrowserExtension", "tools", "package.mjs"), "--out", path.join(work, "pkg"), "--unpacked"]);
@@ -228,6 +228,7 @@ try {
     await sleep(1000);
     check(altDone && !bridgeLog.includes("/alt.bin"), "Alt-click: Firefox downloads the link itself");
 
+    await sleep(3500);   // an Alt-click leaves the next 3 s of downloads from its tab to the browser
     // Settings work in Firefox (storage.sync without a Firefox account) and a site exception is honoured.
     await rdp.inAddon(id, `await chrome.storage.sync.set({ siteExceptions: "localhost" }); return true;`);
     await tab.goto(rules);
@@ -251,6 +252,25 @@ try {
     const byAddon = await rdp.inAddon(id,
       `return (await chrome.downloads.search({ url: "http://127.0.0.1:8765/synthetic.bin" })).filter((d) => d.byExtensionId).length;`);
     check(caught && byAddon === 0, `a page's fake Alt-click neither starts a Firefox download nor stops Haul catching (${caught}, ${byAddon})`);
+
+    // The page handles Alt-click on this link itself: the extension leaves it alone.
+    await tab.goto(rules);
+    await tab.click("#handled", { modifiers: ["Alt"] });
+    await sleep(2000);
+    const handled = await rdp.inAddon(id, `return (await chrome.downloads.search({ url: "http://127.0.0.1:8765/handled.bin" })).length;`);
+    check(handled === 0 && !bridgeLog.includes("/handled.bin"), "Alt-click the page handles itself: no download");
+
+    await sleep(3500);
+    // Haul answers the ping but refuses the download (after Firefox's was cancelled): Firefox downloads it again,
+    // in the same container/private window, so nothing is lost.
+    await rdp.inAddon(id, `window.__send = sendToHaul; sendToHaul = async () => { throw new Error("test: Haul refused"); }; return true;`);
+    await tab.goto(rules);
+    await tab.evaluate(() => { const a = document.getElementById("after"); a.id = "refused"; a.href = "http://127.0.0.1:8765/refused.bin"; });
+    await tab.click("#refused");
+    const refused = await until(async () => (await rdp.inAddon(id,
+      `return (await chrome.downloads.search({ url: "http://127.0.0.1:8765/refused.bin" })).some((d) => d.state === "complete");`)), 15000);
+    await rdp.inAddon(id, `sendToHaul = window.__send; return true;`);
+    check(refused && !bridgeLog.includes("/refused.bin"), "Haul refuses the download: Firefox downloads it after all");
 
     // "Download all links on this page": haul --bridge has no list window → the user is told.
     await tab.goto(rules);

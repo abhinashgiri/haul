@@ -109,13 +109,20 @@ public sealed partial class SystemActions(Dispatcher ui, Func<AppSettings> setti
         Task.Run(async () =>
         {
             string name = Path.GetFileName(path);
+            if (!Antivirus.IsAllowedProgram(program))
+            {
+                problem("Antivirus check didn't run", Antivirus.NotAllowedMessage + " (Settings › Notifications)");
+                return;
+            }
             try
             {
-                var info = new ProcessStartInfo(program, Antivirus.Arguments(arguments, path))
+                var info = new ProcessStartInfo(program)
                 {
                     UseShellExecute = false, CreateNoWindow = true, WindowStyle = ProcessWindowStyle.Hidden,
                     RedirectStandardOutput = true, RedirectStandardError = true,
                 };
+                // One entry per argument: the file name is never re-parsed by a shell.
+                foreach (var a in Antivirus.ArgumentList(arguments, path)) info.ArgumentList.Add(a);
                 using var process = Process.Start(info);
                 if (process is null) return;
                 var output = process.StandardOutput.ReadToEndAsync();

@@ -289,6 +289,14 @@ public sealed class DownloadStore : IDisposable
         item.State = DownloadState.Queued;
         item.Error = null;
         ResetRetries(item);
+        // "Start now" skips the queue's limits, but not the download quota: it waits like the others (the UI says until when).
+        if (QuotaHolds(_settings.Current) && _quotaUntil is { } until)
+        {
+            item.Note = QuotaNote(until);
+            Emit(Event.Changed, item);
+            MarkDirty();
+            return;
+        }
         if (!_jobs.ContainsKey(id)) StartJob(item);
         else Emit(Event.Changed, item);   // still stopping; Pump restarts it when it has
         MarkDirty();
@@ -985,16 +993,17 @@ public sealed class DownloadStore : IDisposable
         long delta = received - job.LastReceived;
         job.LastReceived = received;
         var quota = _settings.Current.Quota;
-        if (!quota.Enabled || delta <= 0 || _quotaUntil is not null) return;
+        if (!quota.Enabled || delta <= 0) return;
         var now = _time.GetUtcNow();
         var window = TimeSpan.FromMinutes(quota.Minutes);
-        if (_quotaWindowStart is not { } start || now - start >= window)
+        if (_quotaUntil is null && (_quotaWindowStart is not { } s0 || now - s0 >= window))
         {
-            _quotaWindowStart = start = now;
+            _quotaWindowStart = now;
             _quotaBytes = 0;
         }
-        _quotaBytes += delta;
-        if (_quotaBytes < quota.Bytes) return;
+        var start = _quotaWindowStart ?? now;
+        _quotaBytes += delta;   // every byte counts, also from a download still stopping while the quota holds
+        if (_quotaUntil is not null || _quotaBytes < quota.Bytes) return;
         var until = start + window;
         _quotaUntil = until;
         string note = QuotaNote(until);
@@ -1140,10 +1149,10 @@ public sealed class DownloadStore : IDisposable
             item.QueueId ??= QueueSettings.MainId;
             if (_settings.Current.Queue(item.QueueId) is null) item.QueueId = QueueSettings.MainId;
             item.Category ??= "Other";
-            item.Title ??= item.FileName ?? item.Url;
-            item.Folder ??= _settings.Current.DownloadFolder;
-            if (item.Kind == DownloadKind.File && item.ResumeKey is null) item.ResumeKey = $"haul-{item.Id:N}";
-            // Lists saved by older versions may hold a password in the link: move it to the secret store.
+            // Lists saved by older versions may hold a password in the link: move it to the secret store first, and
+            // take it out of every text that may have copied the link (video titles were the link until looked up).
+            string oldUrl = item.Url;
+            string? password = null;
             if (Uri.TryCreate(item.Url, UriKind.Absolute, out var saved))
             {
                 var clean = LinkCredentials.Strip(saved, out var credential);
@@ -1151,10 +1160,25 @@ public sealed class DownloadStore : IDisposable
                 {
                     SaveCredential(item.Id, credential);
                     item.Url = clean.AbsoluteUri;
-                    item.Error = item.Error is null ? null : LinkCredentials.Redact(item.Error, credential.Password);
+                    password = credential.Password;
                     _migratedCredentials = true;
                 }
             }
+            if (item.Title is { } title && (title == oldUrl || (saved is not null && title == saved.AbsoluteUri))) item.Title = item.Url;
+            string? Clean(string? text)
+            {
+                if (text is null) return null;
+                string redacted = LinkCredentials.Redact(text, password);
+                if (redacted != text) _migratedCredentials = true;
+                return redacted;
+            }
+            item.Title = Clean(item.Title) ?? "";
+            item.Note = Clean(item.Note);
+            item.Error = Clean(item.Error);
+            item.Description = Clean(item.Description);
+            if (string.IsNullOrEmpty(item.Title)) item.Title = item.FileName ?? item.Url;
+            item.Folder ??= _settings.Current.DownloadFolder;
+            if (item.Kind == DownloadKind.File && item.ResumeKey is null) item.ResumeKey = $"haul-{item.Id:N}";
             _items.Add(item);
         }
         long order = 0;
