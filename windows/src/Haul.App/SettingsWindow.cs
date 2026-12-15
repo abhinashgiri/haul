@@ -429,12 +429,15 @@ public sealed class SettingsWindow : Window
             programArgs.Text = q.WhenDoneArguments ?? "";
             ShowProgram();
         }
+        bool reverting = false;
         list.SelectionChanged += (_, e) =>
         {
+            if (reverting) return;   // going back to the queue with the problem: don't check (and complain) twice
             if (Store() is { } problem)
             {
                 MessageBox.Show(this, problem, "Haul", MessageBoxButton.OK, MessageBoxImage.Warning);
-                list.SelectedItem = current;
+                reverting = true;
+                try { list.SelectedItem = current; } finally { reverting = false; }
                 return;
             }
             list.Items.Refresh();

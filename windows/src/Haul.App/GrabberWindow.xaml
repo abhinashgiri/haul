@@ -209,7 +209,7 @@
         <Button x:Name="LaterButton" Content="Add to queue" Padding="14,5" Click="AddLater_Click" Visibility="Collapsed"
                 ToolTip="Add the ticked files waiting; they start when the queue starts." />
         <Button x:Name="NextButton" Content="Next ›" Padding="14,5" Margin="8,0,0,0" IsDefault="True" Click="Next_Click" />
-        <Button x:Name="CloseButton" Content="Cancel" Padding="14,5" Margin="8,0,0,0" Click="Close_Click" />
+        <Button x:Name="CloseButton" Content="Cancel" Padding="14,5" Margin="8,0,0,0" IsCancel="True" Click="Close_Click" />
       </StackPanel>
     </DockPanel>
   </Grid>

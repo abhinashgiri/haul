@@ -143,11 +143,23 @@ public partial class MainWindow : Window
         }
     }
 
-    void OnSettingsChanged()
+    // Settings are saved often in the background (the extension's check-in, update checks), and rebuilding the
+    // sidebar re-filters the list, which would drop all but one selected row: keep the selection.
+    void OnSettingsChanged() => KeepSelection(() =>
     {
         BuildSidebar();
         ApplyGrouping();
         ApplyHiddenColumns(_app.Settings.Current.HiddenColumns);
+    });
+
+    /// <summary>Runs something that resets the list's view (re-filter, sort, grouping) and puts a multi-row selection back.</summary>
+    void KeepSelection(Action action)
+    {
+        var selected = List.SelectedItems.Count > 1 ? List.SelectedItems.OfType<DownloadRow>().ToList() : null;
+        action();
+        if (selected is null) return;
+        foreach (var row in selected)
+            if (!List.SelectedItems.Contains(row) && _view.Contains(row)) List.SelectedItems.Add(row);
     }
 
     // MARK: Layout (window size, columns, sorting, grouping): remembered between runs
@@ -207,7 +219,9 @@ public partial class MainWindow : Window
         _app.Settings.Update(st => { st.SortColumn = null; st.SortDescending = false; });
     }
 
-    void ApplySort(string? key, bool descending)
+    void ApplySort(string? key, bool descending) => KeepSelection(() => ApplySortNow(key, descending));
+
+    void ApplySortNow(string? key, bool descending)
     {
         using (_view.DeferRefresh())
         {
@@ -235,8 +249,11 @@ public partial class MainWindow : Window
         MenuGroup.IsChecked = want;
         bool has = _view.GroupDescriptions.Count > 0;
         if (want == has) return;
-        if (want) _view.GroupDescriptions.Add(new PropertyGroupDescription(nameof(DownloadRow.GroupKey)));
-        else _view.GroupDescriptions.Clear();
+        KeepSelection(() =>
+        {
+            if (want) _view.GroupDescriptions.Add(new PropertyGroupDescription(nameof(DownloadRow.GroupKey)));
+            else _view.GroupDescriptions.Clear();
+        });
     }
 
     void GroupPlaylists_Click(object sender, RoutedEventArgs e) => _app.Settings.Update(s => s.GroupPlaylists = MenuGroup.IsChecked);
@@ -341,11 +358,7 @@ public partial class MainWindow : Window
     {
         // CollectionView.Refresh resets the list, and a reset keeps only one selected row: put the whole
         // selection back (Ctrl+A, Shift-click) so Pause/Delete/Export act on every selected download.
-        var selected = List.SelectedItems.Count > 1 ? List.SelectedItems.OfType<DownloadRow>().ToList() : null;
-        _view.Refresh();
-        if (selected is not null)
-            foreach (var row in selected)
-                if (!List.SelectedItems.Contains(row) && _view.Contains(row)) List.SelectedItems.Add(row);
+        KeepSelection(_view.Refresh);
         foreach (var entry in _sidebar) entry.Count = entry.IsHeader ? 0 : _rows.Count(r => entry.Filter(r.Item));
         EmptyHint.Visibility = _view.IsEmpty ? Visibility.Visible : Visibility.Collapsed;
         EmptyHintText.Text = _current?.Key == SyncKey
@@ -609,9 +622,11 @@ public partial class MainWindow : Window
         MenuOpenWith.IsEnabled = MenuOpen.IsEnabled;
         MenuZipPreview.Visibility = item.Kind == DownloadKind.File && (item.FileName ?? "").EndsWith(".zip", StringComparison.OrdinalIgnoreCase)
             ? Visibility.Visible : Visibility.Collapsed;
-        MenuResume.IsEnabled = state is DownloadState.Paused or DownloadState.Failed or DownloadState.Scheduled;
-        MenuPause.IsEnabled = state is DownloadState.Running or DownloadState.Queued;
-        MenuStartNow.IsEnabled = state != DownloadState.Done && state != DownloadState.Running;
+        // Resume/Pause/Start now act on every selected download: enable them when any of those can take it.
+        var selectedItems = SelectedItems();
+        MenuResume.IsEnabled = selectedItems.Any(i => i.State is DownloadState.Paused or DownloadState.Failed or DownloadState.Scheduled);
+        MenuPause.IsEnabled = selectedItems.Any(i => i.State is DownloadState.Running or DownloadState.Queued);
+        MenuStartNow.IsEnabled = selectedItems.Any(i => i.State != DownloadState.Done && i.State != DownloadState.Running);
         MenuRefresh.IsEnabled = state != DownloadState.Done && item.Kind == DownloadKind.File;
         MenuSync.IsEnabled = files.Count > 0;
         MenuSync.IsChecked = files.Count > 0 && files.All(i => i.KeepsInSync);

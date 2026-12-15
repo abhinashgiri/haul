@@ -706,11 +706,22 @@ def tray(step):
     if not taskbar:
         raise Skip("no taskbar on this machine")
 
-    def haul_button(root):
+    def haul_button(root, strict=True):
+        # The tray icon's name is its tooltip ("Haul — nothing downloading", "Haul — 1.2 MB/s, …"). Haul's main window
+        # also has a taskbar button named "Haul" / "Haul - 1 running window", which comes first in the taskbar and
+        # whose right-click opens Explorer's jump list, not Haul's menu: skip it.
+        fallback = None
         for b in ui(root).wrapper_object().descendants(control_type="Button"):
-            if b.window_text().startswith("Haul"):
+            name = b.window_text()
+            if not name.startswith("Haul"):
+                continue
+            cls = b.element_info.class_name or ""
+            if "running window" in name or "TaskList" in cls or "MSTaskList" in cls:
+                continue
+            if re.match(r"Haul\s+\u2014", name):
                 return b
-        return None
+            fallback = fallback or b
+        return None if strict else fallback
     icon = haul_button(taskbar)
     if not icon:
         for b in ui(taskbar).wrapper_object().descendants(control_type="Button"):
@@ -723,12 +734,15 @@ def tray(step):
                 icon = haul_button(h)
                 if icon:
                     break
+    if not icon:  # an older shell that names the icon differently
+        icon = haul_button(taskbar, strict=False)
     if not icon:
         send_keys("{ESC}")
         raise Skip("Haul's tray icon is not reachable through UI Automation here (checked the taskbar and hidden icons)")
     step.expect(True, f"tray icon: {icon.window_text()}")
     r = icon.rectangle()
     icon.click_input(button="right")
+    # The menu is a WinForms ContextMenuStrip: its own top-level window of Haul (class "WindowsForms10.Window.…").
     menu = wait_until(lambda: next((h for h, t, c in top_windows(pid()) if "WindowsForms" in c and h != main_hwnd[0]), None), 5)
     if step.expect(bool(menu), "right-click opens the tray menu"):
         names = [m.window_text() for m in ui(menu).wrapper_object().descendants(control_type="MenuItem")]

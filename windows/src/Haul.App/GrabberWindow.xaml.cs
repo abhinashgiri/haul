@@ -86,6 +86,8 @@ public partial class GrabberWindow : Window
         BackButton.IsEnabled = step is 2 or 4;
         NextButton.Visibility = step == 3 ? Visibility.Collapsed : Visibility.Visible;
         LaterButton.Visibility = step == 4 ? Visibility.Visible : Visibility.Collapsed;
+        // Undo what an earlier search left: Next off after finding nothing, Cancel off after Stop.
+        NextButton.IsEnabled = CloseButton.IsEnabled = true;
         NextButton.Content = step switch { 1 => "Next ›", 2 => "Search", _ => "Add and start" };
         CloseButton.Content = step switch { 3 => "Stop", 4 => "Close", _ => "Cancel" };
         (StepTitle.Text, StepHint.Text) = step switch
