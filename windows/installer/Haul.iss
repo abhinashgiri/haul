@@ -193,6 +193,44 @@ begin
   Result := InstallArch = 'x86';
 end;
 
+function PowerShellPath: String;
+begin
+  if IsWin64 and FileExists(ExpandConstant('{sysnative}\WindowsPowerShell\v1.0\powershell.exe')) then
+    Result := ExpandConstant('{sysnative}\WindowsPowerShell\v1.0\powershell.exe')
+  else
+    Result := ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe');
+end;
+
+{ The program a Run entry starts: the quoted first part, or everything up to the first space. }
+function RunEntryProgram(Value: String): String;
+var
+  P: Integer;
+begin
+  Value := Trim(Value);
+  if (Length(Value) > 0) and (Value[1] = '"') then begin
+    Delete(Value, 1, 1);
+    P := Pos('"', Value);
+    if P > 0 then Result := Copy(Value, 1, P - 1) else Result := Value;
+  end else begin
+    P := Pos(' ', Value);
+    if P > 0 then Result := Copy(Value, 1, P - 1) else Result := Value;
+  end;
+end;
+
+{ Deletes a folder, retrying for a few seconds while a just-stopped process still holds files in it. }
+procedure DelTreeRetry(Dir: String);
+var
+  I: Integer;
+begin
+  for I := 1 to 20 do begin
+    if not DirExists(Dir) then Exit;
+    DelTree(Dir, True, True, True);
+    if not DirExists(Dir) then Exit;
+    Sleep(500);
+  end;
+  Log('Could not fully remove ' + Dir);
+end;
+
 { Stops Haul and its helpers if they run from the install folder (the uninstaller itself is left alone),
   so every file can be removed. Uses Windows' process list (WMI), which works for 32- and 64-bit processes alike. }
 procedure StopRunningHaul;
@@ -206,8 +244,10 @@ begin
     '$d = ''' + Dir + '''; ' +
     'Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and ' +
     '$_.ExecutablePath.StartsWith($d, [StringComparison]::OrdinalIgnoreCase) -and -not ($_.Name -like ''unins*'') } | ' +
-    'ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }';
-  if Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+    'ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue; ' +
+    'Wait-Process -Id $_.ProcessId -Timeout 20 -ErrorAction SilentlyContinue }';
+  { 64-bit PowerShell on 64-bit Windows even when this (32-bit build) uninstaller runs in 32-bit mode. }
+  if Exec(PowerShellPath,
           '-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "' + Script + '"',
           '', SW_HIDE, ewWaitUntilTerminated, Code) then
     Log('Stopped running Haul processes (PowerShell exit code ' + IntToStr(Code) + ')')
@@ -232,13 +272,16 @@ begin
 
   if CurUninstallStep = usPostUninstall then begin
     { "Start Haul with Windows" (written by Haul.exe itself), only if it points to this copy of Haul. }
+    { The path may be written in short (8.3) or long form, so an entry whose Haul.exe no longer exists also counts. }
     if RegQueryStringValue(HKCU, RunKey, 'Haul', Value) and
-       (Pos(Lowercase(ExpandConstant('{app}\Haul.exe')), Lowercase(Value)) > 0) then
+       ((Pos(Lowercase(ExpandConstant('{app}\Haul.exe')), Lowercase(Value)) > 0) or
+        ((CompareText(ExtractFileName(RunEntryProgram(Value)), 'Haul.exe') = 0) and
+         not FileExists(RunEntryProgram(Value)))) then
       RegDeleteValue(HKCU, RunKey, 'Haul');
     { haul:// links (also listed in [Registry]; Haul.exe may have re-written it). }
     RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Classes\haul');
     { Haul's working copies of its helpers are program files, not user data. }
-    DelTree(ExpandConstant('{localappdata}\Haul\bin'), True, True, True);
+    DelTreeRetry(ExpandConstant('{localappdata}\Haul\bin'));
     if RemoveUserData then begin
       Log('Removing settings and download list in ' + ExpandConstant('{localappdata}\Haul'));
       DelTree(ExpandConstant('{localappdata}\Haul'), True, True, True);
