@@ -2,7 +2,8 @@
 
 Read this whole file before changing anything. It records what the project is, every decision the
 owner made and why, how the code works, how to build, test and release it, what went wrong before,
-and what is left to do. Last updated 2026-12-10 (v0.1.0 + IDM-style connection/speed settings, unreleased).
+and what is left to do. Last updated 2026-12-15 (v0.1.0 + IDM-style connection/speed settings, new connection ramp,
+extension 0.1.1 with Firefox, licence notices; unreleased).
 
 ---
 
@@ -48,6 +49,7 @@ Done and tested on the owner's Mac (Mac Studio, Apple M4 Max, macOS 26.5.1, ~400
 Package.swift                 SwiftPM: HaulCore (library), haul (CLI), HaulApp (app). macOS 13+, tools 5.10.
 Sources/HaulCore/             Engine + media logic, no UI. Shared by CLI and app.
   SegmentedDownload.swift     THE engine (see §5).
+  ConnectionRamp.swift        The adaptive connection count's decisions (no clocks/sockets, unit-tested; see §5).
   Limits.swift                SpeedLimiter (shared token bucket) and ConnectionGate (max connections per server).
   Prober.swift                First request: size, range support, validators, file name.
   Models.swift                RemoteInfo, Segment, PersistedState, DownloadProgress, HaulError.
@@ -68,16 +70,20 @@ Sources/HaulApp/              SwiftUI app.
   ExtensionSetup.swift        Extension folder sync, browser detection, setup window, connection status.
   AppServices.swift           AppActions (browser/haul:// adds), ClipboardWatcher, ToolUpdater.
   Settings.swift, SettingsView.swift   Prefs keys/defaults and the Settings window (General/Video/Browser/Schedule).
-BrowserExtension/             Manifest V3 extension (Chromium). background.js, content.js/css, popup.
+BrowserExtension/             Manifest V3 extension (Chromium and Firefox, see §6.4). background.js, rules.js, catch.js,
+                              content.js/css, popup; tools/package.mjs (Chromium zip + Firefox .xpi), FIREFOX.md.
 Resources/Info.plist          Bundle id app.haul.Haul, version 0.1.0, min macOS 13, URL scheme haul://.
 Resources/Read Me First.txt   End-user install guide, copied into the DMG.
+Resources/Licenses.txt        Third-party notice (template: build-app.sh fills in versions from vendor/licenses).
+Resources/Credits.html        Acknowledgements shown in Haul › About Haul.
 scripts/build-app.sh          Builds dist/Haul.app. Flags: --universal, --bundle-tools.
-scripts/build-vendor.sh       Builds/fetches bundled helpers into vendor/bin (see §8).
-scripts/make-dmg.sh           dist/Haul-<version>.dmg (app + Applications link + read-me).
+scripts/build-vendor.sh       Builds/fetches bundled helpers into vendor/bin, licences into vendor/licenses (see §8).
+scripts/make-dmg.sh           dist/Haul-<version>.dmg (app + Applications link + read-me + Licenses folder).
 scripts/make-icon.swift       Draws the app icon iconset.
+Tests/HaulCoreTests/          Swift Testing unit tests (ConnectionRamp). Run with Tests/run-tests.sh (see §9).
 Tests/rangeserver.py          Local test HTTP server (throttling, drops, no-ranges, connection limits).
 Tests/extension/              Playwright end-to-end test of the extension against the running app.
-vendor/bin/  (git-ignored)    Built helpers. dist/, .build/ also ignored.
+vendor/bin/  (git-ignored)    Built helpers; vendor/licenses/ their licence texts + BUILDINFO. dist/, .build/ also ignored.
 ```
 
 ## 5. The download engine (`SegmentedDownload.swift`)
@@ -94,17 +100,22 @@ How it beats single-connection downloaders, and matches aria2/IDM:
 - **Resume**: state JSON (`<name>.haul-state`) saved every second next to `<name>.haul`. `If-Range` with a
   strong ETag or Last-Modified so a changed file is never mixed. `resumeKey` lets resume survive expiring
   signed URLs (YouTube).
-- **Adaptive connections** (default on): start with 1 connection (or the per-host count remembered in
-  `HostMemory`, UserDefaults key `hostConnections`), double while each doubling gives ≥15% more speed,
-  otherwise revert and hold (10 s, doubling up to 120 s). On server errors with >1 worker, retire that
-  worker and lower the ceiling. Never fails while one connection still works. Reason: some servers
-  (OVH, many CDNs) throttle or ban IPs that open many connections — both aria2 and the first Haul crawled there.
+- **Adaptive connections** (default on; decisions in `ConnectionRamp.swift`, the same logic as the Windows engine's
+  `ConnectionRamp`, ported after 0.1.0): start with 1 connection (or the per-host count remembered in `HostMemory`,
+  UserDefaults key `hostConnections`) and double while each doubling gives ≥15% more speed. After a change it waits
+  0.25 s, then starts measuring once every connection has received data (or after 3 s: new connections need a TCP/TLS
+  round trip first), and measures for at least 1 s (0.1.0: 0.7 s, from the change). A doubling that looks useless is
+  measured once more before stepping back, so one stalled second can't pin a download at a low count. Then it goes
+  back to the previous count and holds (10 s, doubling up to 120 s) before trying again. While a speed limit holds the
+  download back the ramp pauses. On server errors with >1 worker, retire that worker and lower the ceiling. Never
+  fails while one connection still works. Reason: some servers (OVH, many CDNs) throttle or ban IPs that open many
+  connections — both aria2 and the first Haul crawled there.
 - **Speed limits** (`Limits.swift`): `SpeedLimiter` is a token bucket (burst = rate/4) that several engines can
   share; its rate can change while downloads run. An engine pauses its tasks (suspend/resume) for the longest wait
   any of its limiters asks for: `Options.speedLimit` (own) plus `Options.limiters` (shared). The app gives every
   download two: its own per-download limiter (one video's video+audio streams share it, so together they stay at
   the limit and the survivor gets all of it) and one total limiter shared by all running downloads.
-  While a limiter holds the download back, the adaptive ramp adds no connections (`limitedSinceProbe`);
+  While a limiter holds the download back, the adaptive ramp adds no connections (`ConnectionRamp.limitedBySpeedLimit`);
   in 0.1.0 any per-download limit froze the ramp at its start count.
 - **Paced requests under a limit** (`pacedRequestSize`): suspending a URLSession task does not stop the server —
   the kernel keeps buffering (≈13 MB on one localhost connection), which then arrives at once and stalls the
@@ -175,24 +186,65 @@ How it beats single-connection downloaders, and matches aria2/IDM:
 - Routes: `OPTIONS *` (CORS, incl. `Access-Control-Allow-Private-Network`), `GET|POST /ping`
   → `{"app":"Haul","version":"0.1.0"}` (also records `extensionLastSeen`), `POST /add` with JSON
   `{url, filename?, referrer?, cookies?, userAgent?, pageTitle?, direct?}`.
+- No `/links` route yet (Haul for Windows has it: "Download all links on this page"): the Mac bridge answers 404 and the
+  extension tells the user to use "links in the selection" instead. Requests over 1 MB are dropped.
 - `/add` → `AppActions.receivedFromBrowser`: if ask-before is off (or `direct`) and not a video page, it probes
   the URL (to get the server's file name) and starts at once; otherwise opens the Add dialog.
 
 ### 6.4 Extension (`BrowserExtension/`, MV3) and setup
-- `background.js`: **`chrome.downloads.onCreated`** catches every new http(s) download: checks settings
-  (enabled, minSizeMB, skipExtensions) and that Haul answers `/ping` (cached 15 s), then
-  `downloads.cancel` + sends to Haul with cookies (`chrome.cookies`) + `downloads.erase`. If Haul is not running
-  the browser downloads normally. Context menus: link / media / "Download video on this page". Pings on
-  install and on browser startup so the setup window can show "Connected".
-- `content.js`: "↓ Download" overlay button on `<video>` elements ≥240×135 (found via `elementsFromPoint`),
-  sends `src` or the page URL; toasts.
-- Popup: settings + connection status.
+One extension for Chrome/Edge/Brave/Arc/Vivaldi/Opera and **Firefox 140+** (since 0.1.1; Haul for Windows uses the
+same one). The code is the same; only the manifest differs, and `node BrowserExtension/tools/package.mjs [--unpacked]`
+writes both (`dist/haul-chromium.zip`, `dist/haul-firefox.xpi`). Firefox gets `background.scripts` (event page, not
+a service worker) and `browser_specific_settings.gecko` with the add-on id **`haul@haul.app`** (never change it).
+`manifest.json` in the repo is the Chromium one. Details and signing steps: `BrowserExtension/FIREFOX.md`.
+Changes since 0.1.0 are in `git log --oneline -- BrowserExtension`.
+- `background.js`: **`chrome.downloads.onCreated`** catches every new http(s) download. `rules.js` (plain script, no
+  browser APIs, unit-tested in `windows/tests/extension/rules.test.mjs`) decides whether Haul takes it
+  (`skipReason`: turned off, not http(s), started by an extension, private window unless allowed, form sent with POST,
+  paused, bypass key, site exception, file type, minimum size). Then Chromium **pauses** the download while Haul is
+  asked (`/add`), and erases it once Haul accepts or resumes it if Haul refuses. Firefox can't pause a download the
+  server can't resume, so there it is **cancelled** and, if Haul refuses, started again in Firefox with its cookie
+  store (containers), private flag and referrer. Cookies go with `/add` (from the download's own cookie store).
+- **Nothing slow before a download is taken over**: settings and the pause are kept in memory (storage.sync with a
+  storage.local copy, because Firefox's first storage read can take seconds), every wait is bounded, and whatever
+  isn't known in time leaves the download to the browser. Haul's status is kept **warm**: a `/ping` at start-up and
+  every **30 s by `chrome.alarms`** (which also wakes Firefox's event page); "running" is trusted 60 s, "not running"
+  5 s. If Haul is not running the browser downloads normally.
+- **Decision log**: every download's decision (with milliseconds since it appeared and which step was slow) goes to
+  `haulLog` (newest 200) in the extension's console (`console.debug("Haul: …")`). Look there first when a download
+  went the wrong way.
+- **Firefox file names**: when the extension sees a Firefox download, its name is still a temporary GUID (or a guess):
+  in Firefox no file name is sent and Haul names the file itself (Content-Disposition, then the URL). In Chromium a
+  GUID/empty name counts as no name (`isPlaceholderName`).
+- `catch.js` (every frame, document_start) reports **real** (`isTrusted`) modifier keys and clicks, and forms sent
+  with POST. **Bypass key** (Alt by default, or Shift/None): held while clicking, the browser keeps the download. In
+  Firefox, which ignores Alt-click on links, the extension downloads the Alt-clicked link itself in Firefox (an
+  extension-made download, never taken over). **Force key** (Ctrl, ⌘ on a Mac): Haul takes the link even if a rule
+  would leave it. Notes are kept per tab, so a key held in one tab doesn't affect another.
+- Popup (also the options page): connection status, on/off, **"Pause catching for 5 minutes"** (`pausedUntil` in
+  storage.local), **"Never catch on this site"** and a **site exceptions** list (one per line; `example.com` covers its
+  subdomains, `*` wildcards), minimum size, skipped file types, private windows, bypass/force keys.
+- Context menus: link / media → "Download with Haul"; "Download all links in the selection" (confirm in the page, each
+  sent to `/add` with `direct`); **"Download all links on this page"** (sends the page's links, images, videos and
+  sounds to `POST /links`, where Haul shows a list to pick from — Windows only for now, see §6.3); "Download video on
+  this page". `content.js`: "↓ Download" overlay button on `<video>` elements ≥240×135, toasts.
 - **Setup flow** (`ExtensionSetup.swift`): Haul keeps the extension at
   `~/Library/Application Support/Haul/Browser Extension` (fixed path; files refreshed from the bundle on every
   launch, so the extension updates with Haul after a browser restart). The setup window opens on first launch
   (and via Haul menu › Set Up Browser Extension…, or Settings › Browser). "Open in <browser>" opens that
   browser's extensions page, reveals the folder in Finder, and copies its path for ⌘⇧G in the Load unpacked dialog.
   Status turns green when the extension pings.
+- **Firefox in the setup window** (shown when Firefox is installed, bundle id `org.mozilla.firefox` or
+  /Applications/Firefox.app): Firefox keeps only add-ons **signed by Mozilla**, so there is no permanent Load unpacked.
+  `build-app.sh` runs `package.mjs` (needs Node on the build Mac) and bundles the Firefox folder as
+  `Resources/BrowserExtension-Firefox`, synced to `~/Library/Application Support/Haul/Browser Extension (Firefox)`.
+  Until the owner signs the add-on, the window says so plainly and walks through a **temporary** load (gone when
+  Firefox quits): "Open Firefox" opens Firefox, copies `about:debugging#/runtime/this-firefox` to paste in the address
+  bar (other apps can't open about: pages), and shows manifest.json in Finder; then Load Temporary Add-on… with
+  "Copy File Location" for ⌘⇧G. **Once signed** (FIREFOX.md: unlisted on addons.mozilla.org, free, minutes), put the
+  signed file in `dist/firefox-signed/` named `…-<extension version>.xpi` (web-ext's output or the downloaded file)
+  before `build-app.sh`: it goes in as `Resources/Haul-Firefox.xpi`, and the window shows "Install in Firefox"
+  instead (opens the .xpi in Firefox, which asks to add it; it stays). Re-sign for every new extension version.
 
 ## 7. Build
 
@@ -205,8 +257,12 @@ scripts/build-app.sh                           # dist/Haul.app, host arch, uses 
 scripts/build-app.sh --universal --bundle-tools   # release app: arm64+x86_64, helpers from vendor/bin
 scripts/make-dmg.sh                            # dist/Haul-0.1.0.dmg (~49 MB)
 ```
+`--bundle-tools` also needs `vendor/licenses` (written by `scripts/build-vendor.sh`; if only that is missing, run
+`scripts/build-vendor.sh SOURCE_DIR licenses`, which takes seconds) and fills them into `Contents/Resources/Licenses`.
+`make-dmg.sh` copies that folder into the DMG as "Licenses" and refuses an app with helpers but no licences.
+Node on the build Mac adds the Firefox extension (§6.4); without it the app just has no Firefox option.
 Bump the version in `Resources/Info.plist` (CFBundleShortVersionString/CFBundleVersion) and
-`BrowserExtension/manifest.json` together.
+`BrowserExtension/manifest.json` together (the extension can also move on its own, as 0.1.1 did).
 
 ## 8. Bundled helpers (`scripts/build-vendor.sh SOURCE_DIR [qjs]`)
 
@@ -221,7 +277,15 @@ SOURCE_DIR must contain `ffmpeg.tar.xz` (8.0), `lame.tar.gz` (3.100), `yt-dlp_ma
 tarball is downloaded and checked if missing. Full run ≈10–15 min (ffmpeg twice). `qjs` argument refreshes only
 yt-dlp + QuickJS. All outputs are universal with minimum macOS 13.0 (yt-dlp: 10.13/11.0) and link only system libraries.
 Licensing: ffmpeg/LAME are LGPL (we link statically into separate executables, not into Haul) — keep the config LGPL
-(no `--enable-gpl`/`--enable-nonfree`); mention licenses before any public release.
+(no `--enable-gpl`/`--enable-nonfree`/`--enable-version3`; the script refuses them and checks that ffmpeg's configure
+says "LGPL version 2.1 or later"). The script also writes **`vendor/licenses/`**: `LICENSE-ffmpeg.txt`
+(COPYING.LGPLv2.1), `LICENSE-lame.txt` (COPYING), `LICENSE-quickjs.txt` (LICENSE), all taken from the source tarballs;
+`BUILDINFO.txt` (exact versions read from the tarballs, source sha256, configure flags, compiler, sha256 of the
+binaries); `VERSIONS` (the same for `build-app.sh`); and a copy of `build-vendor.sh` itself as the build recipe
+(the repo is private). `build-app.sh` fills the versions into `Resources/Licenses.txt` (same approach and wording as
+`windows/installer/LICENSES.txt`). The app ships them in `Contents/Resources/Licenses`, the DMG as a "Licenses" folder,
+and About Haul mentions them (`Resources/Credits.html`). If you change versions or flags, rebuild or run
+`build-vendor.sh SOURCE_DIR licenses` so the notice stays true.
 
 ## 9. Testing
 
@@ -260,8 +324,12 @@ Test video: Big Buck Bunny 60fps 4K (`aqz-KE-bpKQ`, public, Blender Foundation).
 | App end to end (test build, local server, measured from `.haul-state`) | Settings and Add dialog render; per-download 1 MB/s → 1.00 MB/s; changed live to 5 MB/s → 5 MB/s within 2 s; None → ~7 MB/s; total 2 MB/s over 3 downloads → 1.91 MB/s, split evenly; adaptive off + cap 4 → server saw exactly 4 connections for 3 downloads (16 MB/s), refilled when one ended; Add dialog 2 conns + 500 KB/s → 0.52 MB/s, saved on the item; DASH video page at 1 MB/s → ~1 MB/s, merged h264 720p + aac. All files byte-identical |
 | Total limit / per-server cap (after 0.1.0, scratch harness on HaulCore) | 3 downloads share 3 MB/s ≈3.3 MB/s; raised live to 9 MB/s → 9.8 MB/s at once. Cap 3 + adaptive up to 16: never >3 open. Cap 4 + fixed 8, two downloads: 4+1 (first connection is guaranteed), second grows to 4 when first ends; slots all released |
 
-There are **no XCTest unit tests yet** (the dev Mac has only Command Line Tools). Adding a `swift test` target
-for Prober/QualityPicker/segment splitting would be worthwhile.
+**Unit tests**: `Tests/HaulCoreTests` (Swift Testing, 8 tests of `ConnectionRamp` with simulated time). On a Mac with
+only the Command Line Tools run **`Tests/run-tests.sh`** (plain `swift test` doesn't find Testing.framework there; the
+"built for newer version 14.0" linker warning is expected); with full Xcode plain `swift test` works. Tests for
+Prober/QualityPicker/segment splitting would still be worthwhile.
+`Tests/rangeserver.py` throttles smoothly: after a lag it no longer sends a burst to catch up (that made speeds jump
+and confused the ramp's measurements).
 
 ## 10. Pitfalls already hit (don't repeat)
 - Extension `fetch` to `/ping` with GET was refused from the service worker in some cases → use **POST** for ping.
@@ -293,7 +361,8 @@ for Prober/QualityPicker/segment splitting would be worthwhile.
 
 ## 11. What's next (prioritized)
 1. **Real-world checks**: run the DMG on an Intel Mac and on macOS 13/14/15; test Gatekeeper "Open Anyway" flow
-   from a downloaded DMG on a clean Mac.
+   from a downloaded DMG on a clean Mac. Before the next DMG, run `scripts/build-vendor.sh SOURCE_DIR licenses`
+   once (vendor/licenses doesn't exist yet on the owner's Mac; build-app.sh --bundle-tools stops without it).
 2. **Windows version** (owner asked for it after the Mac app). Recommended plan:
    - Native **C# / .NET 8+ with WinUI 3** (or WPF), same architecture: engine port (HttpClient with one handler
      per connection, ranges, dynamic re-splitting, `RandomAccess.Write` into pre-sized file, JSON state, adaptive
@@ -306,7 +375,9 @@ for Prober/QualityPicker/segment splitting would be worthwhile.
 3. **Signing + notarization** when the owner buys an Apple Developer ID: hardened runtime, sign each helper in
    Resources/bin individually (no `--deep` for distribution), `notarytool`, staple; then **Sparkle** auto-updates.
 4. **Safari extension** (needs full Xcode: Safari Web Extension target in an app container).
-5. **Firefox** packaging (MV3 works with small manifest changes; sign via addons.mozilla.org, unlisted).
+5. **Firefox**: the extension and the setup window support it (§6.4); left to do is **signing** the add-on on
+   addons.mozilla.org (unlisted, owner's account, see FIREFOX.md) and putting the signed .xpi in dist/firefox-signed/.
+   Also: the Mac bridge has no `/links` yet (Windows does).
 6. Chrome Web Store (unlisted) to allow IDM-style one-click install via External Extensions JSON — optional;
    owner currently prefers Load unpacked.
 7. Smaller: site grabber, FTP (URLSession has no FTP), localization, unit tests, first-download ramp cost

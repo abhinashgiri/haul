@@ -127,6 +127,11 @@ class Handler(BaseHTTPRequestHandler):
                     ahead = sent / RATE - (time.monotonic() - t0)
                     if ahead > 0:
                         time.sleep(ahead)
+                    elif ahead < -0.1:
+                        # Fell behind (the client read slowly, the machine was busy, or this transfer was just
+                        # punished): forget the debt beyond 0.1 s instead of bursting to catch up, so the rate
+                        # per connection stays a steady cap.
+                        t0 -= ahead + 0.1
 
 class Server(socketserver.ThreadingMixIn, HTTPServer):
     daemon_threads = True

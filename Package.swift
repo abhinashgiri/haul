@@ -13,5 +13,7 @@ let package = Package(
         .target(name: "HaulCore"),
         .executableTarget(name: "haul", dependencies: ["HaulCore"]),
         .executableTarget(name: "HaulApp", dependencies: ["HaulCore"]),
+        // Swift Testing. With only the Command Line Tools: Tests/run-tests.sh (plain `swift test` doesn't find it).
+        .testTarget(name: "HaulCoreTests", dependencies: ["HaulCore"], path: "Tests/HaulCoreTests"),
     ]
 )

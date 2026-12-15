@@ -3,18 +3,117 @@
 #   ffmpeg + ffprobe  minimal LGPL build: joins video/audio, encodes MP3 (with LAME)
 #   qjs               QuickJS, the small JavaScript engine yt-dlp uses for YouTube (0.18, built for macOS 13+)
 #   yt-dlp            official macOS release (downloaded, checksum verified)
-# Usage: scripts/build-vendor.sh SOURCE_DIR [qjs]
-#        SOURCE_DIR holds ffmpeg.tar.xz, lame.tar.gz, yt-dlp_macos and SHA2-256SUMS
+# and their licence texts plus a record of how they were built, in vendor/licenses (build-app.sh copies them to
+# Haul.app/Contents/Resources/Licenses, make-dmg.sh puts that folder in the DMG):
+#   LICENSE-ffmpeg.txt  (ffmpeg's COPYING.LGPLv2.1)   LICENSE-lame.txt (LAME's COPYING)
+#   LICENSE-quickjs.txt (QuickJS-ng's LICENSE)        BUILDINFO.txt (versions, source sha256, configure flags)
+#   VERSIONS (the same for build-app.sh)              build-vendor.sh (this script: the build recipe)
+# Usage: scripts/build-vendor.sh SOURCE_DIR [qjs|licenses]
+#        SOURCE_DIR holds ffmpeg.tar.xz, lame.tar.gz, yt-dlp_macos and SHA2-256SUMS (the exact ffmpeg/LAME
+#        versions are read from the tarballs)
 #        (the QuickJS source is downloaded and checked if missing).
 #        Add "qjs" to refresh only QuickJS (and yt-dlp) without rebuilding ffmpeg.
+#        Add "licenses" to only (re)write vendor/licenses from the same sources (seconds; builds nothing).
 set -euo pipefail
 SRC="$1"
+MODE="${2:-all}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OUT="$ROOT/vendor/bin"
+LIC="$ROOT/vendor/licenses"
 WORK="$SRC/build"
 MIN=13.0
 JOBS=$(sysctl -n hw.ncpu)
 mkdir -p "$OUT" "$WORK"
+
+QJS_VERSION=0.18.0
+QJS_SHA=28bcd89aa3683fd2a946537e5ce3f11cc46b5cbf3383c7561aaef3df5ff9f1dd
+QJS_URL="https://github.com/quickjs-ng/quickjs/archive/refs/tags/v$QJS_VERSION.tar.gz"
+QJS_TAR="$SRC/quickjs-$QJS_VERSION.tar.gz"
+
+# ffmpeg's features, the same for both architectures (and for Haul for Windows, windows/scripts/build-tools.sh).
+# LGPL only: never add --enable-gpl, --enable-nonfree or --enable-version3.
+FF_FEATURES=(
+  --disable-x86asm --disable-doc --disable-ffplay --disable-network --disable-autodetect
+  --enable-static --disable-shared --disable-everything
+  --enable-ffmpeg --enable-ffprobe --enable-swresample
+  --enable-libmp3lame --enable-encoder=libmp3lame,aac
+  --enable-protocol=file,pipe
+  --enable-demuxer=mov,matroska,mpegts,aac,mp3,ogg,flac,wav
+  --enable-muxer=mp4,mov,ipod,matroska,webm,mp3,adts,ogg,opus,flac
+  --enable-decoder=aac,mp3,mp3float,opus,vorbis,flac,pcm_s16le,ac3,eac3
+  --enable-parser=aac,h264,hevc,vp9,av1,opus,vorbis,mpegaudio,flac,ac3
+  --enable-bsf=aac_adtstoasc,h264_mp4toannexb,hevc_mp4toannexb,vp9_superframe,extract_extradata,av1_frame_merge
+  --enable-filter=aresample,aformat,anull,null,copy,acopy
+)
+for a in "${FF_FEATURES[@]}"; do
+  case "$a" in --enable-gpl|--enable-nonfree|--enable-version3) echo "refusing non-LGPL-2.1 option $a" >&2; exit 1 ;; esac
+done
+LAME_CONFIGURE="--disable-shared --enable-static --disable-frontend --disable-dependency-tracking"
+
+# Licence texts from the very sources the helpers are built from, and a record of the build.
+write_licenses() {
+  local L="$WORK/licenses-src"
+  rm -rf "$L" && mkdir -p "$L/ffmpeg" "$L/lame" "$L/qjs"
+  # one file at a time: tar fails when a name isn't in the archive (RELEASE/VERSION: either will do)
+  local f
+  for f in VERSION RELEASE COPYING.LGPLv2.1; do
+    tar xf "$SRC/ffmpeg.tar.xz" -C "$L/ffmpeg" --strip-components 1 --include "*/$f" 2>/dev/null || true
+  done
+  for f in COPYING configure; do tar xf "$SRC/lame.tar.gz" -C "$L/lame" --strip-components 1 --include "*/$f"; done
+  tar xf "$QJS_TAR" -C "$L/qjs" --strip-components 1 --include '*/LICENSE'
+  [ -f "$L/ffmpeg/COPYING.LGPLv2.1" ] || { echo "ffmpeg.tar.xz has no COPYING.LGPLv2.1" >&2; exit 1; }
+  local ff_version lame_version ytdlp_version
+  ff_version=$(cat "$L/ffmpeg/VERSION" 2>/dev/null || cat "$L/ffmpeg/RELEASE")
+  lame_version=$(sed -n "s/^PACKAGE_VERSION='\(.*\)'$/\1/p" "$L/lame/configure")
+  ytdlp_version=$("$OUT/yt-dlp" --version 2>/dev/null || echo unknown)
+  [ -n "$ff_version" ] && [ -n "$lame_version" ] || { echo "can't read the ffmpeg/LAME versions" >&2; exit 1; }
+  mkdir -p "$LIC"
+  rm -f "$LIC"/*
+  cp "$L/ffmpeg/COPYING.LGPLv2.1" "$LIC/LICENSE-ffmpeg.txt"
+  cp "$L/lame/COPYING" "$LIC/LICENSE-lame.txt"
+  cp "$L/qjs/LICENSE" "$LIC/LICENSE-quickjs.txt"
+  cp "$ROOT/scripts/build-vendor.sh" "$LIC/build-vendor.sh"
+  local ff_sha lame_sha ytdlp_sha
+  ff_sha=$(shasum -a 256 "$SRC/ffmpeg.tar.xz" | cut -d' ' -f1)
+  lame_sha=$(shasum -a 256 "$SRC/lame.tar.gz" | cut -d' ' -f1)
+  ytdlp_sha=$(shasum -a 256 "$OUT/yt-dlp" | cut -d' ' -f1)
+  local ff_configure="--arch=ARCH --target-os=darwin --cc=\"clang -arch ARCH\" --extra-cflags=\"-mmacosx-version-min=$MIN -IPREFIX/include -w\" --extra-ldflags=\"-mmacosx-version-min=$MIN -LPREFIX/lib\" ${FF_FEATURES[*]}"
+  {
+    printf 'FFMPEG_VERSION=%q\nFFMPEG_SHA256=%q\nLAME_VERSION=%q\nLAME_SHA256=%q\n' "$ff_version" "$ff_sha" "$lame_version" "$lame_sha"
+    printf 'QJS_VERSION=%q\nQJS_SHA256=%q\nYTDLP_VERSION=%q\nYTDLP_SHA256=%q\nMACOS_MIN=%q\n' "$QJS_VERSION" "$QJS_SHA" "$ytdlp_version" "$ytdlp_sha" "$MIN"
+    printf 'FFMPEG_CONFIGURE=%q\nLAME_CONFIGURE=%q\n' "$ff_configure" "$LAME_CONFIGURE"
+  } > "$LIC/VERSIONS"
+  {
+    echo "Haul for Mac helper programs (universal: arm64 + x86_64, macOS $MIN or newer)"
+    echo "built: $(date -r "$OUT/ffmpeg" -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown) on macOS $(sw_vers -productVersion), $(clang --version | head -n 1)"
+    echo "ffmpeg + ffprobe $ff_version: https://ffmpeg.org/releases/ffmpeg-$ff_version.tar.xz (unmodified, sha256 $ff_sha), LGPL 2.1 or later"
+    echo "LAME $lame_version: https://downloads.sourceforge.net/project/lame/lame/$lame_version/lame-$lame_version.tar.gz (sha256 $lame_sha), LGPL"
+    echo "  build change: the line \"lame_init_old\" is removed from include/libmp3lame.sym (a known LAME 3.100 build bug on macOS)"
+    echo "QuickJS-ng $QJS_VERSION: $QJS_URL (sha256 $QJS_SHA), MIT"
+    echo "yt-dlp $ytdlp_version: official yt-dlp_macos release file, unchanged (sha256 $ytdlp_sha), Unlicense"
+    echo
+    echo "Built once per architecture (ARCH = arm64, x86_64; PREFIX = where LAME was installed for that ARCH),"
+    echo "then joined with lipo and stripped (strip -x):"
+    echo "lame configure: --host=ARCH-apple-darwin --prefix=PREFIX $LAME_CONFIGURE CFLAGS=\"-arch ARCH -mmacosx-version-min=$MIN -O2 -w\" LDFLAGS=\"-arch ARCH -mmacosx-version-min=$MIN\""
+    echo "ffmpeg configure: $ff_configure"
+    echo "  (plus --enable-cross-compile for the architecture that isn't the build Mac's)"
+    echo "qjs: cmake -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=\"arm64;x86_64\" -DCMAKE_OSX_DEPLOYMENT_TARGET=$MIN, target qjs_exe"
+    echo "The complete recipe is build-vendor.sh in this folder (scripts/build-vendor.sh in Haul's source)."
+    echo
+    echo "sha256 of the files in Haul.app/Contents/Resources/bin:"
+    (cd "$OUT" && shasum -a 256 ffmpeg ffprobe qjs yt-dlp 2>/dev/null || true)
+  } > "$LIC/BUILDINFO.txt"
+  rm -rf "$L"
+  echo "licences and build record: $LIC"
+}
+
+[ -f "$QJS_TAR" ] || curl -fsSL -o "$QJS_TAR" "$QJS_URL"
+echo "$QJS_SHA  $QJS_TAR" | shasum -a 256 -c -
+if [ "$MODE" = licenses ]; then
+  [ -x "$OUT/ffmpeg" ] || { echo "vendor/bin has no ffmpeg yet: run the full build first" >&2; exit 1; }
+  write_licenses
+  exit 0
+fi
 
 # --- yt-dlp ---------------------------------------------------------------------------------
 (cd "$SRC" && grep " yt-dlp_macos$" SHA2-256SUMS | shasum -a 256 -c -)
@@ -23,10 +122,6 @@ chmod +x "$OUT/yt-dlp"
 
 # --- QuickJS 0.18.0, built from source for macOS 13+ (the official Mac builds need macOS 26) ----
 # Use 0.12 or newer: older versions solve YouTube's JavaScript checks about 10x slower.
-QJS_VERSION=0.18.0
-QJS_TAR="$SRC/quickjs-$QJS_VERSION.tar.gz"
-[ -f "$QJS_TAR" ] || curl -fsSL -o "$QJS_TAR" "https://github.com/quickjs-ng/quickjs/archive/refs/tags/v$QJS_VERSION.tar.gz"
-echo "28bcd89aa3683fd2a946537e5ce3f11cc46b5cbf3383c7561aaef3df5ff9f1dd  $QJS_TAR" | shasum -a 256 -c -
 QJS_DIR="$WORK/quickjs-$QJS_VERSION"
 rm -rf "$QJS_DIR" && mkdir -p "$QJS_DIR"
 tar xzf "$QJS_TAR" -C "$QJS_DIR" --strip-components 1
@@ -35,7 +130,11 @@ cmake -S "$QJS_DIR" -B "$QJS_DIR/build" -DCMAKE_BUILD_TYPE=Release \
 cmake --build "$QJS_DIR/build" --target qjs_exe -j $JOBS >/dev/null
 cp "$QJS_DIR/build/qjs" "$OUT/qjs"
 strip -x "$OUT/qjs"
-[ "${2:-all}" = qjs ] && { echo "qjs $QJS_VERSION: $(lipo -archs "$OUT/qjs"), needs macOS $(otool -l "$OUT/qjs" | awk '/minos/{print $2; exit}') or newer"; exit 0; }
+if [ "$MODE" = qjs ]; then
+  echo "qjs $QJS_VERSION: $(lipo -archs "$OUT/qjs"), needs macOS $(otool -l "$OUT/qjs" | awk '/minos/{print $2; exit}') or newer"
+  [ -x "$OUT/ffmpeg" ] && write_licenses
+  exit 0
+fi
 
 # --- LAME + ffmpeg, once per architecture, then joined -------------------------------------
 for ARCH in arm64 x86_64; do
@@ -47,8 +146,7 @@ for ARCH in arm64 x86_64; do
   tar xzf "$SRC/lame.tar.gz" -C "$WORK/lame-$ARCH" --strip-components 1
   (cd "$WORK/lame-$ARCH"
    sed -i '' '/lame_init_old/d' include/libmp3lame.sym      # known LAME 3.100 build bug on macOS
-   ./configure --host=$HOST --prefix="$P" --disable-shared --enable-static --disable-frontend \
-     --disable-dependency-tracking CFLAGS="$FLAGS -O2 -w" LDFLAGS="$FLAGS" >/dev/null
+   ./configure --host=$HOST --prefix="$P" $LAME_CONFIGURE CFLAGS="$FLAGS -O2 -w" LDFLAGS="$FLAGS" >/dev/null
    make -j $JOBS >/dev/null && make install >/dev/null)
 
   rm -rf "$WORK/ffmpeg-$ARCH" && mkdir -p "$WORK/ffmpeg-$ARCH"
@@ -57,17 +155,9 @@ for ARCH in arm64 x86_64; do
    CROSS=""; [ $ARCH != "$(uname -m)" ] && CROSS="--enable-cross-compile"
    ./configure --prefix="$P" --arch=$ARCH --target-os=darwin $CROSS --cc="clang -arch $ARCH" \
      --extra-cflags="-mmacosx-version-min=$MIN -I$P/include -w" --extra-ldflags="-mmacosx-version-min=$MIN -L$P/lib" \
-     --disable-x86asm --disable-doc --disable-ffplay --disable-network --disable-autodetect \
-     --enable-static --disable-shared --disable-everything \
-     --enable-ffmpeg --enable-ffprobe --enable-swresample \
-     --enable-libmp3lame --enable-encoder=libmp3lame,aac \
-     --enable-protocol=file,pipe \
-     --enable-demuxer=mov,matroska,mpegts,aac,mp3,ogg,flac,wav \
-     --enable-muxer=mp4,mov,ipod,matroska,webm,mp3,adts,ogg,opus,flac \
-     --enable-decoder=aac,mp3,mp3float,opus,vorbis,flac,pcm_s16le,ac3,eac3 \
-     --enable-parser=aac,h264,hevc,vp9,av1,opus,vorbis,mpegaudio,flac,ac3 \
-     --enable-bsf=aac_adtstoasc,h264_mp4toannexb,hevc_mp4toannexb,vp9_superframe,extract_extradata,av1_frame_merge \
-     --enable-filter=aresample,aformat,anull,null,copy,acopy >/dev/null
+     "${FF_FEATURES[@]}" > "$WORK/ffmpeg-configure-$ARCH.log"
+   grep -q 'License: LGPL version 2.1 or later' "$WORK/ffmpeg-configure-$ARCH.log" \
+     || { echo "ffmpeg is not configured as LGPL 2.1 (see $WORK/ffmpeg-configure-$ARCH.log)" >&2; exit 1; }
    make -j $JOBS >/dev/null)
 done
 
@@ -77,3 +167,4 @@ done
 strip -x "$OUT/ffmpeg" "$OUT/ffprobe" "$OUT/qjs" 2>/dev/null || true
 ls -la "$OUT"
 for f in "$OUT"/*; do lipo -archs "$f" | sed "s|^|$(basename "$f"): |"; done
+write_licenses

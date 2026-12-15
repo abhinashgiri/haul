@@ -51,8 +51,7 @@ public final class SegmentedDownload: NSObject, URLSessionDataDelegate, @uncheck
     public var onProgress: (@Sendable (DownloadProgress) -> Void)?
     public private(set) var info: RemoteInfo?
     /// The connection count that worked best, for remembering per site. Read after `run()`.
-    public var bestConnections: Int { queue.sync { learnedLevel } }
-    private var learnedLevel = 1
+    public var bestConnections: Int { queue.sync { ramp.learned } }
 
     public var partURL: URL { destination.appendingPathExtension("haul") }
     var stateURL: URL { destination.appendingPathExtension("haul-state") }
@@ -77,20 +76,13 @@ public final class SegmentedDownload: NSObject, URLSessionDataDelegate, @uncheck
 
     // Adaptive connection count
     private var level = 1                 // connections we want right now
-    private var maxLevel = 1              // ceiling, lowered when the server pushes back
+    private var ramp = ConnectionRamp()   // decisions; its maxLevel is the ceiling
     private var nextWorkerID = 0
-    private var probeStart: (time: DispatchTime, bytes: Int64)?
-    private var probeReadyAt = DispatchTime.now()
-    private var baseline: (level: Int, speed: Double)?
-    private var holdUntil: DispatchTime?
-    private var holdSeconds: Double = 10
+    private static var now: Double { Double(DispatchTime.now().uptimeNanoseconds) / 1e9 }
 
     // Speed limit (token buckets, see SpeedLimiter)
     private let limiters: [SpeedLimiter]
     private var throttled = false
-    /// A limiter held the download back since the last adaptive measurement, so that measurement
-    /// says nothing about whether more connections would help.
-    private var limitedSinceProbe = false
     /// More connections were wanted but the per-server cap had none free.
     private var waitingForGate = false
 
@@ -102,6 +94,8 @@ public final class SegmentedDownload: NSObject, URLSessionDataDelegate, @uncheck
         var requestEnd: Int64 = 0
         var failures = 0
         var holdsGateSlot = false
+        /// Has received data (the ramp measures a level once all its connections flow).
+        var gotBytes = false
         init(id: Int) { self.id = id }
     }
 
@@ -187,8 +181,8 @@ public final class SegmentedDownload: NSObject, URLSessionDataDelegate, @uncheck
         if segments.allSatisfy(\.isDone) { return complete() }
 
         lastSampleBytes = receivedBytes
-        maxLevel = rangeMode ? max(1, options.connections) : 1
-        setLevel(options.adaptive ? (options.startConnections ?? 1) : maxLevel)
+        ramp.maxLevel = rangeMode ? max(1, options.connections) : 1
+        setLevel(options.adaptive ? (options.startConnections ?? 1) : ramp.maxLevel)
         startTimer()
     }
 
@@ -338,6 +332,7 @@ public final class SegmentedDownload: NSObject, URLSessionDataDelegate, @uncheck
         }
         segments[index].received += count
         worker.failures = 0
+        worker.gotBytes = true
         applySpeedLimit(adding: count)
 
         if rangeMode && segments[index].isDone {
@@ -385,13 +380,8 @@ public final class SegmentedDownload: NSObject, URLSessionDataDelegate, @uncheck
         if workers.count > 1 {
             // Other connections are still working, so this is most likely the server limiting how
             // many connections it accepts. Drop this one and stop growing past what works.
-            maxLevel = max(1, workers.count - 1)
-            learnedLevel = min(learnedLevel, maxLevel)
-            level = min(level, maxLevel)
-            baseline = nil
-            holdUntil = .now() + holdSeconds
-            holdSeconds = min(120, holdSeconds * 2)
-            probeStart = nil
+            ramp.serverPushedBack(now: Self.now, workers: workers.count)
+            level = min(level, ramp.maxLevel)
             retire(worker)
             return
         }
@@ -416,16 +406,15 @@ public final class SegmentedDownload: NSObject, URLSessionDataDelegate, @uncheck
     // MARK: - Adaptive connections
 
     private func setLevel(_ target: Int) {
-        level = max(1, min(target, maxLevel))
+        level = max(1, min(target, ramp.maxLevel))
         growWorkers()
         if waitingForGate, options.adaptive {
             // The per-server cap allows fewer; measure what we actually have.
             level = max(1, workers.count)
         }
         while workers.count > level, let newest = workers.last { retire(newest) }
-        // Measure the new level once its connections have had a moment to get going.
-        probeReadyAt = .now() + 0.25
-        probeStart = nil
+        // Measure the new level once its connections get going (see ConnectionRamp).
+        ramp.levelSet(now: Self.now, level: level)
     }
 
     /// Opens connections until there are `level` of them, as far as the per-server cap allows.
@@ -484,42 +473,13 @@ public final class SegmentedDownload: NSObject, URLSessionDataDelegate, @uncheck
         for idle in workers where idle.task == nil && idle.segmentIndex == nil { assignWork(idle) }
     }
 
-    /// Doubles the connection count while each doubling makes the download meaningfully faster;
-    /// goes back to the previous count when it does not, and tries again later.
+    /// Doubles the connection count while that helps (decisions in `ConnectionRamp`).
     private func evaluateLevel() {
         guard options.adaptive, rangeMode, !throttled else { return }
-        let now = DispatchTime.now()
-        if limitedSinceProbe {
-            // The speed limit, not the connection count, is what holds the download back:
-            // more connections would not help, so don't add any.
-            limitedSinceProbe = false
-            probeStart = nil
-            return
+        if let target = ramp.evaluate(now: Self.now, received: receivedBytes,
+                                      allFlowing: workers.allSatisfy(\.gotBytes)) {
+            setLevel(target)
         }
-        if let holdUntil, now < holdUntil { return }
-        guard now >= probeReadyAt else { return }
-        guard let start = probeStart else {
-            probeStart = (now, receivedBytes)
-            return
-        }
-        let seconds = Double(now.uptimeNanoseconds - start.time.uptimeNanoseconds) / 1e9
-        guard seconds >= 0.7 else { return }
-        let speed = Double(receivedBytes - start.bytes) / seconds
-        probeStart = nil
-
-        if let base = baseline, level > base.level, speed < base.speed * 1.15 {
-            // More connections did not help (or made it worse): go back and wait before retrying.
-            setLevel(base.level)
-            learnedLevel = base.level
-            holdUntil = now + holdSeconds
-            holdSeconds = min(120, holdSeconds * 2)
-            baseline = nil
-            return
-        }
-        holdUntil = nil
-        baseline = (level, speed)
-        learnedLevel = level
-        if level < maxLevel { setLevel(level * 2) }
     }
 
     // MARK: - Writing
@@ -552,7 +512,7 @@ public final class SegmentedDownload: NSObject, URLSessionDataDelegate, @uncheck
         var wait: TimeInterval = 0
         for limiter in limiters { wait = max(wait, limiter.consume(count)) }
         guard wait > 0 else { return }
-        limitedSinceProbe = true
+        ramp.limitedBySpeedLimit()
         guard !throttled else { return }
         throttled = true
         workers.forEach { $0.task?.suspend() }

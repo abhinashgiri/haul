@@ -1,0 +1,97 @@
+Haul for Mac - third-party software notices
+===========================================
+
+Haul includes the following programs made by other people. Each keeps its own licence. The full licence
+texts for FFmpeg, LAME and QuickJS-ng are in this folder (LICENSE-ffmpeg.txt, LICENSE-lame.txt,
+LICENSE-quickjs.txt), together with BUILDINFO.txt, which records exactly how they were built, and
+build-vendor.sh, the script that built them. Inside the app this folder is Haul.app/Contents/Resources/Licenses.
+
+The helper programs are separate programs in Haul.app/Contents/Resources/bin. Haul runs them; it does not
+link to them. Haul copies them to ~/Library/Application Support/Haul/bin when it starts and uses those copies,
+so you may replace any of them there with your own build.
+
+
+1. FFmpeg @FFMPEG_VERSION@ (ffmpeg, ffprobe)
+-------------------------------------
+Licence: GNU Lesser General Public License, version 2.1 or later (LGPL-2.1-or-later), see LICENSE-ffmpeg.txt.
+Built by the Haul project from the unmodified source release:
+  https://ffmpeg.org/releases/ffmpeg-@FFMPEG_VERSION@.tar.xz
+  sha256 @FFMPEG_SHA256@
+Project and licence: https://ffmpeg.org/  https://ffmpeg.org/legal.html
+No GPL or non-free parts are enabled (no --enable-gpl, --enable-nonfree or --enable-version3).
+Built for Apple Silicon and Intel separately, then joined into one file. Configuration (ARCH is arm64 or
+x86_64, PREFIX the folder LAME was installed to for that ARCH):
+  @FFMPEG_CONFIGURE@
+Compiler: Apple clang (the exact version is in BUILDINFO.txt).
+The complete build script (build-vendor.sh in this folder; scripts/build-vendor.sh in Haul's source,
+https://github.com/abhinashgiri/haul/blob/main/scripts/build-vendor.sh) checks these sources and builds ffmpeg
+and ffprobe. Haul's source repository is private for now: if you would like the sources from us, ask whoever
+gave you Haul.
+
+
+2. LAME @LAME_VERSION@ (MP3 encoder, built into ffmpeg)
+------------------------------------------------
+Licence: GNU Library/Lesser General Public License, version 2 or later (see LICENSE-lame.txt).
+Source release:
+  https://downloads.sourceforge.net/project/lame/lame/@LAME_VERSION@/lame-@LAME_VERSION@.tar.gz
+  sha256 @LAME_SHA256@
+Project: https://lame.sourceforge.io/
+Configuration: --host=ARCH-apple-darwin @LAME_CONFIGURE@
+  CFLAGS="-arch ARCH -mmacosx-version-min=@MACOS_MIN@ -O2 -w"
+Build change: the line "lame_init_old" is removed from include/libmp3lame.sym (a known LAME 3.100 build bug
+on macOS). Nothing else is changed.
+
+
+3. yt-dlp @YTDLP_VERSION@ (yt-dlp)
+-------------------------------
+Licence: The Unlicense (public domain dedication): https://unlicense.org/
+Official release file yt-dlp_macos, unchanged, installed as yt-dlp:
+  https://github.com/yt-dlp/yt-dlp/releases/tag/@YTDLP_VERSION@
+The yt-dlp program file also contains Python and other libraries under their own licences; they are listed
+in the THIRD_PARTY_LICENSES file published with that yt-dlp release (link above).
+Haul lets yt-dlp update itself in ~/Library/Application Support/Haul/bin.
+
+
+4. QuickJS-ng @QJS_VERSION@ (qjs)
+------------------------------
+Licence: MIT (see LICENSE-quickjs.txt).
+Copyright: Fabrice Bellard, Charlie Gordon and the QuickJS-ng authors (exact notice in LICENSE-quickjs.txt).
+Built by the Haul project from https://github.com/quickjs-ng/quickjs/archive/refs/tags/v@QJS_VERSION@.tar.gz
+  (sha256 @QJS_SHA256@), CMake target qjs_exe, for Apple Silicon and Intel, macOS @MACOS_MIN@ or newer.
+
+
+MIT License (for QuickJS-ng)
+----------------------------
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the Software without restriction, including without limitation
+the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and
+to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO
+THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+IN THE SOFTWARE.
+
+
+The Unlicense (for yt-dlp)
+--------------------------
+This is free and unencumbered software released into the public domain.
+
+Anyone is free to copy, modify, publish, use, compile, sell, or distribute this software, either in source code
+form or as a compiled binary, for any purpose, commercial or non-commercial, and by any means.
+
+In jurisdictions that recognize copyright laws, the author or authors of this software dedicate any and all
+copyright interest in the software to the public domain. We make this dedication for the benefit of the public at
+large and to the detriment of our heirs and successors. We intend this dedication to be an overt act of
+relinquishment in perpetuity of all present and future rights to this software under copyright law.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO
+THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,
+ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+For more information, please refer to <https://unlicense.org/>
