@@ -3,6 +3,9 @@
     <OutputType>Exe</OutputType>
     <TargetFramework>net10.0</TargetFramework>
     <AssemblyName>haul</AssemblyName>
+    <!-- The installer puts the CLI next to Haul.exe sharing one .NET runtime; names differing only by case
+         can't share a Windows folder, so it is published there as haul-cli (-p:HaulCliName=haul-cli). -->
+    <AssemblyName Condition="'$(HaulCliName)' != ''">$(HaulCliName)</AssemblyName>
     <RootNamespace>Haul.Cli</RootNamespace>
     <!-- Release builds for friends: one self-contained haul.exe, no .NET install needed.
          dotnet publish -c Release -r win-x64|win-arm64|win-x86 -->

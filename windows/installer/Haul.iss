@@ -12,8 +12,8 @@
 ;   ISCC.exe /DVersion=0.1.0 installer\Haul.iss        -> dist\Haul-Setup-0.1.0.exe
 ;
 ; Inputs (each folder per architecture: win-x64, win-arm64, win-x86); override with /DAppBuild=... etc.:
-;   AppBuild\win-ARCH\    dotnet publish src\Haul.App -c Release -r win-ARCH   (Haul.exe)
-;   CliBuild\win-ARCH\    dotnet publish src\Haul.Cli -c Release -r win-ARCH   (haul.exe, installed as haul-cli.exe)
+;   AppBuild\win-ARCH\    dotnet publish src\Haul.App and src\Haul.Cli (-p:HaulCliName=haul-cli) into the same folder,
+;                         both with -p:PublishSingleFile=false: Haul.exe + haul-cli.exe sharing one .NET runtime
 ;   ToolsBuild\win-ARCH\  scripts\fetch-tools.py --built ...                     (yt-dlp, qjs, ffmpeg, ffprobe, licences)
 ;
 ; Test switch: /HAULARCH=x86|x64|arm64 installs that build instead, if this PC can run it (CI uses it to test the
@@ -27,7 +27,7 @@
   #define Version "0.1.0"
 #endif
 #ifndef AppBuild
-  #define AppBuild "..\app"
+  #define AppBuild "..\stage"
 #endif
 #ifndef CliBuild
   #define CliBuild "..\artifacts"
@@ -99,17 +99,14 @@ Source: "LICENSES.txt"; DestDir: "{app}"; Flags: ignoreversion
 ; Haul.exe and haul.exe would be the same file name on Windows (names ignore case), so the command-line tool is
 ; installed as haul-cli.exe. Same folder, so it finds the helpers in tools\ next to it like Haul.exe does.
 Source: "{#AppBuild}\win-arm64\*"; DestDir: "{app}"; Excludes: "*.pdb,\BrowserExtension"; Flags: ignoreversion recursesubdirs createallsubdirs solidbreak; Check: InstallArm64
-Source: "{#CliBuild}\win-arm64\haul.exe"; DestDir: "{app}"; DestName: "haul-cli.exe"; Flags: ignoreversion; Check: InstallArm64
 Source: "{#ToolsBuild}\win-arm64\*"; DestDir: "{app}\tools"; Flags: ignoreversion; Check: InstallArm64
 
 ; --- 64-bit Intel/AMD: x64 build ---
 Source: "{#AppBuild}\win-x64\*"; DestDir: "{app}"; Excludes: "*.pdb,\BrowserExtension"; Flags: ignoreversion recursesubdirs createallsubdirs solidbreak; Check: InstallX64
-Source: "{#CliBuild}\win-x64\haul.exe"; DestDir: "{app}"; DestName: "haul-cli.exe"; Flags: ignoreversion; Check: InstallX64
 Source: "{#ToolsBuild}\win-x64\*"; DestDir: "{app}\tools"; Flags: ignoreversion; Check: InstallX64
 
 ; --- 32-bit Windows and Windows 10 on ARM: x86 build ---
 Source: "{#AppBuild}\win-x86\*"; DestDir: "{app}"; Excludes: "*.pdb,\BrowserExtension"; Flags: ignoreversion recursesubdirs createallsubdirs solidbreak; Check: InstallX86
-Source: "{#CliBuild}\win-x86\haul.exe"; DestDir: "{app}"; DestName: "haul-cli.exe"; Flags: ignoreversion; Check: InstallX86
 Source: "{#ToolsBuild}\win-x86\*"; DestDir: "{app}\tools"; Flags: ignoreversion; Check: InstallX86
 
 [Icons]

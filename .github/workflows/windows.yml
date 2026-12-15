@@ -252,16 +252,19 @@ jobs:
           if (-not $v) { throw "no <Version> in Directory.Build.props" }
           "version=$v" >> $env:GITHUB_OUTPUT
           "Haul $v"
-      - name: Publish Haul.exe and haul.exe (self-contained) for x64, ARM64, x86
+      - name: Publish Haul.exe + haul-cli.exe sharing one .NET runtime, for x64, ARM64, x86
         shell: pwsh
         run: |
+          # Not single-file: one self-contained runtime per architecture shared by the app and the command line,
+          # which the installer can compress (single-file exes are already compressed, so ~2x bigger installer).
           foreach ($rid in "win-x64", "win-arm64", "win-x86") {
-            dotnet publish src/Haul.App -c Release -r $rid -o "app/$rid"
+            dotnet publish src/Haul.App -c Release -r $rid -o "stage/$rid" -p:PublishSingleFile=false
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            dotnet publish src/Haul.Cli -c Release -r $rid -o "artifacts/$rid"
+            dotnet publish src/Haul.Cli -c Release -r $rid -o "stage/$rid" -p:PublishSingleFile=false -p:HaulCliName=haul-cli
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if (-not (Test-Path "stage/$rid/Haul.exe") -or -not (Test-Path "stage/$rid/haul-cli.exe")) { throw "missing exe in stage/$rid" }
+            "{0}: {1:N0} MB" -f $rid, ((Get-ChildItem "stage/$rid" -Recurse -File | Measure-Object Length -Sum).Sum / 1MB)
           }
-          Get-ChildItem app, artifacts, vendor -Recurse -File -Include *.exe | Select-Object FullName, Length | Format-Table -AutoSize
       - name: Find Inno Setup (install it if this image has none)
         id: iscc
         shell: pwsh
