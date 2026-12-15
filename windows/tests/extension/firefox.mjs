@@ -197,6 +197,18 @@ try {
   });
   ctx.setDefaultTimeout(20000);
   let rdp = null, addonId = null;
+  // Haul's folder changes while we look (temporary state files come and go): a file gone meanwhile is just skipped.
+  const sizeOf = (f) => { try { return fs.statSync(f).size; } catch { return -1; } };
+  const savedAs = (bytes) => {
+    let names = [];
+    try { names = fs.readdirSync(out); } catch { return ""; }
+    for (const n of names) {
+      const f = path.join(out, n);
+      if (sizeOf(f) !== bytes.length) continue;
+      try { if (Buffer.compare(fs.readFileSync(f), bytes) === 0) return n; } catch {}
+    }
+    return "";
+  };
   try {
     rdp = await Rdp.connect(RDP_PORT);
     const id = addonId = await rdp.installTemporaryAddon(addon);
@@ -206,11 +218,9 @@ try {
     const tab = await ctx.newPage();
     await tab.goto("http://127.0.0.1:8780/index.html");
     await tab.click("#file");
-    // Firefox tells Haul the name it picked; Playwright's Firefox names every download by a random id, so look for
-    // the bytes, not the name.
-    const same = () => fs.readdirSync(out).map((n) => path.join(out, n))
-      .some((f) => fs.statSync(f).size === odd.length && Buffer.compare(fs.readFileSync(f), odd) === 0);
-    check(await until(same, 30000), "link download caught, file identical");
+    // Haul names the file from the URL (the extension never passes on Firefox's temporary GUID name).
+    check(await until(() => savedAs(odd), 30000), "link download caught, file identical");
+    check(savedAs(odd) === "odd.bin", `link download saved as odd.bin (${savedAs(odd)})`);
     const firstDecision = (await rdp.inAddon(id, "return haulLog;")).filter((l) => l.includes("/odd.bin: ")).pop() || "(no decision logged)";
     console.log(`  link download: extension decided at ${firstDecision.match(/\+\d+ms/)?.[0] ?? "?"} after it appeared: ${firstDecision}`);
 
@@ -221,7 +231,7 @@ try {
       await button.click();
       const clip = path.join(out, "clip.mp4");
       const want = fs.statSync(path.join(page, "clip.mp4")).size;
-      check(await until(() => fs.existsSync(clip) && fs.statSync(clip).size === want, 30000), "video button download");
+      check(await until(() => sizeOf(clip) === want, 30000), "video button download");
     } else check(false, "video button visible");
 
     const rules = "http://localhost:8780/rules.html";
@@ -251,10 +261,7 @@ try {
     await sleep(1500);
     await tab.click("#synthetic");
     const synthetic = fs.readFileSync(path.join(files, "synthetic.bin"));
-    const caught = await until(() => fs.readdirSync(out).some((n) => {
-      const f = path.join(out, n);
-      return fs.statSync(f).size === synthetic.length && Buffer.compare(fs.readFileSync(f), synthetic) === 0;
-    }), 20000);
+    const caught = await until(() => savedAs(synthetic), 20000);
     const byAddon = await rdp.inAddon(id,
       `return (await chrome.downloads.search({ url: "http://127.0.0.1:8765/synthetic.bin" })).filter((d) => d.byExtensionId).length;`);
     check(caught && byAddon === 0, `a page's fake Alt-click neither starts a Firefox download nor stops Haul catching (${caught}, ${byAddon})`);

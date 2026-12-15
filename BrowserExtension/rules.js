@@ -94,8 +94,20 @@
     return host.replace(/^www\./, "");
   }
 
+  // Firefox names a download it has only just started with a temporary GUID (e.g. "82947ad6-….part") until the
+  // server's answer gives the real name: that is no name at all.
+  const PLACEHOLDER = /^\{?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\}?(\.[a-z0-9]{1,16})*$/i;
+  function isPlaceholderName(name) {
+    return !String(name || "").trim() || PLACEHOLDER.test(String(name).trim());
+  }
+  // The name the browser chose, or "" if it hasn't chosen one yet.
+  function browserName(item) {
+    const name = String(item.filename || "").split(/[\\/]/).pop();
+    return isPlaceholderName(name) ? "" : name;
+  }
+
   function fileName(item) {
-    const fromBrowser = String(item.filename || "").split(/[\\/]/).pop();
+    const fromBrowser = browserName(item);
     if (fromBrowser) return fromBrowser;
     try {
       return decodeURIComponent(new URL(item.finalUrl || item.url).pathname.split("/").pop() || "");
@@ -222,7 +234,7 @@
 
   const api = {
     DEFAULTS, PAUSE_MS, hostOf, normalizeSite, parseSites, removeSites, siteMatches, matchingSite, siteForUrl,
-    fileName, extensionOf, skipReason, bypassHeld, forceHeld, sameUrl, BYPASS_KEYS, FORCE_KEYS,
+    fileName, browserName, isPlaceholderName, extensionOf, skipReason, bypassHeld, forceHeld, sameUrl, BYPASS_KEYS, FORCE_KEYS,
     LINKS_MAX, LINKS_MAX_BYTES, utf8Length, fitLinks, linksMessage,
   };
   root.HaulRules = api;

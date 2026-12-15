@@ -79,6 +79,9 @@ function stopAll() {
 process.on("exit", stopAll);
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// Size of a file, or -1 if it isn't there (or vanished between looking and reading).
+function sizeOf(f) { try { return fs.statSync(f).size; } catch { return -1; } }
+
 async function until(check, ms) {
   for (const end = Date.now() + ms; Date.now() < end; await sleep(250)) if (await check()) return true;
   return check();
@@ -100,12 +103,12 @@ async function keptByBrowser(tab, name, action) {
   const failure = await d.failure();
   const file = failure ? null : await d.path();
   await sleep(1500);   // give a wrongly caught download time to show up in Haul
-  const size = file && fs.existsSync(file) ? fs.statSync(file).size : -1;
+  const size = file ? sizeOf(file) : -1;
   return !failure && size === 200_000 && !bridgeLog.includes(`/${name}.bin`) && !fs.existsSync(path.join(out, name + ".bin"));
 }
 async function caughtByHaul(name) {
   const file = path.join(out, name + ".bin");
-  return until(() => fs.existsSync(file) && fs.statSync(file).size === 200_000 &&
+  return until(() => sizeOf(file) === 200_000 &&
     Buffer.compare(fs.readFileSync(file), fs.readFileSync(path.join(files, name + ".bin"))) === 0, 20000);
 }
 
@@ -322,7 +325,7 @@ try {
     // 1. A link the browser starts downloading goes to Haul instead.
     await tab.click("#file");
     const oddPath = path.join(out, "odd.bin");
-    const arrived = await until(() => fs.existsSync(oddPath) && fs.statSync(oddPath).size === odd.length, 30000);
+    const arrived = await until(() => sizeOf(oddPath) === odd.length, 30000);
     check(arrived && Buffer.compare(fs.readFileSync(oddPath), odd) === 0, "link download caught, file identical");
 
     // 2. The Download button over the video.
@@ -333,7 +336,7 @@ try {
       await button.click();
       const clip = path.join(out, "clip.mp4");
       const want = fs.statSync(path.join(page, "clip.mp4")).size;
-      check(await until(() => fs.existsSync(clip) && fs.statSync(clip).size === want, 30000), "video button download");
+      check(await until(() => sizeOf(clip) === want, 30000), "video button download");
     } else check(false, "video button visible");
 
     // 3. The web page itself tries the bridge: a JSON request (preflighted) and a no-cors "simple" one.

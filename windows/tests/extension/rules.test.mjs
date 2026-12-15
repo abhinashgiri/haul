@@ -148,3 +148,20 @@ test("page links: what the user is told for each answer", () => {
   assert.match(R.linksMessage(500, 3, 3), /error 500/);
   for (const status of [400, 413, 500]) assert.doesNotMatch(R.linksMessage(status, 3, 3), /can't pick from page links yet/);
 });
+
+test("Firefox's temporary GUID name is no name: the URL names the file", () => {
+  const guid = "82947ad6-eca0-4cbe-89fe-9f20f0a05a74";
+  for (const filename of [
+    `C:\\Users\\me\\Downloads\\${guid}`, `C:\\Users\\me\\Downloads\\${guid}.part`, `/home/me/Downloads/${guid.toUpperCase()}.tmp`,
+    `/tmp/{${guid}}`, `/tmp/${guid}.bin.part`, "", "C:\\Users\\me\\Downloads\\ ",
+  ]) {
+    const it = item({ url: "http://127.0.0.1:8765/odd.bin", filename });
+    assert.equal(R.browserName(it), "", filename);
+    assert.equal(R.fileName(it), "odd.bin", filename);
+  }
+  assert.equal(R.browserName(item({ filename: "/Users/me/Downloads/report.pdf" })), "report.pdf");
+  assert.equal(R.browserName(item({ filename: `/x/${guid}-notes.txt` })), `${guid}-notes.txt`);   // a real name that starts with a GUID
+  // The type rule looks at the real name, not the placeholder.
+  const it = item({ url: "https://x.example/a.iso", filename: `C:\\d\\${guid}.part` });
+  assert.equal(R.skipReason(it, { ...R.DEFAULTS, skipExtensions: "iso" }, { now }), "file type");
+});

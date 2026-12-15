@@ -296,10 +296,12 @@ chrome.downloads.onCreated.addListener(async (item) => {
   if (held?.state === "complete") return log("left to the browser: it finished before Haul could take it");
   log(`${isFirefox ? "cancelled in Firefox" : "paused"}, asking Haul (Haul status ${known ? "known" : "checked now"}: ${appUp.why})${took()}`);
 
-  const name = HaulRules.fileName(item);
+  // Only Chromium's name is final when the download appears: Firefox's is a temporary GUID or a guess made before the
+  // server answered, so in Firefox Haul names the file itself (Content-Disposition, then the URL).
+  const name = isFirefox ? "" : HaulRules.browserName(item);
   try {
     await sendToHaul({
-      url, filename: item.filename ? name : undefined, referrer: item.referrer,
+      url, filename: name || undefined, referrer: item.referrer,
       storeId: await cookieStoreFor(item),
     });
   } catch (e) {
