@@ -286,6 +286,8 @@ public partial class BatchWindow : Window
 
     void Add_Click(object sender, RoutedEventArgs e) => Add(start: false);
     void Start_Click(object sender, RoutedEventArgs e) => Add(start: true);
+    // IsCancel only closes windows shown with ShowDialog; this one is shown with Show, so Cancel (and Esc) close it here.
+    void Cancel_Click(object sender, RoutedEventArgs e) => Close();
 
     void Add(bool start)
     {

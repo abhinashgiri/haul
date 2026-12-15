@@ -415,6 +415,9 @@ class ThreadingServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
 # Haul: install, start, find its windows
 # ---------------------------------------------------------------------------------------------------------------
 work = tempfile.mkdtemp(prefix="haul-ui-")
+_long = ctypes.create_unicode_buffer(1024)
+if ctypes.windll.kernel32.GetLongPathNameW(work, _long, 1024):
+    work = _long.value   # C:\Users\RUNNER~1\… -> the real name (a "~" typed into a dialog is Enter for send_keys)
 DATA, SERVED, DOWNLOADS, LISTS = (os.path.join(work, d) for d in ("data", "served", "Downloads", "lists"))
 for d in (DATA, SERVED, DOWNLOADS, LISTS):
     os.makedirs(d)
@@ -760,11 +763,12 @@ def add_file(step):
     shot("main-window-downloading", main_hwnd[0])
     step.require(wait_until(lambda: finished(DOWNLOADS, "big-file.bin", os.path.join(SERVED, "big-file.bin")), 120),
                  "the file is downloaded byte-identical")
+    # In the same step: between steps every window but the main one is closed, the box included.
+    step.expect(close_complete_boxes(1, timeout=30, screenshot="download-complete-box") == 1,
+                "the Download complete box appears and Close closes it")
 
 
 def complete_box(step):
-    step.require(close_complete_boxes(1, timeout=30, screenshot="download-complete-box") == 1,
-                 "the Download complete box appears and Close closes it")
     time.sleep(0.5)
     shot("main-window-download-done", main_hwnd[0])
 
@@ -945,11 +949,17 @@ def scheduler(step):
     time.sleep(0.5)
     shot("scheduler", settings)
     click(child(settings, title="Cancel", control_type="Button"))
-    item = main_menu("MenuQueues", None) and find_anywhere(title="Queues and scheduler…")
-    step.require(item, "Queues menu opens")
-    time.sleep(0.4)
+    main_menu("MenuQueues", None)
+    time.sleep(0.6)
     shot_popups("queues-menu", pid())
-    click(item)
+    # Its items are made when it opens; UI Automation doesn't always see them, so Up Up Enter (last item but one)
+    # is the fallback.
+    item = find_anywhere(timeout=5, auto_id="MenuQueuesScheduler") or find_anywhere(timeout=2, title_re=r"^Queues and scheduler")
+    if item:
+        click(item)
+    else:
+        print("   (Queues and scheduler… not visible to UI Automation; using the keyboard)", flush=True)
+        send_keys("{UP}{UP}{ENTER}")
     settings = step.require(find_top(title="Haul settings"), "Queues › Queues and scheduler… opens Settings")
     click(child(settings, title="Cancel", control_type="Button"))
 
@@ -991,6 +1001,26 @@ def batch(step):
     shot("main-window-after-batch", main_hwnd[0])
 
 
+def type_file_name(dialog, path):
+    """Types a path into a file dialog's "File name:" box like a person (click, select all, type)."""
+    box = child(dialog, title="File name:", control_type="Edit")
+    box.click_input()
+    send_keys("^a{BACKSPACE}")
+    send_keys(re.sub(r"([+^%~(){}\[\]])", r"{\1}", path), with_spaces=True, pause=0.01)
+    time.sleep(0.3)
+    if (box.get_value() if hasattr(box, "get_value") else box.window_text()) != path:
+        box.set_edit_text(path)   # typing was mangled: set it directly
+    return box
+
+
+def press_dialog_button(dialog):
+    """The dialog's Open/Save button (id 1; a split button on newer Windows), or Enter."""
+    try:
+        click(ui(dialog).child_window(auto_id="1", found_index=0).wait("exists visible", timeout=3))
+    except Exception:
+        send_keys("{ENTER}")
+
+
 def import_list(step):
     links = os.path.join(LISTS, "links.txt")
     with open(links, "w", encoding="utf-8") as f:
@@ -999,9 +1029,8 @@ def import_list(step):
     dialog = step.require(find_top(title="Import a list of links", timeout=20), "Tasks › Import list… asks for a file")
     time.sleep(1)
     shot("import-list-file-dialog", dialog)
-    name = child(dialog, title="File name:", control_type="Edit")
-    name.set_edit_text(links)
-    name.type_keys("{ENTER}")
+    type_file_name(dialog, links)
+    press_dialog_button(dialog)
     win = step.require(find_top(title="Add many downloads"), "the list opens in the batch window")
     preview = child(win, auto_id="PreviewText")
     step.expect(bool(wait_until(lambda: preview.window_text().startswith("2 links"), 10)), f"preview: {preview.window_text()}")
@@ -1014,17 +1043,29 @@ def import_list(step):
 def export_list(step):
     target = os.path.join(LISTS, "exported.json")
     front(main_hwnd[0])
-    child(main_hwnd[0], auto_id="List").set_focus()
-    send_keys("^a")   # with downloads selected, Export saves those: select them all
+    row = step.require(wait_until(lambda: row_of("big-file.bin"), 10), "the downloads are in the list")
+    row.click_input()
+    send_keys("^a")   # with downloads selected, Export saves those: select them all (Ctrl+A)
     time.sleep(0.3)
     click(main_menu("MenuTasks", "MenuExportList"))
     dialog = step.require(find_top(title_re=r"^Export \d", timeout=20), "Tasks › Export list… asks where to save")
+    title = window_text(dialog)
+    step.expect(not title.startswith("Export 1 "), f"all downloads selected ({title})")
     time.sleep(1)
     shot("export-list-save-dialog", dialog)
-    name = child(dialog, title="File name:", control_type="Edit")
-    name.set_edit_text(target)
-    name.type_keys("{ENTER}")
-    step.require(wait_until(lambda: os.path.exists(target) and os.path.getsize(target) > 0, 15), "the list file is written")
+    type_file_name(dialog, target)
+    shot("export-list-name-typed", dialog)
+    press_dialog_button(dialog)
+    confirm = find_top(title_re=r"^Confirm", cls_re=r"^#32770$", timeout=2)
+    if confirm:
+        click(child(confirm, title="Yes", control_type="Button"))
+    if not wait_until(lambda: os.path.exists(target) and os.path.getsize(target) > 0, 15):
+        since = STARTED - 5
+        elsewhere = [p for d in (LISTS, os.path.join(os.environ.get("USERPROFILE", ""), "Documents"))
+                     for p in files_under(d, r"\.(json|txt|ef2)$") if os.path.getmtime(p) > since]
+        step.require(False, f"the list file is written (written instead: {elsewhere or 'nothing'}; "
+                            f"dialog still open: {bool(find_top(title=title, timeout=0))})")
+    step.expect(True, "the list file is written")
     with open(target, encoding="utf-8") as f:
         text = f.read()
     step.expect("big-file.bin" in text and "batch1.bin" in text, "it has the downloads in it")
@@ -1163,8 +1204,8 @@ try:
     else:
         run("First start: browser-extension setup window", first_start, needs_haul=False)
         run("Tray icon and its menu", tray, functional=False)
-        run("Add dialog: a file", add_file)
-        run("Download complete box", complete_box)
+        run("Add dialog: a file, then the Download complete box", add_file)
+        run("Main window with the finished download", complete_box, functional=False)
         run("Right-click menu and Properties", context_menu)
         run("Add dialog: a video page, pick a quality", add_video)
         run("Settings: every tab", settings_tabs)

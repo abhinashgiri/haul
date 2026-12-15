@@ -20,6 +20,7 @@ def check(ok, what):
     print(("PASS " if ok else "FAIL ") + what, flush=True)
     if not ok:
         failures += 1
+    return ok
 
 def sha(path):
     with open(path, "rb") as f:
@@ -92,9 +93,11 @@ try:
 
     # 6. Speed limit
     t0 = time.monotonic()
-    r = run("-l", "100K", "-q", "-o", os.path.join(out, "limited.bin"), f"{base}/uni.bin")
+    # Not quiet: if it is ever slow, the progress lines show where the time went (a retry, a slow start...).
+    r = run("-l", "100K", "-o", os.path.join(out, "limited.bin"), f"{base}/uni.bin")
     seconds = time.monotonic() - t0
-    check(r.returncode == 0 and 1.4 < seconds < 6, f"speed limit 100K on 200 KB took {seconds:.1f} s")
+    if not check(r.returncode == 0 and 1.4 < seconds < 6, f"speed limit 100K on 200 KB took {seconds:.1f} s"):
+        print("   haul said:", (r.stdout + r.stderr)[-1500:], flush=True)
 
     # 7. Non-ASCII names
     target = os.path.join(out, name_unicode)

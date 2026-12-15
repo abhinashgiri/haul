@@ -116,7 +116,7 @@
                 ToolTip="Add them waiting; they start when the queue starts (Start queue, or the scheduler)." />
         <Button x:Name="StartButton" Content="Add and start" Padding="14,5" Margin="8,0,0,0" Click="Start_Click" IsEnabled="False"
                 ToolTip="Add them and start downloading (a few at a time, as set in Settings)." />
-        <Button Content="Cancel" Padding="14,5" Margin="8,0,0,0" IsCancel="True" />
+        <Button Content="Cancel" Padding="14,5" Margin="8,0,0,0" IsCancel="True" Click="Cancel_Click" />
       </StackPanel>
     </DockPanel>
   </Grid>

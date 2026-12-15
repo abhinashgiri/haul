@@ -550,6 +550,7 @@ public partial class MainWindow : Window
         checkAll.Click += (_, _) => _ = _app.CheckAllSyncNow();
         MenuQueues.Items.Add(checkAll);
         var schedule = new MenuItem { Header = "Queues and scheduler…" };
+        System.Windows.Automation.AutomationProperties.SetAutomationId(schedule, "MenuQueuesScheduler");
         schedule.Click += (_, _) => _app.ShowSettings("queues");
         MenuQueues.Items.Add(schedule);
         var syncSettings = new MenuItem { Header = "Synchronization settings…" };
