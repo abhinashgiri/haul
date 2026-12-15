@@ -240,10 +240,15 @@ var
 begin
   Dir := AddBackslash(ExpandConstant('{app}'));
   StringChangeEx(Dir, '''', '''''', True);
+  { Paths are compared in their short (8.3) form too: Windows may report a running program's path in long form
+    while the install folder is in short form (or the other way round). Each process is stopped and waited for. }
   Script :=
-    '$d = ''' + Dir + '''; ' +
-    'Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and ' +
-    '$_.ExecutablePath.StartsWith($d, [StringComparison]::OrdinalIgnoreCase) -and -not ($_.Name -like ''unins*'') } | ' +
+    '$f = New-Object -ComObject Scripting.FileSystemObject; ' +
+    '$d = ''' + Dir + '''; $ds = $d; ' +
+    'try { $ds = $f.GetFolder($d).ShortPath.TrimEnd([char]92) + [char]92 } catch { }; ' +
+    'Get-CimInstance Win32_Process | Where-Object { $p = $_.ExecutablePath; if (-not $p -or $_.Name -like ''unins*'') { $false } else { ' +
+    'try { $s = $f.GetFile($p).ShortPath } catch { $s = $p }; ' +
+    '$s.StartsWith($ds, [StringComparison]::OrdinalIgnoreCase) -or $p.StartsWith($d, [StringComparison]::OrdinalIgnoreCase) } } | ' +
     'ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue; ' +
     'Wait-Process -Id $_.ProcessId -Timeout 20 -ErrorAction SilentlyContinue }';
   { 64-bit PowerShell on 64-bit Windows even when this (32-bit build) uninstaller runs in 32-bit mode. }
@@ -271,6 +276,8 @@ begin
   end;
 
   if CurUninstallStep = usPostUninstall then begin
+    { Haul may not have been stopped by the first pass, or was started again since. }
+    StopRunningHaul;
     { "Start Haul with Windows" (written by Haul.exe itself), only if it points to this copy of Haul. }
     { The path may be written in short (8.3) or long form, so an entry whose Haul.exe no longer exists also counts. }
     if RegQueryStringValue(HKCU, RunKey, 'Haul', Value) and
