@@ -1,0 +1,7 @@
+{
+  "name": "haul-windows-extension-test",
+  "private": true,
+  "type": "module",
+  "description": "Runs the unchanged BrowserExtension/ in Chromium against haul --bridge (see run.mjs).",
+  "dependencies": { "playwright": "1.65.2" }
+}

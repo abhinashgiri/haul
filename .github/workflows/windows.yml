@@ -117,6 +117,19 @@ jobs:
           $env:DOTNET_ROOT = "C:\does-not-exist"
           python -I tests/media_e2e.py "$PWD/artifacts/win-x86/haul.exe" "$PWD/../Tests/rangeserver.py" "$PWD/vendor/win-x86"
 
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+      - name: Browser extension end to end (Chromium + haul.exe --bridge)
+        shell: pwsh
+        working-directory: windows/tests/extension
+        run: |
+          npm ci
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npx playwright install chromium
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node run.mjs "$PWD/../../artifacts/win-x64/haul.exe"
+
       - name: Real YouTube video (on request)
         if: github.event_name == 'workflow_dispatch' && inputs.youtube
         shell: pwsh
