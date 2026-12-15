@@ -3,6 +3,8 @@
        Release builds for friends: one self-contained Haul.exe, no .NET install needed.
        dotnet publish -c Release -r win-x64|win-arm64|win-x86 -->
   <PropertyGroup>
+    <!-- WPF needs culture data (Directory.Build.props turns it off for the small haul.exe); Windows provides it. -->
+    <InvariantGlobalization>false</InvariantGlobalization>
     <OutputType>WinExe</OutputType>
     <TargetFramework>net10.0-windows</TargetFramework>
     <UseWPF>true</UseWPF>
