@@ -7,7 +7,7 @@
   "background": { "service_worker": "background.js" },
   "action": { "default_popup": "popup.html", "default_icon": { "16": "icons/16.png", "48": "icons/48.png" } },
   "options_ui": { "page": "popup.html", "open_in_tab": true },
-  "permissions": ["downloads", "cookies", "contextMenus", "storage", "webRequest"],
+  "permissions": ["downloads", "cookies", "contextMenus", "storage", "webRequest", "alarms"],
   "host_permissions": ["<all_urls>"],
   "content_scripts": [{
     "matches": ["http://*/*", "https://*/*"],

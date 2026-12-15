@@ -175,7 +175,10 @@ async function keptByBrowser(tab, name, action) {
 }
 
 try {
-  start(python, ["-I", path.join(root, "Tests", "rangeserver.py"), "--port", "8765", files], "rangeserver");
+  // 1 MB/s per connection: the 3.3 MB link download runs for ~3 s in Firefox, so an extension that decides in time
+  // (printed below; normally well under 100 ms) always gets to cancel it. Firefox can't pause, so a slower decision
+  // than that would lose the download to Firefox, as a real fast line would.
+  start(python, ["-I", path.join(root, "Tests", "rangeserver.py"), "--port", "8765", "--per-conn", "1M", files], "rangeserver");
   start(python, ["-I", "-m", "http.server", "8780", "--bind", "127.0.0.1", "--directory", page], "page server");
   const bridge = start(haul, ["--bridge", "-d", out], "haul");
   bridge.stdout.on("data", (d) => { bridgeLog += d; process.stdout.write("  haul: " + d); });
@@ -208,6 +211,8 @@ try {
     const same = () => fs.readdirSync(out).map((n) => path.join(out, n))
       .some((f) => fs.statSync(f).size === odd.length && Buffer.compare(fs.readFileSync(f), odd) === 0);
     check(await until(same, 30000), "link download caught, file identical");
+    const firstDecision = (await rdp.inAddon(id, "return haulLog;")).filter((l) => l.includes("/odd.bin: ")).pop() || "(no decision logged)";
+    console.log(`  link download: extension decided at ${firstDecision.match(/\+\d+ms/)?.[0] ?? "?"} after it appeared: ${firstDecision}`);
 
     await tab.hover("#vid");
     await tab.waitForTimeout(500);

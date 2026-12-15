@@ -17,12 +17,19 @@ async function pausedUntil() {
   return pausedUntil;
 }
 
-// Is the Haul app running? Cached briefly so each download does not wait on a check. When Haul is closed the
-// connection is refused at once; the timeout only matters for a Haul that is busy (a slow first answer on a loaded
-// PC must not count as "closed"), so it is generous. appUp.why says what the last check saw.
+// Is the Haul app running? Kept warm (a ping at start-up and every 30 s by an alarm, which also wakes Firefox's
+// event page), so a new download almost never waits for a check: Firefox can't pause downloads, and a small file
+// on a fast line is done within a second. "Running" is trusted for 60 s (if Haul has gone meanwhile, /add fails and
+// the browser downloads after all); "not running" only for 5 s, so a Haul started just now is used at once.
+// When Haul is closed the connection is refused at once; the timeout only matters for a busy Haul (a slow answer on
+// a loaded PC must not count as "closed"). appUp.why says what the last check saw.
+const UP_FOR_MS = 60000, DOWN_FOR_MS = 5000;
 let pinging = null;
+function haulStatusKnown() {
+  return Date.now() - appUp.at < (appUp.ok ? UP_FOR_MS : DOWN_FOR_MS);
+}
 async function haulRunning() {
-  if (Date.now() - appUp.at < 15000) return appUp.ok;
+  if (haulStatusKnown()) return appUp.ok;
   pinging ||= (async () => {
     const started = Date.now();
     try {
@@ -177,8 +184,8 @@ async function tabOf(item, h) {
 }
 
 async function reasonToSkip(item, s) {
-  const h = await hintsNow();
-  const ctx = { now: Date.now(), pausedUntil: await pausedUntil(), mac, ...h, ...(await tabOf(item, h)) };
+  const [h, paused] = await Promise.all([hintsNow(), pausedUntil()]);
+  const ctx = { now: Date.now(), pausedUntil: paused, mac, ...h, ...(await tabOf(item, h)) };
   return HaulRules.skipReason(item, s, ctx);
 }
 
@@ -205,7 +212,8 @@ chrome.downloads.onCreated.addListener(async (item) => {
   const log = (text) => logDecision(item, started, text);
   const url = item.finalUrl || item.url;
   log(`new download (${item.state}${item.byExtensionId ? ", by an extension" : ""})`);
-  const running = haulRunning();   // in parallel with the rules
+  const known = haulStatusKnown();
+  const running = haulRunning();   // answered from the warm status, or a ping in parallel with the rules
   const s = await settings();
   let why = await reasonToSkip(item, s);
   if (why) return log("left to the browser: " + why);
@@ -221,7 +229,7 @@ chrome.downloads.onCreated.addListener(async (item) => {
   }
   const [held] = await chrome.downloads.search({ id: item.id }).catch(() => []);
   if (held?.state === "complete") return log("left to the browser: it finished before Haul could take it");
-  log(`${isFirefox ? "cancelled in Firefox" : "paused"}, asking Haul (last ${appUp.why})`);
+  log(`${isFirefox ? "cancelled in Firefox" : "paused"}, asking Haul (Haul status ${known ? "known" : "checked now"}: ${appUp.why})`);
 
   const name = HaulRules.fileName(item);
   try {
@@ -284,6 +292,14 @@ chrome.runtime.onInstalled.addListener(() => {
   haulRunning();
 });
 chrome.runtime.onStartup.addListener(() => haulRunning());
+// Keep the status warm (see haulRunning). 30 s is the shortest period Chrome allows; Firefox accepts it too.
+chrome.alarms.create("haul-ping", { periodInMinutes: 0.5 });
+chrome.alarms.onAlarm.addListener((alarm) => {
+  if (alarm.name !== "haul-ping") return;
+  appUp.at = 0;
+  haulRunning();
+});
+haulRunning();   // every time the background starts (also when woken by a download or a message)
 
 async function onMenuClicked(info, tab) {
   const storeId = await cookieStoreFor(tab);
