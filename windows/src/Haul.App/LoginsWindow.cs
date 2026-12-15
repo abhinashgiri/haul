@@ -35,6 +35,8 @@ public sealed class LoginsWindow : Window
         grid.Columns.Add(new GridViewColumn { Header = "User name", Width = 150, DisplayMemberBinding = new System.Windows.Data.Binding(nameof(Row.UserName)) });
         grid.Columns.Add(new GridViewColumn { Header = "Sent over", Width = 110, DisplayMemberBinding = new System.Windows.Data.Binding(nameof(Row.Connections)) });
         _list.View = grid;
+        System.Windows.Automation.AutomationProperties.SetAutomationId(_list, "LoginsList");
+        System.Windows.Automation.AutomationProperties.SetName(_list, "Site logins");
         _list.MouseDoubleClick += (_, _) => Edit();
         _list.KeyDown += (_, e) => { if (e.Key == Key.Delete) Remove(); };
 
@@ -181,6 +183,12 @@ public sealed class LoginsWindow : Window
             _site.Text = site ?? "";
             _user.Text = user ?? "";
             _password.PasswordChanged += (_, _) => _typed = true;
+            System.Windows.Automation.AutomationProperties.SetAutomationId(_site, "LoginSite");
+            System.Windows.Automation.AutomationProperties.SetName(_site, "Site");
+            System.Windows.Automation.AutomationProperties.SetAutomationId(_user, "LoginUserName");
+            System.Windows.Automation.AutomationProperties.SetName(_user, "User name");
+            System.Windows.Automation.AutomationProperties.SetAutomationId(_password, "LoginPassword");
+            System.Windows.Automation.AutomationProperties.SetName(_password, "Password");
 
             var panel = new StackPanel { Margin = new Thickness(18) };
             panel.Children.Add(Field("Site (e.g. files.example.com or ftp.example.com:2121/private)", _site));

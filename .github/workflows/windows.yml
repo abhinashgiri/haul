@@ -339,3 +339,43 @@ jobs:
         run: |
           $setup = (Get-ChildItem setup/Haul-Setup-*.exe | Select-Object -First 1).FullName
           python -I windows/tests/installer_smoke.py $setup "$PWD/Tests/rangeserver.py" --version "${{ needs.installer.outputs.version }}" --arch x86
+
+  ui-walkthrough:
+    # Clicks through the installed app like a person (pywinauto, UI Automation) and keeps a screenshot of every
+    # screen for a reviewer: artifact "ui-screenshots" (and "ui-screenshots-arm64"), with summary.md.
+    name: UI walkthrough (${{ matrix.os }})
+    needs: installer
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact: ui-screenshots
+          - os: windows-11-arm
+            artifact: ui-screenshots-arm64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Install pywinauto (CI only)
+        run: python -m pip install --disable-pip-version-check "pywinauto==0.6.9"
+      - uses: actions/download-artifact@v8
+        with:
+          name: haul-setup
+          path: setup
+      - name: Walk through the app
+        shell: pwsh
+        run: |
+          $setup = (Get-ChildItem setup/Haul-Setup-*.exe | Select-Object -First 1).FullName
+          python -I windows/tests/ui_walkthrough.py $setup "$PWD/Tests/rangeserver.py" --out "$PWD/ui-screenshots" --set-resolution 1920x1080
+      - name: Keep the screenshots
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.artifact }}
+          path: ui-screenshots
+          retention-days: 14
+          if-no-files-found: warn

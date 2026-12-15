@@ -61,6 +61,7 @@ public sealed class SettingsWindow : Window
     void AddTab(string key, string header, UIElement content)
     {
         var tab = new TabItem { Header = header, Content = new ScrollViewer { Content = content, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Padding = new Thickness(16) } };
+        System.Windows.Automation.AutomationProperties.SetAutomationId(tab, "SettingsTab_" + key);
         _tabByKey[key] = tab;
         _tabs.Items.Add(tab);
     }
@@ -100,6 +101,9 @@ public sealed class SettingsWindow : Window
         g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         var t = new TextBlock { Text = label, VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.Wrap };
         g.Children.Add(t);
+        // Screen readers (and UI tests) name the control after its label.
+        if (string.IsNullOrEmpty(System.Windows.Automation.AutomationProperties.GetName(control)))
+            System.Windows.Automation.AutomationProperties.SetName(control, label);
         Grid.SetColumn((FrameworkElement)control, 1);
         g.Children.Add(control);
         return g;

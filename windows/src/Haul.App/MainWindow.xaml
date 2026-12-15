@@ -15,23 +15,23 @@
   <DockPanel>
     <!-- Menu -->
     <Menu DockPanel.Dock="Top" x:Name="MainMenu" Padding="4,2">
-      <MenuItem Header="_Tasks">
-        <MenuItem Header="_Add link…" InputGestureText="Ctrl+N" Click="Add_Click" />
-        <MenuItem Header="Add _batch download…" Click="Batch_Click" />
-        <MenuItem Header="_Import list…" Click="ImportList_Click" />
-        <MenuItem Header="_Export list…" Click="ExportList_Click" />
-        <MenuItem Header="_Site grabber…" Click="Grabber_Click" />
+      <MenuItem Header="_Tasks" AutomationProperties.AutomationId="MenuTasks">
+        <MenuItem Header="_Add link…" InputGestureText="Ctrl+N" Click="Add_Click" AutomationProperties.AutomationId="MenuAddLink" />
+        <MenuItem Header="Add _batch download…" Click="Batch_Click" AutomationProperties.AutomationId="MenuBatch" />
+        <MenuItem Header="_Import list…" Click="ImportList_Click" AutomationProperties.AutomationId="MenuImportList" />
+        <MenuItem Header="_Export list…" Click="ExportList_Click" AutomationProperties.AutomationId="MenuExportList" />
+        <MenuItem Header="_Site grabber…" Click="Grabber_Click" AutomationProperties.AutomationId="MenuGrabber" />
         <MenuItem Header="Grabber _projects" x:Name="GrabberProjectsMenu" SubmenuOpened="GrabberProjects_Opened">
           <MenuItem Header="(none yet)" IsEnabled="False" />
         </MenuItem>
         <Separator />
         <MenuItem Header="Show _drop box" x:Name="MenuDropBox" Click="DropBox_Click" />
-        <MenuItem Header="Set up _browser extension…" Click="Extension_Click" />
-        <MenuItem Header="_Settings…" Click="Settings_Click" />
+        <MenuItem Header="Set up _browser extension…" Click="Extension_Click" AutomationProperties.AutomationId="MenuExtensionSetup" />
+        <MenuItem Header="_Settings…" Click="Settings_Click" AutomationProperties.AutomationId="MenuSettings" />
         <Separator />
-        <MenuItem Header="E_xit Haul" Click="Exit_Click" />
+        <MenuItem Header="E_xit Haul" Click="Exit_Click" AutomationProperties.AutomationId="MenuExit" />
       </MenuItem>
-      <MenuItem Header="_Downloads" SubmenuOpened="DownloadsMenu_Opened">
+      <MenuItem Header="_Downloads" SubmenuOpened="DownloadsMenu_Opened" AutomationProperties.AutomationId="MenuDownloads">
         <MenuItem Header="_Resume" Click="Resume_Click" />
         <MenuItem Header="_Pause" Click="Pause_Click" />
         <MenuItem Header="Re_download" Click="Redownload_Click" />
@@ -46,7 +46,7 @@
                   ToolTip="Files stay on your PC. Files kept up to date stay in the list." />
       </MenuItem>
       <MenuItem Header="_Queues" SubmenuOpened="QueuesMenu_Opened" x:Name="MenuQueues" />
-      <MenuItem Header="_View">
+      <MenuItem Header="_View" AutomationProperties.AutomationId="MenuView">
         <MenuItem Header="_Group playlists" x:Name="MenuGroup" IsCheckable="True" Click="GroupPlaylists_Click" />
         <MenuItem Header="_Sort by queue order" Click="SortReset_Click" />
       </MenuItem>
@@ -61,18 +61,18 @@
             <Setter Property="Padding" Value="12,5" />
           </Style>
         </WrapPanel.Resources>
-        <Button Click="Add_Click" ToolTip="Download a link (Ctrl+N)" FontWeight="SemiBold">＋ Add link</Button>
-        <Button Click="Resume_Click" ToolTip="Start or continue the selected downloads">▶ Resume</Button>
-        <Button Click="Pause_Click" ToolTip="Pause the selected downloads">⏸ Pause</Button>
-        <Button Click="StopAll_Click" ToolTip="Pause every download">⏹ Stop all</Button>
-        <Button Click="Delete_Click" ToolTip="Remove the selected downloads from the list (Delete)">🗑 Delete</Button>
+        <Button Click="Add_Click" AutomationProperties.AutomationId="AddLinkButton" AutomationProperties.Name="Add link" ToolTip="Download a link (Ctrl+N)" FontWeight="SemiBold">＋ Add link</Button>
+        <Button Click="Resume_Click" AutomationProperties.AutomationId="ResumeButton" AutomationProperties.Name="Resume" ToolTip="Start or continue the selected downloads">▶ Resume</Button>
+        <Button Click="Pause_Click" AutomationProperties.AutomationId="PauseButton" AutomationProperties.Name="Pause" ToolTip="Pause the selected downloads">⏸ Pause</Button>
+        <Button Click="StopAll_Click" AutomationProperties.AutomationId="StopAllButton" AutomationProperties.Name="Stop all" ToolTip="Pause every download">⏹ Stop all</Button>
+        <Button Click="Delete_Click" AutomationProperties.AutomationId="DeleteButton" AutomationProperties.Name="Delete" ToolTip="Remove the selected downloads from the list (Delete)">🗑 Delete</Button>
         <Separator Margin="4,2,10,2" />
-        <Button Click="StartQueue_Click" x:Name="StartQueueButton" ToolTip="Start the downloads waiting in a queue">Start queue ▾</Button>
-        <Button Click="StopQueue_Click" x:Name="StopQueueButton" ToolTip="Stop a queue; its downloads wait until it starts again">Stop queue ▾</Button>
-        <Button Click="Scheduler_Click" ToolTip="Start and stop queues at set times">⏰ Scheduler</Button>
-        <Button Click="Batch_Click" ToolTip="Add numbered files or a list of links">Batch…</Button>
-        <Button Click="Grabber_Click" ToolTip="Find files on a website">Grabber…</Button>
-        <Button Click="Settings_Click" ToolTip="Haul's settings">⚙ Settings</Button>
+        <Button Click="StartQueue_Click" x:Name="StartQueueButton" AutomationProperties.Name="Start queue" ToolTip="Start the downloads waiting in a queue">Start queue ▾</Button>
+        <Button Click="StopQueue_Click" x:Name="StopQueueButton" AutomationProperties.Name="Stop queue" ToolTip="Stop a queue; its downloads wait until it starts again">Stop queue ▾</Button>
+        <Button Click="Scheduler_Click" AutomationProperties.AutomationId="SchedulerButton" AutomationProperties.Name="Scheduler" ToolTip="Start and stop queues at set times">⏰ Scheduler</Button>
+        <Button Click="Batch_Click" AutomationProperties.AutomationId="BatchButton" ToolTip="Add numbered files or a list of links">Batch…</Button>
+        <Button Click="Grabber_Click" AutomationProperties.AutomationId="GrabberButton" ToolTip="Find files on a website">Grabber…</Button>
+        <Button Click="Settings_Click" AutomationProperties.AutomationId="SettingsButton" AutomationProperties.Name="Settings" ToolTip="Haul's settings">⚙ Settings</Button>
       </WrapPanel>
     </Border>
 
@@ -87,7 +87,7 @@
 
     <!-- Sidebar -->
     <Border DockPanel.Dock="Left" Width="190" BorderThickness="0,0,1,0" BorderBrush="{DynamicResource Line}" Background="{DynamicResource PanelBg}">
-      <ListBox x:Name="Sidebar" BorderThickness="0" Background="Transparent" SelectionChanged="Sidebar_SelectionChanged"
+      <ListBox x:Name="Sidebar" AutomationProperties.Name="Categories and queues" BorderThickness="0" Background="Transparent" SelectionChanged="Sidebar_SelectionChanged"
                ScrollViewer.HorizontalScrollBarVisibility="Disabled" Padding="0,6">
         <ListBox.ItemTemplate>
           <DataTemplate>
@@ -102,7 +102,7 @@
 
     <!-- Download list -->
     <Grid>
-      <ListView x:Name="List" SelectionMode="Extended" BorderThickness="0" Background="Transparent"
+      <ListView x:Name="List" AutomationProperties.Name="Downloads" SelectionMode="Extended" BorderThickness="0" Background="Transparent"
                 MouseDoubleClick="List_MouseDoubleClick" ContextMenuOpening="List_ContextMenuOpening"
                 GridViewColumnHeader.Click="Header_Click"
                 VirtualizingPanel.IsVirtualizing="True" VirtualizingPanel.IsVirtualizingWhenGrouping="True">
@@ -113,6 +113,7 @@
           <Style TargetType="ListViewItem" BasedOn="{StaticResource {x:Type ListViewItem}}">
             <Setter Property="HorizontalContentAlignment" Value="Stretch" />
             <Setter Property="ToolTip" Value="{Binding ToolTip}" />
+            <Setter Property="AutomationProperties.Name" Value="{Binding Name}" />
           </Style>
         </ListView.ItemContainerStyle>
         <!-- Videos of one playlist: a collapsible group with Pause/Resume for the whole group. Other downloads: no header. -->
@@ -221,7 +222,7 @@
             <MenuItem Header="Remove from list" Click="Delete_Click" InputGestureText="Del" />
             <MenuItem Header="Remove and delete the file" Click="DeleteWithFile_Click" InputGestureText="Shift+Del" />
             <Separator />
-            <MenuItem Header="Properties" Click="Properties_Click" InputGestureText="Alt+Enter" />
+            <MenuItem Header="Properties" Click="Properties_Click" InputGestureText="Alt+Enter" AutomationProperties.AutomationId="MenuItemProperties" />
           </ContextMenu>
         </ListView.ContextMenu>
       </ListView>
