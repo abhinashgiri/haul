@@ -109,7 +109,11 @@ public final class SegmentedDownload: NSObject, URLSessionDataDelegate, @uncheck
         func cancelWork(closeFTP: Bool) {
             task?.cancel()
             task = nil
-            ftpTask?.cancel()
+            if let running = ftpTask {
+                // A transfer stopped mid-way leaves the control connection in an unknown state: log in afresh next time.
+                ftp?.broken = true
+                running.cancel()
+            }
             ftpTask = nil
             ftpRun = 0
             if closeFTP {

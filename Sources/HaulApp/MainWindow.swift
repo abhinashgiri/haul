@@ -85,8 +85,7 @@ struct MainWindow: View {
                         Text("Queues")
                         Spacer()
                         Button {
-                            let q = queues.add(name: "New queue")
-                            queues.editingQueueID = q.id
+                            queues.beginNewQueue()
                         } label: { Image(systemName: "plus") }
                         .buttonStyle(.borderless)
                         .help("New queue")
@@ -104,6 +103,7 @@ struct MainWindow: View {
                     openWindow(id: ExtensionSetupView.windowID)
                 }
             }
+            .onChange(of: filter) { f in MainWindowState.shared.queueID = f.queueID }
             .onChange(of: queues.queues) { list in
                 // The queue shown was deleted.
                 if let id = filter.queueID, !list.contains(where: { $0.id == id }) { filter = .all }
@@ -141,6 +141,10 @@ struct MainWindow: View {
                         Label("Add Download", systemImage: "plus")
                     }
                     .help("Add a download (⌘N)")
+                    Button { TaskWindows.openBatch() } label: { Label("Batch", systemImage: "square.stack.3d.down.right") }
+                        .help("Add numbered files or a list of links")
+                    Button { TaskWindows.openGrabber() } label: { Label("Grabber", systemImage: "globe") }
+                        .help("Find files on a website")
                     if let id = filter.queueID {
                         if store.isQueueRunning(id) {
                             Button { store.stopQueue(id) } label: { Label("Stop Queue", systemImage: "stop.fill") }
@@ -168,14 +172,15 @@ struct MainWindow: View {
                 }
             }
         }
+        .onChange(of: selection) { MainWindowState.shared.selection = $0 }
         .sheet(item: $store.pendingAdd) { pending in
             AddDownloadSheet(pending: pending)
         }
-        .sheet(isPresented: Binding(get: { queues.editingQueueID != nil }, set: { if !$0 { queues.editingQueueID = nil } })) {
-            if let id = queues.editingQueueID, let q = queues.queue(id) {
-                QueueEditor(queue: q) { queues.editingQueueID = nil }
+        .sheet(isPresented: Binding(get: { queues.editingQueueID != nil }, set: { if !$0 { queues.endEditing() } })) {
+            if let id = queues.editingQueueID, let q = queues.editable(id) {
+                QueueEditor(queue: q) { queues.endEditing() }
             } else {
-                Color.clear.frame(width: 1, height: 1).onAppear { queues.editingQueueID = nil }
+                Color.clear.frame(width: 1, height: 1).onAppear { queues.endEditing() }
             }
         }
     }
@@ -339,11 +344,7 @@ struct SelectionMenu: View {
                 }
             }
             Divider()
-            Button("New Queue…") {
-                let q = queues.add(name: "New queue")
-                store.moveToQueue(ids, queueID: q.id)
-                queues.editingQueueID = q.id
-            }
+            Button("New Queue…") { queues.beginNewQueue(moving: ids) }
         }
         if inQueue, let item = single, item.status != .completed {
             Button("Start Earlier") { store.moveInQueue(item.id, up: true) }

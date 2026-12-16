@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import HaulCore
 
 /// What to do once a queue has finished (IDM's "when done"). Saved by raw value.
 enum WhenDoneAction: String, Codable, CaseIterable, Identifiable {
@@ -87,6 +88,10 @@ final class QueueStore: ObservableObject {
     @Published private(set) var queues: [DownloadQueue] = []
     /// The queue whose settings sheet is open in the main window (nil = none).
     @Published var editingQueueID: String?
+    /// A new queue open in the main window's editor: added to the list only when its Save is pressed.
+    @Published private(set) var draft: DownloadQueue?
+    /// Downloads to move into the draft queue once it's saved ("Move to Queue › New Queue…").
+    private var draftMoves = Set<UUID>()
 
     private init(defaults: UserDefaults = .standard) {
         queues = Self.load(from: defaults)
@@ -106,16 +111,50 @@ final class QueueStore: ObservableObject {
         return q
     }
 
-    func update(_ queue: DownloadQueue) {
-        guard let i = queues.firstIndex(where: { $0.id == queue.id }) else { return }
+    /// A new queue for the editor, not in the list yet (`update` adds it when the editor's Save is pressed).
+    func newDraft() -> DownloadQueue { DownloadQueue(name: uniqueName("New queue")) }
+
+    /// Opens the main window's queue editor on a new, unsaved queue; `moving` joins it once it's saved.
+    func beginNewQueue(moving ids: Set<UUID> = []) {
+        let q = newDraft()
+        draft = q
+        draftMoves = ids
+        editingQueueID = q.id
+    }
+
+    /// The queue the main window's editor shows: a saved one or the draft.
+    func editable(_ id: String) -> DownloadQueue? { queues.first { $0.id == id } ?? (draft?.id == id ? draft : nil) }
+
+    func endEditing() {
+        editingQueueID = nil
+        draft = nil
+        draftMoves = []
+    }
+
+    /// Saves an edited queue, or adds a new one (from `newDraft`/`beginNewQueue`). Returns the downloads waiting to
+    /// move into a new queue.
+    @discardableResult
+    func update(_ queue: DownloadQueue) -> Set<UUID> {
         var q = queue
         q.name = q.name.trimmingCharacters(in: .whitespaces)
-        if q.name.isEmpty { q.name = queues[i].name }
         q.maxSimultaneous = max(0, q.maxSimultaneous)
         q.retryCount = max(0, q.retryCount)
         q.retryDelaySeconds = max(1, q.retryDelaySeconds)
-        queues[i] = q
+        var moves = Set<UUID>()
+        if let i = queues.firstIndex(where: { $0.id == q.id }) {
+            if q.name.isEmpty { q.name = queues[i].name }
+            queues[i] = q
+        } else {
+            q.name = uniqueName(q.name.isEmpty ? "New queue" : q.name)
+            queues.append(q)
+            if draft?.id == q.id { moves = draftMoves }
+        }
+        if draft?.id == q.id {
+            draft = nil
+            draftMoves = []
+        }
         save()
+        return moves
     }
 
     /// Deletes a user queue (never the main one). The caller moves its downloads to the main queue.
@@ -205,40 +244,22 @@ final class QueueScheduler {
             }
         }
         for e in events.sorted(by: { $0.at < $1.at }) where now.timeIntervalSince(e.at) <= grace {
-            if e.start { DownloadStore.shared.startQueue(e.queue) } else { DownloadStore.shared.stopQueue(e.queue) }
+            if e.start { DownloadStore.shared.startQueue(e.queue, scheduled: true) } else { DownloadStore.shared.stopQueue(e.queue) }
         }
     }
 
-    /// Times of day falling in (after, upTo] on days the schedule applies to.
-    /// (Small private helper; may be replaced by HaulCore's scheduler when that lands.)
+    /// Times of day falling in (after, upTo] on days the schedule applies to (clock times, right across daylight saving).
     /// `startDayOffset` 1: the time counts on the day after a day the schedule applies to.
     static func occurrences(_ minutes: Int, _ s: QueueSchedule, after: Date, upTo: Date, startDayOffset: Int = 0,
                             calendar: Calendar = .current) -> [Date] {
-        var result: [Date] = []
-        var day = calendar.startOfDay(for: after)
-        let lastDay = calendar.startOfDay(for: upTo)
-        while day <= lastDay {
-            if let at = calendar.date(byAdding: .minute, value: minutes, to: day), at > after, at <= upTo,
-               let startDay = calendar.date(byAdding: .day, value: -startDayOffset, to: day),
-               s.applies(to: startDay, calendar: calendar) {
-                result.append(at)
-            }
-            guard let next = calendar.date(byAdding: .day, value: 1, to: day) else { break }
-            day = next
-        }
-        return result
+        QueueTimer.occurrences(minutesAfterMidnight: minutes, after: after, upTo: upTo, startDayOffset: startDayOffset,
+                               calendar: calendar) { s.applies(to: $0, calendar: calendar) }
     }
 
     /// When the queue next starts by its schedule (for "Starts 02:00 tomorrow"), or nil.
     static func nextStart(_ s: QueueSchedule, after now: Date = Date(), calendar: Calendar = .current) -> Date? {
         guard s.enabled else { return nil }
-        let today = calendar.startOfDay(for: now)
-        for d in 0...7 {
-            guard let day = calendar.date(byAdding: .day, value: d, to: today),
-                  let at = calendar.date(byAdding: .minute, value: s.startMinutes, to: day) else { continue }
-            if at > now, s.applies(to: day, calendar: calendar) { return at }
-        }
-        return nil
+        return QueueTimer.next(minutesAfterMidnight: s.startMinutes, after: now, calendar: calendar) { s.applies(to: $0, calendar: calendar) }
     }
 
     /// "Every day at 02:00–06:00", "Mon, Wed at 02:00", "Once on 20 Dec at 02:00", or "Not scheduled".
@@ -255,7 +276,7 @@ final class QueueScheduler {
     }
 
     static func clock(_ minutes: Int) -> String {
-        let date = Calendar.current.date(byAdding: .minute, value: minutes, to: Calendar.current.startOfDay(for: Date())) ?? Date()
+        let date = QueueTimer.time(minutesAfterMidnight: minutes, on: Date(), calendar: .current) ?? Date()
         return date.formatted(date: .omitted, time: .shortened)
     }
 }

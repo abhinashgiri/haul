@@ -2,8 +2,8 @@
 
 Read this whole file before changing anything. It records what the project is, every decision the
 owner made and why, how the code works, how to build, test and release it, what went wrong before,
-and what is left to do. Last updated 2026-12-15 (v0.1.0 + IDM-style connection/speed settings, new connection ramp,
-extension 0.1.1 with Firefox, licence notices; unreleased).
+and what is left to do. Last updated 2026-12-16 (Mac parity with Haul for Windows: queues, scheduler, sync, network
+settings, FTP, batch/lists/site grabber, ZIP preview, bridge `/links`; unreleased 0.2.0. Released: Mac 0.1.1, Windows 0.1.1).
 
 ---
 
@@ -31,7 +31,7 @@ A **Windows version** is planned next (see §11).
 | Not the Mac App Store | Guideline 5.2.3 forbids downloading from YouTube etc. without permission; 2.5.2 forbids yt-dlp self-updating. An App Store "lite" (no video sites) was offered; not chosen. |
 | Browser extension install | **"Load unpacked" in Developer mode** with a read-me, accepted by the owner. No Chrome Web Store listing for now. Haul's setup window makes this as easy as possible (§6.4). |
 | Single self-contained package | Friends must not need Homebrew/Terminal. All helpers (yt-dlp, ffmpeg, ffprobe, QuickJS) are bundled inside the app, universal (Apple Silicon + Intel), macOS 13+. |
-| Repo | `github.com/abhinashgiri/haul`, **private**. The DMG goes in **GitHub Releases**, not in git. |
+| Repo | `github.com/abhinashgiri/haul`, **public** (made public 2026-12; Mac 0.1.1 and Windows 0.1.1 released). The DMG goes in **GitHub Releases**, not in git. |
 | Name | "Haul" is a working name. Bundle id `app.haul.Haul`. |
 
 ## 3. Status (v0.1.0)
@@ -57,22 +57,47 @@ Sources/HaulCore/             Engine + media logic, no UI. Shared by CLI and app
   MediaDownload.swift         Video pipeline: yt-dlp info → our engine for streams → ffmpeg join.
   Tools.swift                 Finds/runs helpers (yt-dlp, ffmpeg, qjs, deno); ChildProcess runner.
   Format.swift                Bytes/speed/duration formatting, size parsing.
+  NetworkConfig.swift         Proxy (system/none/manual HTTP or SOCKS5, bypass list), site logins, user agent;
+                              Keychain secrets (service "Haul"). Ported from Windows.
+  LinkLogins.swift            Passwords typed into links: link stored without password, password in the Keychain.
+  FTP.swift                   FTP client (Network.framework): passive, SIZE/MDTM/REST, several connections, resume,
+                              tunnelled through the proxy. No FTPS.
+  QueueSlots.swift            Which waiting downloads may start (named queues, per-queue limits). Pure logic.
+  Queue/                      Retry.swift (RetryPolicy), Scheduler.swift (QueueTimer), Sync.swift (keep up to date
+                              verdicts), WhenDone.swift (WhenDoneTracker, LossyArray), ZipPreview.swift (range reads).
+  Schedule/TimeOfDay.swift    Time of day + Weekday, saved "HH:mm:ss" like Windows.
+  Links/                      WebLink (URL normalising like .NET Uri), LinkEntry, LinkDetection (+ SkipRules), FileNames.
+  Lists/                      Batch.swift (file[001-100].zip patterns), LinkLists.swift (import/export: text/JSON/.ef2).
+  Grabber/                    SiteGrabber, HtmlLinks, Robots (robots.txt), PageFetcher, GrabberOptions, GrabberProjects.
 Sources/haul/main.swift       CLI: `haul URL`, `-c N`, `-o`, `-d DIR`, `-l LIMIT`, `-H header`, `-q`, `--info`,
-                              `--fixed`, `-f/--quality 1080|4k|best|audio|mp3`, `--list`, `--video`.
+                              `--fixed`, `-f/--quality 1080|4k|best|audio|mp3`, `--list`, `--video`, `--proxy URL`,
+                              `--no-proxy LIST`, `-A/--user-agent`; `ftp://` links too.
 Sources/HaulApp/              SwiftUI app.
-  HaulApp.swift               App scenes (main Window, Settings, extension-setup Window, MenuBarExtra), AppDelegate.
-  DownloadStore.swift         @MainActor queue/state machine, persistence, scheduling, HostMemory, FileMarks.
+  HaulApp.swift               App scenes (main Window, Settings, extension-setup Window, MenuBarExtra), Tasks and
+                              Downloads menus, AppDelegate.
+  DownloadStore.swift         @MainActor queue/state machine, persistence, scheduling, retries, quota, HostMemory, FileMarks.
   DownloadItem.swift          Persisted item model + FileCategory.
-  MainWindow.swift            Sidebar (All/Active/Completed/Unfinished/categories), list, toolbar, first-run hook.
+  Queues.swift                DownloadQueue, QueueSchedule, WhenDoneAction, QueueStore (pref `queues`).
+  KeepUpToDate.swift          SyncChecker: the "keep this file up to date" (synchronization) queue.
+  AppPanels.swift             File-exists choice, Download complete box, sounds, when-done countdown, antivirus check.
+  MainWindow.swift            Sidebar (All/Active/Completed/Unfinished, queues, kept up to date, categories), list, toolbar.
   DownloadRow.swift           Row with IDM-style per-connection SegmentBar.
-  AddDownloadSheet.swift      Add dialog: probes link, quality picker for video pages, playlists.
+  AddDownloadSheet.swift      Add dialog: probes link, quality picker for video pages, playlists, queue, keep up to date,
+                              file-exists choice, ZIP preview.
+  ZipPreviewView.swift        "Preview contents…" for ZIP links.
+  BatchView.swift             Tasks › Add Batch Download….
+  GrabberView.swift           Tasks › Site Grabber… and grabber projects.
+  PickLinksView.swift         Shared pick list (batch, import, grabber results, bridge /links).
+  LinkAdding.swift            Glue: adding many links, pick-list rows/filter, export, GrabberService (scheduled projects).
+  NetworkSettingsStore.swift, NetworkSettingsView.swift, SiteLoginsView.swift   Settings › Network.
   BrowserBridge.swift         Local HTTP server for the extension (see §6.3).
   ExtensionSetup.swift        Extension folder sync, browser detection, setup window, connection status.
   AppServices.swift           AppActions (browser/haul:// adds), ClipboardWatcher, ToolUpdater.
-  Settings.swift, SettingsView.swift   Prefs keys/defaults and the Settings window (General/Video/Browser/Schedule).
+  Settings.swift, SettingsView.swift   Prefs keys/defaults and the Settings window
+                              (General/Video/Browser/Network/Queues/Sync).
 BrowserExtension/             Manifest V3 extension (Chromium and Firefox, see §6.4). background.js, rules.js, catch.js,
                               content.js/css, popup; tools/package.mjs (Chromium zip + Firefox .xpi), FIREFOX.md.
-Resources/Info.plist          Bundle id app.haul.Haul, version 0.1.0, min macOS 13, URL scheme haul://.
+Resources/Info.plist          Bundle id app.haul.Haul, version 0.2.0, min macOS 13, URL scheme haul://.
 Resources/Read Me First.txt   End-user install guide, copied into the DMG.
 Resources/Licenses.txt        Third-party notice (template: build-app.sh fills in versions from vendor/licenses).
 Resources/Credits.html        Acknowledgements shown in Haul › About Haul.
@@ -80,8 +105,9 @@ scripts/build-app.sh          Builds dist/Haul.app. Flags: --universal, --bundle
 scripts/build-vendor.sh       Builds/fetches bundled helpers into vendor/bin, licences into vendor/licenses (see §8).
 scripts/make-dmg.sh           dist/Haul-<version>.dmg (app + Applications link + read-me + Licenses folder).
 scripts/make-icon.swift       Draws the app icon iconset.
-Tests/HaulCoreTests/          Swift Testing unit tests (ConnectionRamp). Run with Tests/run-tests.sh (see §9).
+Tests/HaulCoreTests/          Swift Testing unit tests (140 in 20 suites). Run with Tests/run-tests.sh (see §9).
 Tests/rangeserver.py          Local test HTTP server (throttling, drops, no-ranges, connection limits).
+Tests/ftpserver.py, proxyserver.py, netserver.py   Local FTP / proxy / network test servers (from windows/tests).
 Tests/extension/              Playwright end-to-end test of the extension against the running app.
 vendor/bin/  (git-ignored)    Built helpers; vendor/licenses/ their licence texts + BUILDINFO. dist/, .build/ also ignored.
 ```
@@ -157,6 +183,8 @@ How it beats single-connection downloaders, and matches aria2/IDM:
 ### 6.2 App (`HaulApp`)
 - SwiftUI, macOS 13+. Main window + Settings + menu bar extra (shows live total speed) + setup window.
 - Persistence: `~/Library/Application Support/Haul/downloads.json` (debounced). Active items become queued on load.
+  Decoded item by item (`LossyArray`): one unreadable entry doesn't lose the list; if any fail, the file is first
+  copied to `downloads.json.bad` (`.bad-2`, … if taken). Grabber projects: `…/Haul/Grabber projects/`.
 - Helpers: on launch `ToolUpdater.installBundledTools()` copies `Contents/Resources/bin/*` to
   `~/Library/Application Support/Haul/bin` (so yt-dlp can self-update there, daily, `--update-to stable`).
   `Tools.find` order: App Support bin → bundle Resources/bin (also found from `Contents/Helpers` for the CLI)
@@ -172,11 +200,32 @@ How it beats single-connection downloaders, and matches aria2/IDM:
   *Connections* and *Speed limit* pickers ("Default" = Settings), saved on the item as `connectionLimit` /
   `speedLimitKB` (nil = Settings, 0 = no limit), also applied to every video of a playlist. The queue (`pump`)
   doesn't start another file download from a server whose cap is used up; it starts when one from there ends.
+- **IDM parity (ported from Haul for Windows, after 0.1.1)**:
+  - **Named queues** (`Queues.swift`, sidebar + Downloads menu + Settings › Queues): main queue always exists; each has
+    files at a time (`QueueSlots`), retries (count + wait, `RetryPolicy`), a **schedule** (start, optional stop, every
+    day / weekdays / once) and **when done**: nothing / quit Haul / sleep / shut down (30 s countdown). `WhenDoneTracker`
+    runs it only once **nothing anywhere** is running or waiting; several queues done at once → strongest action once.
+    The old single schedule (whenDone/scheduleEnabled/scheduleTime) is read once to make the main queue.
+  - **Keep this file up to date** (sync queue, `SyncChecker`, Settings › Sync): re-checks ETag / Last-Modified / size
+    on an interval and re-downloads when changed; optional previous-version backup.
+  - **File exists** choice (ask/rename/overwrite/skip), **Download complete** box, sounds, **antivirus** command
+    (`[File]` = path), **download quota** (MB per minutes, then wait).
+  - **Network** (Settings › Network): proxy system/none/manual HTTP or SOCKS5 with bypass list, user agent, site
+    logins (Basic/Digest; user names in prefs, passwords in the Keychain, service "Haul"). Passwords typed into links
+    are moved to the Keychain (`LinkLogins`); the list keeps the link without password.
+  - **FTP** downloads (`FTP.swift`), several connections and resume.
+  - **Tasks menu**: Add Batch Download… (⌘⇧B), Import List… / Export List… (text, JSON, .ef2), Site Grabber… (⌘⇧G,
+    robots.txt respected by default) and Grabber Projects (saved, optionally scheduled). All use the shared pick list.
+  - Add dialog: queue, keep up to date, file-exists choice, **ZIP preview** (lists the archive via range requests).
 - Prefs keys (`Settings.swift`): downloadFolder (~/Downloads), maxSimultaneous 3, connections 8, speedLimitKB 0,
   totalSpeedLimitKB 0, adaptiveConnections true, maxConnectionsPerServer 0,
   watchClipboard true, browserIntegration true, askBeforeBrowserDownloads true, defaultQuality "1080",
-  sortIntoFolders false, whenDone "nothing", scheduleEnabled false, scheduleTime 7200, autoUpdateTools true,
-  notifyOnComplete true. Also: extensionSetupShown, extensionLastSeen, hostConnections, toolsLastUpdateCheck.
+  sortIntoFolders false, whenDone "nothing", scheduleEnabled false, scheduleTime 7200 (these three: legacy, migrated),
+  queues (JSON, no default), fileExistsAction "ask", showCompleteDialog true, soundOnComplete true, soundOnFail true,
+  antivirusEnabled false, antivirusProgram "", antivirusArguments "[File]", quotaEnabled false, quotaMB 500,
+  quotaMinutes 60, syncEnabled true, syncIntervalMinutes 1440, syncKeepBackup false, network (JSON NetworkConfig,
+  no passwords), linkLogins (JSON array), autoUpdateTools true, notifyOnComplete true. Also: extensionSetupShown,
+  extensionLastSeen, hostConnections, toolsLastUpdateCheck.
 - The CLI lives at `Contents/Helpers/haul`, NOT `Contents/MacOS/haul`: the file system is case-insensitive and
   it would overwrite the `Haul` app binary.
 
@@ -186,8 +235,14 @@ How it beats single-connection downloaders, and matches aria2/IDM:
 - Routes: `OPTIONS *` (CORS, incl. `Access-Control-Allow-Private-Network`), `GET|POST /ping`
   → `{"app":"Haul","version":"0.1.0"}` (also records `extensionLastSeen`), `POST /add` with JSON
   `{url, filename?, referrer?, cookies?, userAgent?, pageTitle?, direct?}`.
-- No `/links` route yet (Haul for Windows has it: "Download all links on this page"): the Mac bridge answers 404 and the
-  extension tells the user to use "links in the selection" instead. Requests over 1 MB are dropped.
+- `POST /links` ("Download all links on this page", same JSON as Haul for Windows):
+  `{links: [{url, text?} | "url"], pageUrl?, pageTitle?, referrer?, cookies?, userAgent?}` → `{"ok":true,"count":N}`;
+  400 when no usable http(s) link or a page field isn't a string. At most 5000 links, repeats dropped, texts cleaned and
+  cut to 300 characters (`BrowserBridge.parseLinks`). Opens the pick-links window (`TaskWindows.showPageLinks`); the
+  page's cookies go only to links on the page's own scheme+host (`PageLinks.sameOriginCookies`).
+- Requests over 2 MB (Content-Length) get **413** (the extension then says to select part of the page), the same cap
+  Haul for Windows has for /links. Tested with curl against a harness (BrowserBridge.swift + stubs, then a 1 MB cap):
+  extension Origin 200, other/no Origin 403, bad JSON 400, oversize body 413, OPTIONS 204 with CORS headers.
 - `/add` → `AppActions.receivedFromBrowser`: if ask-before is off (or `direct`) and not a video page, it probes
   the URL (to get the server's file name) and starts at once; otherwise opens the Add dialog.
 
@@ -226,7 +281,7 @@ Changes since 0.1.0 are in `git log --oneline -- BrowserExtension`.
   subdomains, `*` wildcards), minimum size, skipped file types, private windows, bypass/force keys.
 - Context menus: link / media → "Download with Haul"; "Download all links in the selection" (confirm in the page, each
   sent to `/add` with `direct`); **"Download all links on this page"** (sends the page's links, images, videos and
-  sounds to `POST /links`, where Haul shows a list to pick from — Windows only for now, see §6.3); "Download video on
+  sounds to `POST /links`, where Haul shows a list to pick from, see §6.3); "Download video on
   this page". `content.js`: "↓ Download" overlay button on `<video>` elements ≥240×135, toasts.
 - **Setup flow** (`ExtensionSetup.swift`): Haul keeps the extension at
   `~/Library/Application Support/Haul/Browser Extension` (fixed path; files refreshed from the bundle on every
@@ -282,7 +337,7 @@ says "LGPL version 2.1 or later"). The script also writes **`vendor/licenses/`**
 (COPYING.LGPLv2.1), `LICENSE-lame.txt` (COPYING), `LICENSE-quickjs.txt` (LICENSE), all taken from the source tarballs;
 `BUILDINFO.txt` (exact versions read from the tarballs, source sha256, configure flags, compiler, sha256 of the
 binaries); `VERSIONS` (the same for `build-app.sh`); and a copy of `build-vendor.sh` itself as the build recipe
-(the repo is private). `build-app.sh` fills the versions into `Resources/Licenses.txt` (same approach and wording as
+`build-app.sh` fills the versions into `Resources/Licenses.txt` (same approach and wording as
 `windows/installer/LICENSES.txt`). The app ships them in `Contents/Resources/Licenses`, the DMG as a "Licenses" folder,
 and About Haul mentions them (`Resources/Credits.html`). If you change versions or flags, rebuild or run
 `build-vendor.sh SOURCE_DIR licenses` so the notice stays true.
@@ -324,7 +379,14 @@ Test video: Big Buck Bunny 60fps 4K (`aqz-KE-bpKQ`, public, Blender Foundation).
 | App end to end (test build, local server, measured from `.haul-state`) | Settings and Add dialog render; per-download 1 MB/s → 1.00 MB/s; changed live to 5 MB/s → 5 MB/s within 2 s; None → ~7 MB/s; total 2 MB/s over 3 downloads → 1.91 MB/s, split evenly; adaptive off + cap 4 → server saw exactly 4 connections for 3 downloads (16 MB/s), refilled when one ended; Add dialog 2 conns + 500 KB/s → 0.52 MB/s, saved on the item; DASH video page at 1 MB/s → ~1 MB/s, merged h264 720p + aac. All files byte-identical |
 | Total limit / per-server cap (after 0.1.0, scratch harness on HaulCore) | 3 downloads share 3 MB/s ≈3.3 MB/s; raised live to 9 MB/s → 9.8 MB/s at once. Cap 3 + adaptive up to 16: never >3 open. Cap 4 + fixed 8, two downloads: 4+1 (first connection is guaranteed), second grows to 4 when first ends; slots all released |
 
-**Unit tests**: `Tests/HaulCoreTests` (Swift Testing, 8 tests of `ConnectionRamp` with simulated time). On a Mac with
+**Mac parity UI smoke test (2026-12-16, test copy of the app):** old downloads list loads; queues sidebar,
+Tasks/Downloads menus; batch download of 12 links; site grabber found 15 files on a local site with robots.txt;
+Settings › Network and Queues; Add dialog with queue, keep up to date and ZIP preview — all worked. The queue editor
+resize fix was not seen on screen (unverified).
+
+**Unit tests**: `Tests/HaulCoreTests` (Swift Testing, 140 tests in 20 suites: ConnectionRamp, queues/slots, scheduler,
+when done, retry, sync, network/proxy, link logins, FTP, batch, link lists, link detection, HTML links, grabber +
+projects, ZIP preview). On a Mac with
 only the Command Line Tools run **`Tests/run-tests.sh`** (plain `swift test` doesn't find Testing.framework there; the
 "built for newer version 14.0" linker warning is expected); with full Xcode plain `swift test` works. Tests for
 Prober/QualityPicker/segment splitting would still be worthwhile.
@@ -360,6 +422,7 @@ and confused the ramp's measurements).
 - The Settings/Add pickers can't be operated by background computer-use tools (menus); it needs full-screen control.
 
 ## 11. What's next (prioritized)
+0. **Next**: friend testing of 0.2.0, and Firefox add-on signing (item 5).
 1. **Real-world checks**: run the DMG on an Intel Mac and on macOS 13/14/15; test Gatekeeper "Open Anyway" flow
    from a downloaded DMG on a clean Mac. Before the next DMG, run `scripts/build-vendor.sh SOURCE_DIR licenses`
    once (vendor/licenses doesn't exist yet on the owner's Mac; build-app.sh --bundle-tools stops without it).
@@ -377,11 +440,11 @@ and confused the ramp's measurements).
 4. **Safari extension** (needs full Xcode: Safari Web Extension target in an app container).
 5. **Firefox**: the extension and the setup window support it (§6.4); left to do is **signing** the add-on on
    addons.mozilla.org (unlisted, owner's account, see FIREFOX.md) and putting the signed .xpi in dist/firefox-signed/.
-   Also: the Mac bridge has no `/links` yet (Windows does).
+
 6. Chrome Web Store (unlisted) to allow IDM-style one-click install via External Extensions JSON — optional;
    owner currently prefers Load unpacked.
-7. Smaller: site grabber, FTP (URLSession has no FTP), localization, unit tests, first-download ramp cost
-   (start at 2–4 connections for hosts known to be friendly?).
+7. Smaller: localization, first-download ramp cost (start at 2–4 connections for hosts known to be friendly?).
+   Done since 0.1.1: Mac bridge `/links`, site grabber, FTP (and the rest of the Windows parity, §6.2).
 
 ## 12. Working with the owner
 - Explain in plain language; the owner wants results and short, clear instructions (full copy-paste commands

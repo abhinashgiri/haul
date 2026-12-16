@@ -8,6 +8,8 @@ struct DownloadRow: View {
     /// Show which queue it's in (not needed when the list shows one queue).
     var showQueue = true
     @EnvironmentObject var store: DownloadStore
+    /// For "Checking for a new version…" while a sync check runs.
+    @ObservedObject private var sync = SyncChecker.shared
 
     var body: some View {
         HStack(spacing: 12) {
@@ -131,7 +133,7 @@ struct DownloadRow: View {
             } ?? ""
             var parts = [size, host, when]
             if item.keepsInSync {
-                parts.append(SyncChecker.shared.busy.contains(item.id) ? "Checking for a new version…" : item.sync?.lastResult ?? "Kept up to date")
+                parts.append(sync.busy.contains(item.id) ? "Checking for a new version…" : item.sync?.lastResult ?? "Kept up to date")
             }
             return parts.filter { !$0.isEmpty }.joined(separator: " · ")
         case .downloading:

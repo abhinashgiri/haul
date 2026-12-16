@@ -40,8 +40,8 @@ final class DownloadStore: ObservableObject {
     /// Each running download's own limit (shared by a video's video and audio streams).
     private var itemLimiters: [UUID: SpeedLimiter] = [:]
     private var defaultsObserver: NSObjectProtocol?
-    /// Queues that finished something since they were last idle: their "when done" runs when they run empty.
-    private var queueCompleted = Set<String>()
+    /// Which queues' "when done" runs, and when (only once nothing anywhere is running or waiting).
+    private var whenDone = WhenDoneTracker()
     // Download quota: bytes counted in the current window, and what each running download had reported.
     private var quotaWindowStart: Date?
     private var quotaBytes: Int64 = 0
@@ -72,8 +72,10 @@ final class DownloadStore: ObservableObject {
     // MARK: - Adding
 
     /// Adds a file download. When a file with that name already exists in the folder, `ifExists` (or Settings ›
-    /// "When a file already exists", which may ask) decides: a free name "file (2).ext", replace it once the new one
-    /// is complete, or skip. Returns the new item's id, or nil when skipped.
+    /// "When a file already exists"; "Ask" saves under a new name, nothing asks here) decides: a free name
+    /// "file (2).ext", replace it once the new one is complete, or skip. A password in `url` goes to the Keychain once
+    /// the download is really added (`NetworkSettings.storableLink`), never into the list. Returns the new item's id,
+    /// or nil when skipped (or when the Keychain refused the password; an alert says so).
     @discardableResult
     func addFile(url: URL, name: String, folder: URL, headers: [String: String] = [:], start: Bool = true,
                  connections: Int? = nil, speedLimitKB: Int? = nil, queueID: String? = nil,
@@ -83,7 +85,7 @@ final class DownloadStore: ObservableObject {
         let dir = effectiveFolder(folder, forName: name)
         let onDisk = FileManager.default.fileExists(atPath: dir.appendingPathComponent(name).path)
         if onDisk, !nameTakenInList(name, folder: folder) {
-            switch ifExists ?? FileExistsPrompt.choice(for: name, in: dir) {
+            switch ifExists ?? FileExistsChoice.fromSettings {
             case .skip: return nil
             case .overwrite: replace = .overwrite
             case .rename: fileName = uniqueName(name, in: folder)
@@ -91,7 +93,13 @@ final class DownloadStore: ObservableObject {
         } else {
             fileName = uniqueName(name, in: folder)
         }
-        var item = DownloadItem(kind: .file, url: url, title: fileName, folder: folder,
+        // Only now (added for sure, and nothing in between can prune it): the password to the Keychain.
+        let stored: URL
+        do { stored = try NetworkSettings.shared.storableLink(url) } catch {
+            NetworkSettings.reportKeychainFailure()
+            return nil
+        }
+        var item = DownloadItem(kind: .file, url: stored, title: fileName, folder: folder,
                                 fileName: fileName, status: start ? .queued : .scheduled, headers: headers)
         item.connectionLimit = connections
         item.speedLimitKB = speedLimitKB
@@ -281,9 +289,13 @@ final class DownloadStore: ObservableObject {
         changed()
     }
 
-    /// "Start queue": its waiting, paused and failed downloads become queued (like IDM).
-    func startQueue(_ queueID: String) {
-        for i in items.indices where items[i].queueKey == queueID && [.scheduled, .paused, .failed].contains(items[i].status) {
+    /// "Start queue" by hand: its waiting, paused and failed downloads become queued (like IDM). By its schedule
+    /// (`scheduled`): only those waiting for the queue (Scheduled) and failed ones waiting to be tried again; what the
+    /// user paused, or what failed for good, stays as it is.
+    func startQueue(_ queueID: String, scheduled: Bool = false) {
+        for i in items.indices where items[i].queueKey == queueID
+            && (scheduled ? items[i].status == .scheduled || items[i].waitingToRetry
+                          : [.scheduled, .paused, .failed].contains(items[i].status)) {
             items[i].status = .queued
             items[i].error = nil
             resetRetries(i)
@@ -303,7 +315,7 @@ final class DownloadStore: ObservableObject {
             }
             if items[i].retryAt != nil { items[i].retryAt = nil }
         }
-        queueCompleted.remove(queueID)
+        whenDone.forget(queue: queueID)
         changed()
         pump()
     }
@@ -313,7 +325,7 @@ final class DownloadStore: ObservableObject {
         guard queueID != DownloadQueue.mainID else { return }
         for i in items.indices where items[i].queueID == queueID { items[i].queueID = nil }
         queues.remove(queueID)
-        queueCompleted.remove(queueID)
+        whenDone.forget(queue: queueID)
         changed()
         pump()
     }
@@ -408,19 +420,27 @@ final class DownloadStore: ObservableObject {
                 perServerCap: ConnectionGate.shared.maxPerHost,
                 connectionsInUse: { ConnectionGate.shared.inUse(host: $0) })
             picked.forEach(start)
+            // Something started: a sleep / shut-down countdown no longer applies.
+            if !picked.isEmpty { SystemActions.cancelCountdown() }
         }
         updateSleepPrevention()
         checkQueuesDone(afterCompletion)
     }
 
-    /// A queue that finished something and now has nothing running, waiting or about to be retried is done: run its
-    /// "when done". A queue that went idle because the user paused or stopped its downloads only forgets.
+    /// A queue that finished something and now has nothing running, waiting or about to be retried is done; its
+    /// "when done" runs once nothing anywhere (other queues, manual downloads) is running, queued or waiting to retry.
+    /// A queue that went idle because the user paused or stopped its downloads only forgets. Sync updates don't count
+    /// (`WhenDoneTracker`). Several queues done at once: the strongest action (shut down > sleep > quit) runs once.
     private func checkQueuesDone(_ afterCompletion: Bool) {
-        for queueID in queueCompleted where !isQueueRunning(queueID) {
-            queueCompleted.remove(queueID)
-            guard afterCompletion, let q = queues.queue(queueID), q.whenDone != .nothing else { continue }
-            SystemActions.whenDone(q.whenDone, queueName: q.name)
+        let activity = items.map {
+            WhenDoneActivity(queueID: $0.queueKey, running: jobs[$0.id] != nil,
+                             waiting: $0.status == .queued || $0.waitingToRetry, isSyncUpdate: $0.replace == .syncUpdate)
         }
+        let due = whenDone.check(activity, afterCompletion: afterCompletion)
+        let acting = due.compactMap { queues.queue($0) }.filter { $0.whenDone != .nothing }
+        let rank: [WhenDoneAction: Int] = [.nothing: 0, .quit: 1, .sleep: 2, .shutdown: 3]
+        guard let strongest = acting.max(by: { rank[$0.whenDone, default: 0] < rank[$1.whenDone, default: 0] }) else { return }
+        SystemActions.whenDone(strongest.whenDone, queueNames: acting.map(\.name))
     }
 
     /// Stops a download's engine (keeps its partial data). The caller sets the status it should end in.
@@ -574,15 +594,24 @@ final class DownloadStore: ObservableObject {
         case .file:
             guard let destination = engineDestination(of: item), let target = targetURL(of: item) else { return }
             let replace = item.replace
+            let keepBackup = replace == .syncUpdate && (item.sync?.keepBackup ?? Prefs.d.bool(forKey: Prefs.syncKeepBackup))
             if replace != nil {
-                // A finished update file from an earlier attempt whose replace failed may be stale: start fresh.
                 let fm = FileManager.default
                 if fm.fileExists(atPath: destination.path), !fm.fileExists(atPath: destination.appendingPathExtension("haul").path) {
-                    try? fm.removeItem(at: destination)
+                    // The new version was downloaded completely but couldn't be put in place ("ready as
+                    // X.haul-update"): try only the replace again instead of downloading it once more. Partial files
+                    // and stale updates are deleted elsewhere (redownload, a sync update failing for good).
+                    do {
+                        let saved = try FileReplacer.replace(target, with: destination, keepBackup: keepBackup)
+                        finished(id, at: saved, remote: nil, pumpLater: true)
+                    } catch {
+                        items[index].status = .downloading   // so `stopped` treats it as a failure, not a pause
+                        stopped(id, error: error, pumpLater: true)
+                    }
+                    return
                 }
                 if replace == .syncUpdate { items[index].phaseNote = "Downloading the new version…" }
             }
-            let keepBackup = replace == .syncUpdate && (item.sync?.keepBackup ?? Prefs.d.bool(forKey: Prefs.syncKeepBackup))
             var options = SegmentedDownload.Options()
             options.connections = connections
             options.adaptive = adaptive
@@ -701,7 +730,8 @@ final class DownloadStore: ObservableObject {
         totalSpeed = items.filter { $0.status == .downloading }.reduce(0) { $0 + $1.speed }
     }
 
-    private func finished(_ id: UUID, at saved: URL, remote: RemoteInfo?) {
+    /// `pumpLater`: called from `start` (inside `pump`), so the queue is pumped on the next turn instead.
+    private func finished(_ id: UUID, at saved: URL, remote: RemoteInfo?, pumpLater: Bool = false) {
         jobs[id] = nil
         tasks[id] = nil
         itemLimiters[id] = nil
@@ -737,7 +767,7 @@ final class DownloadStore: ObservableObject {
                 notify(title: "File updated", body: saved.lastPathComponent)
             } else {
                 // Sync updates (often at night) don't count towards a queue's "when done".
-                queueCompleted.insert(items[i].queueKey)
+                whenDone.completed(queue: items[i].queueKey)
                 afterCompletion = true
                 Feedback.completed(items[i])
                 if !Prefs.d.bool(forKey: Prefs.showCompleteDialog) {
@@ -748,7 +778,12 @@ final class DownloadStore: ObservableObject {
         }
         updateTotalSpeed()
         changed()
-        pump(afterCompletion: afterCompletion)
+        pumpAfter(afterCompletion, later: pumpLater)
+    }
+
+    private func pumpAfter(_ afterCompletion: Bool, later: Bool) {
+        guard later else { return pump(afterCompletion: afterCompletion) }
+        Task { @MainActor in DownloadStore.shared.pump(afterCompletion: afterCompletion) }
     }
 
     /// The antivirus check's verdict on a finished file (nil = fine).
@@ -758,7 +793,7 @@ final class DownloadStore: ObservableObject {
         changed()
     }
 
-    private func stopped(_ id: UUID, error: Error) {
+    private func stopped(_ id: UUID, error: Error, pumpLater: Bool = false) {
         jobs[id] = nil
         tasks[id] = nil
         itemLimiters[id] = nil
@@ -785,25 +820,48 @@ final class DownloadStore: ObservableObject {
                     items[i].retryAt = Date().addingTimeInterval(TimeInterval(max(1, queue.retryDelaySeconds)))
                 } else {
                     items[i].retryAt = nil
-                    if items[i].replace == .syncUpdate, var sync = items[i].sync {
-                        sync.lastResult = "New version found, but downloading it failed: \(error.localizedDescription)"
-                        sync.lastCheckFailed = true
-                        items[i].sync = sync
+                    if items[i].replace == .syncUpdate {
+                        // The old file stays as it was: drop the new version's files and go back to "completed", so
+                        // the next check tries again (the item would otherwise stay failed and never be checked).
+                        restoreAfterFailedSyncUpdate(i, error: error)
+                        Feedback.failed()
+                        notify(title: "Update failed", body: "\(items[i].displayName): \(error.localizedDescription)")
                     } else {
-                        queueCompleted.insert(items[i].queueKey)   // a queue that ends with failures is still done
+                        whenDone.completed(queue: items[i].queueKey)   // a queue that ends with failures is still done
                         failedForGood = true
+                        Feedback.failed()
+                        notify(title: "Download failed", body: "\(items[i].displayName): \(error.localizedDescription)")
                     }
-                    Feedback.failed()
-                    notify(title: "Download failed", body: "\(items[i].displayName): \(error.localizedDescription)")
                 }
             }
         }
         updateTotalSpeed()
         changed()
-        pump(afterCompletion: failedForGood)
+        pumpAfter(failedForGood, later: pumpLater)
     }
 
-    private func notify(title: String, body: String) {
+    /// A sync update that failed for good: its partial (or finished but unplaced) new version is deleted and the item
+    /// is the completed download it was, with the failure noted in its sync line.
+    private func restoreAfterFailedSyncUpdate(_ i: Int, error: Error) {
+        deletePartialFiles(of: items[i])   // the update file and its .haul/.haul-state, never the old file
+        items[i].replace = nil
+        items[i].status = .completed
+        items[i].error = nil
+        items[i].segments = []
+        resetRetries(i)
+        if let saved = items[i].savedPath, let size = try? FileManager.default.attributesOfItem(atPath: saved.path)[.size] as? Int64 {
+            items[i].total = size
+            items[i].received = size
+        }
+        if var sync = items[i].sync {
+            sync.lastResult = "New version found, but updating the file failed: \(error.localizedDescription)"
+            sync.lastCheckFailed = true
+            items[i].sync = sync
+        }
+    }
+
+    /// A notification (when Settings › notify on complete is on). Also used by grabber projects.
+    func notify(title: String, body: String) {
         guard Prefs.d.bool(forKey: Prefs.notifyOnComplete), Bundle.main.bundleIdentifier != nil else { return }
         let content = UNMutableNotificationContent()
         content.title = title
@@ -834,8 +892,15 @@ final class DownloadStore: ObservableObject {
     private func load() {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        guard let data = try? Data(contentsOf: storeURL),
-              var loaded = try? decoder.decode([DownloadItem].self, from: data) else { return }
+        guard FileManager.default.fileExists(atPath: storeURL.path) else { return }
+        // Item by item: one unreadable entry (a newer Haul's, a damaged file) doesn't lose the whole list. Whatever
+        // couldn't be read is kept in downloads.json.bad before anything is saved over it.
+        guard let data = try? Data(contentsOf: storeURL), let decoded = LossyArray.decode(DownloadItem.self, from: data, decoder: decoder) else {
+            keepUnreadableList()
+            return
+        }
+        if decoded.failed > 0 { keepUnreadableList() }
+        var loaded = decoded.items
         for i in loaded.indices where loaded[i].status.isActive {
             loaded[i].status = .queued   // was running when the app quit: carry on
         }
@@ -846,6 +911,35 @@ final class DownloadStore: ObservableObject {
             if loaded[i].waitingToRetry, let at = loaded[i].retryAt, at < Date() { loaded[i].retryAt = Date().addingTimeInterval(5) }
         }
         items = loaded
+        // Links an older Haul saved with user:password in them: move the passwords to the Keychain.
+        if loaded.contains(where: { $0.url.password(percentEncoded: false) != nil }) {
+            Task { @MainActor [weak self] in self?.moveLinkPasswordsToKeychain() }
+        }
+    }
+
+    /// Copies downloads.json to downloads.json.bad (or .bad-2, .bad-3… when that exists) before it's saved over.
+    private func keepUnreadableList() {
+        let fm = FileManager.default
+        var copy = storeURL.appendingPathExtension("bad")
+        var n = 2
+        while fm.fileExists(atPath: copy.path) {
+            copy = storeURL.deletingLastPathComponent().appendingPathComponent(storeURL.lastPathComponent + ".bad-\(n)")
+            n += 1
+        }
+        try? fm.copyItem(at: storeURL, to: copy)
+    }
+
+    private func moveLinkPasswordsToKeychain() {
+        var changed = false
+        var failed = false
+        for i in items.indices where items[i].url.password(percentEncoded: false) != nil && !items[i].status.isActive {
+            // If the Keychain refuses, the link keeps its password (it still downloads) and the user is told.
+            guard let stored = try? NetworkSettings.shared.storableLink(items[i].url) else { failed = true; continue }
+            items[i].url = stored
+            changed = true
+        }
+        if changed { saveNow() }
+        if failed { NetworkSettings.reportKeychainFailure() }
     }
 }
 

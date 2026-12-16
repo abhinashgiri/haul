@@ -8,6 +8,7 @@ struct SettingsView: View {
             GeneralSettings().tabItem { Label("General", systemImage: "gearshape") }
             VideoSettings().tabItem { Label("Video", systemImage: "film") }
             BrowserSettings().tabItem { Label("Browser", systemImage: "globe") }
+            NetworkSettingsView().tabItem { Label("Network", systemImage: "network") }
             QueuesSettings().tabItem { Label("Queues", systemImage: "list.bullet") }
             SyncSettingsView().tabItem { Label("Sync", systemImage: "arrow.triangle.2.circlepath") }
         }
@@ -50,7 +51,7 @@ struct GeneralSettings: View {
             Toggle("Offer to download links I copy", isOn: $watchClipboard)
             Toggle("Notify when downloads finish or fail", isOn: $notify)
             Picker("When a file already exists", selection: $fileExists) {
-                Text("Ask").tag("ask")
+                Text("Ask in the Add dialog (otherwise a new name)").tag("ask")
                 ForEach(FileExistsChoice.allCases) { Text($0.title).tag($0.rawValue) }
             }
 
@@ -250,7 +251,7 @@ struct QueuesSettings: View {
                         }
                     }
                 }
-                Button("New Queue") { editing = queues.add(name: "New queue") }
+                Button("New Queue") { editing = queues.newDraft() }   // added to the list only on Save
             } footer: {
                 Text("Each queue can start and stop at set times, download a set number of files at a time and do something when it's done. "
                      + "Right-click downloads in the list to move them to another queue.")
@@ -261,12 +262,16 @@ struct QueuesSettings: View {
         .sheet(item: $editing) { q in
             QueueEditor(queue: q) { editing = nil }
         }
+        .frame(minHeight: 430)   // room for the queue editor sheet (the Settings window is only as tall as its tab)
     }
 }
 
 /// A queue's settings: name, files at a time, retries, schedule, when done.
 struct QueueEditor: View {
     @State var queue: DownloadQueue
+    /// The sheet's height: the form scrolls inside it and Cancel/Save stay below it. Fits the main window's smallest
+    /// size (420) and the Settings window's Queues tab.
+    var height: CGFloat = 400
     let close: () -> Void
     @AppStorage(Prefs.maxSimultaneous) private var globalMax = 3
 
@@ -287,7 +292,7 @@ struct QueueEditor: View {
     }
 
     private func time(_ minutes: Binding<Int>) -> Binding<Date> {
-        Binding(get: { Calendar.current.startOfDay(for: Date()).addingTimeInterval(TimeInterval(minutes.wrappedValue * 60)) },
+        Binding(get: { QueueTimer.time(minutesAfterMidnight: minutes.wrappedValue, on: Date(), calendar: .current) ?? Date() },
                 set: {
                     let c = Calendar.current.dateComponents([.hour, .minute], from: $0)
                     minutes.wrappedValue = (c.hour ?? 0) * 60 + (c.minute ?? 0)
@@ -356,13 +361,15 @@ struct QueueEditor: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
-            .formStyle(.grouped)
+            .formStyle(.grouped)   // a grouped Form scrolls by itself
+            .frame(maxHeight: .infinity)
             Divider()
             HStack {
                 Spacer()
                 Button("Cancel") { close() }.keyboardShortcut(.cancelAction)
                 Button("Save") {
-                    QueueStore.shared.update(queue)
+                    let moves = QueueStore.shared.update(queue)
+                    if !moves.isEmpty { DownloadStore.shared.moveToQueue(moves, queueID: queue.id) }
                     DownloadStore.shared.queuesChanged()
                     close()
                 }
@@ -370,7 +377,7 @@ struct QueueEditor: View {
             }
             .padding(12)
         }
-        .frame(width: 480, height: 620)
+        .frame(width: 480, height: height)
     }
 }
 

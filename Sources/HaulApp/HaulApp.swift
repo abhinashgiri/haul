@@ -10,6 +10,7 @@ struct HaulApp: App {
 
     init() {
         Prefs.registerDefaults()
+        NetworkSettings.activate()   // proxy, logins, user agent for everything started from here on
     }
 
     var body: some Scene {
@@ -30,6 +31,9 @@ struct HaulApp: App {
             }
             CommandGroup(after: .appSettings) {
                 ExtensionSetupButton()
+            }
+            CommandMenu("Tasks") {
+                TasksCommands()
             }
             CommandMenu("Downloads") {
                 Button("Resume All") { store.resumeAll() }.keyboardShortcut("r", modifiers: [.command, .shift])
@@ -60,6 +64,34 @@ struct HaulApp: App {
     }
 }
 
+/// Tasks menu (as in Haul for Windows): batch downloads, link lists, the site grabber and its saved projects.
+struct TasksCommands: View {
+    @ObservedObject private var grabber = GrabberService.shared
+
+    var body: some View {
+        Button("Add Batch Download…") { TaskWindows.openBatch() }
+            .keyboardShortcut("b", modifiers: [.command, .shift])
+        Button("Import List…") { TaskWindows.importList() }
+        Button("Export List…") { TaskWindows.exportList() }
+        Divider()
+        Button("Site Grabber…") { TaskWindows.openGrabber() }
+            .keyboardShortcut("g", modifiers: [.command, .shift])
+        Menu("Grabber Projects") {
+            let projects = grabber.list
+            if projects.isEmpty {
+                Text("None yet — save one in the Site Grabber")
+            }
+            ForEach(projects) { p in
+                Button(p.schedule.kind == .off ? p.name : p.name + "  ⏰") { TaskWindows.openGrabber(project: p) }
+            }
+            Divider()
+            Button("Manage Grabber Projects…") { TaskWindows.openGrabberProjects() }
+            Button("New Project…") { TaskWindows.openGrabber() }
+        }
+        .id(grabber.revision)
+    }
+}
+
 /// Downloads menu › Start Queue / Stop Queue for each queue, and New Queue….
 struct QueueCommands: View {
     @EnvironmentObject var store: DownloadStore
@@ -73,8 +105,7 @@ struct QueueCommands: View {
             ForEach(queues.queues) { q in Button(q.name) { store.stopQueue(q.id) } }
         }
         Button("New Queue…") {
-            let q = queues.add(name: "New queue")
-            queues.editingQueueID = q.id
+            queues.beginNewQueue()
             AppActions.showMainWindow()
         }
     }
@@ -163,6 +194,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             _ = DownloadStore.shared
             QueueScheduler.shared.start()
             SyncChecker.shared.start()
+            GrabberService.shared.start()
             if Prefs.d.bool(forKey: Prefs.autoUpdateTools) { _ = await ToolUpdater.updateIfDue() }
         }
         if Bundle.main.bundleIdentifier != nil {

@@ -32,6 +32,9 @@ struct AddDownloadSheet: View {
     @AppStorage(Prefs.connections) private var defaultConnections = 8
     @AppStorage(Prefs.adaptiveConnections) private var adaptive = true
     @AppStorage(Prefs.speedLimitKB) private var defaultLimitKB = 0
+    @AppStorage(Prefs.fileExistsAction) private var fileExistsSetting = "ask"
+    @AppStorage(Prefs.sortIntoFolders) private var sortIntoFolders = false
+    @ObservedObject private var queues = QueueStore.shared
 
     private enum Phase {
         case idle, checking
@@ -52,13 +55,20 @@ struct AddDownloadSheet: View {
     @State private var connectionChoice = 0
     /// This download only, KB/s. -1 = as in Settings, 0 = no limit.
     @State private var limitChoice = -1
+    /// The queue the download joins ("Download Later" waits there until the queue starts).
+    @State private var queueID = DownloadQueue.mainID
+    /// Files only: check for new versions later ("Keep this file up to date").
+    @State private var keepInSync = false
+    /// When a file with this name is already in the folder. nil = as in Settings (which may ask).
+    @State private var ifExists: FileExistsChoice?
+    @State private var showingZipPreview = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text(pending.fromBrowser ? "Download from Browser" : "Add Download").font(.title2.weight(.semibold))
 
             HStack {
-                TextField("Paste a link to a file or video page", text: $link)
+                TextField("Paste a link to a file (http, https, ftp) or video page", text: $link)
                     .textFieldStyle(.roundedBorder)
                     .onSubmit(check)
                 Button("Check", action: check).disabled(URL(string: link.trimmed)?.scheme == nil)
@@ -76,14 +86,19 @@ struct AddDownloadSheet: View {
                     Label(folder.lastPathComponent, systemImage: "folder").lineLimit(1)
                 }
                 Spacer()
+                Picker("Queue", selection: $queueID) {
+                    ForEach(queues.queues) { Text($0.name).tag($0.id) }
+                }
+                .fixedSize()
+                .help("The queue this download belongs to. “Download Later” waits there until the queue starts.")
             }
 
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
                 Button("Download Later") { add(start: false) }.disabled(!ready)
-                    .help("Add it as scheduled; start it from the list or at the scheduled time")
-                Button("Download") { add(start: true) }.keyboardShortcut(.defaultAction).disabled(!ready)
+                    .help("Add it to “\(queues.name(of: queueID))” without starting it; it starts with the queue (or from the list)")
+                Button("Download Now") { add(start: true) }.keyboardShortcut(.defaultAction).disabled(!ready)
             }
         }
         .padding(20)
@@ -95,6 +110,11 @@ struct AddDownloadSheet: View {
             if !link.isEmpty { check() }
         }
         .onDisappear { checkTask?.cancel() }
+        .sheet(isPresented: $showingZipPreview) {
+            if let url = URL(string: link.trimmed) {
+                ZipPreviewView(url: url, headers: pending.headers, fileName: fileName.trimmed)
+            }
+        }
     }
 
     @ViewBuilder private var content: some View {
@@ -128,8 +148,52 @@ struct AddDownloadSheet: View {
                 }
                 .font(.caption).foregroundStyle(.secondary)
                 Text(info.finalURL.host ?? "").font(.caption).foregroundStyle(.tertiary)
+                HStack(spacing: 12) {
+                    Toggle("Keep this file up to date", isOn: $keepInSync)
+                        .help("Haul checks now and then whether the file changed on the server and downloads the new version (Settings › Sync)")
+                    if canPreviewZip {
+                        Button("Preview contents…") { showingZipPreview = true }
+                            .help("List the files in this ZIP archive without downloading it")
+                    }
+                }
+                .font(.callout)
+                if fileExists { fileExistsRow }
             }
         }
+    }
+
+    /// Shown when a file with this name is already in the folder. When Settings says "Ask", this is the question
+    /// (starting at "new name"), so nothing asks again after Download.
+    @ViewBuilder private var fileExistsRow: some View {
+        if let setting = FileExistsChoice(rawValue: fileExistsSetting) {
+            Picker("“\(savedName)” already exists:", selection: $ifExists) {
+                Text("As in Settings (\(setting.title.lowercased()))").tag(FileExistsChoice?.none)
+                Divider()
+                ForEach(FileExistsChoice.allCases) { Text($0.title).tag(Optional($0)) }
+            }
+            .font(.callout)
+        } else {
+            Picker("“\(savedName)” already exists:", selection: Binding(get: { ifExists ?? .rename }, set: { ifExists = $0 })) {
+                ForEach(FileExistsChoice.allCases) { Text($0.title).tag($0) }
+            }
+            .font(.callout)
+        }
+    }
+
+    private var savedName: String { Prober.sanitizeFilename(fileName.trimmed) }
+
+    /// A file with the chosen name is already where this download would be saved.
+    private var fileExists: Bool {
+        let name = savedName
+        guard !name.isEmpty else { return false }
+        let dir = sortIntoFolders ? folder.appendingPathComponent(FileCategory.forFile(named: name).title, isDirectory: true) : folder
+        return FileManager.default.fileExists(atPath: dir.appendingPathComponent(name).path)
+    }
+
+    /// ZIP archives over http(s) can be listed before downloading.
+    private var canPreviewZip: Bool {
+        guard let url = URL(string: link.trimmed), LinkDetection.isHTTP(url) else { return false }
+        return savedName.lowercased().hasSuffix(".zip")
     }
 
     private func mediaDetails(_ info: MediaInfo, _ options: [QualityOption]) -> some View {
@@ -228,15 +292,20 @@ struct AddDownloadSheet: View {
     // MARK: - Actions
 
     private func check() {
-        guard let url = URL(string: link.trimmed), ["http", "https"].contains(url.scheme?.lowercased() ?? "") else {
-            phase = .failed("That does not look like a web link.")
+        guard let url = URL(string: link.trimmed), LinkDetection.isSupported(url) else {
+            phase = .failed(LinkDetection.unsupportedMessage)
             return
         }
         checkTask?.cancel()
         phase = .checking
         checkTask = Task { @MainActor in
             do {
-                if VideoSites.isPlaylist(url) {
+                if LinkDetection.isFTP(url) {
+                    // FTP links are always files.
+                    let info = try await Prober.probe(url: url)
+                    if fileName.isEmpty { fileName = info.suggestedFilename }
+                    phase = .file(info)
+                } else if VideoSites.isPlaylist(url) {
                     let list = try await MediaDownload.fetchPlaylist(url: url)
                     phase = .playlist(list.title, list.entries)
                 } else if VideoSites.isVideoPage(url) {
@@ -252,7 +321,7 @@ struct AddDownloadSheet: View {
                 }
             } catch is CancellationError {
             } catch {
-                phase = .failed(error.localizedDescription)
+                phase = .failed(LinkCredentials.redact(error.localizedDescription, password: url.password(percentEncoded: false)))
             }
         }
     }
@@ -270,20 +339,28 @@ struct AddDownloadSheet: View {
         guard let url = URL(string: link.trimmed) else { return }
         let connections = connectionChoice > 0 ? connectionChoice : nil
         let limitKB = limitChoice >= 0 ? limitChoice : nil
+        let queue = queueID == DownloadQueue.mainID ? nil : queueID
         switch phase {
         case .file:
-            store.addFile(url: url, name: Prober.sanitizeFilename(fileName), folder: folder, headers: pending.headers,
-                          start: start, connections: connections, speedLimitKB: limitKB)
+            // A password in the link goes to the Keychain (in addFile, once it's added), never into the list.
+            store.addFile(url: url, name: savedName, folder: folder, headers: pending.headers,
+                          start: start, connections: connections, speedLimitKB: limitKB, queueID: queue,
+                          keepInSync: keepInSync,
+                          ifExists: fileExists ? (ifExists ?? (FileExistsChoice.settingAsks ? .rename : nil)) : nil)
+            NetworkSettings.shared.forgetUnusedLinks()   // in case the add was skipped
         case .media(let info, let options):
             let option = options.first { $0.id == qualityID }
-            store.addMedia(url: URL(string: info.webpage_url ?? "") ?? url, title: info.displayTitle, option: option,
+            let page = URL(string: info.webpage_url ?? "") ?? url
+            store.addMedia(url: LinkCredentials.strip(page).url, title: info.displayTitle, option: option,
                            qualityID: qualityID, folder: folder, thumbnail: info.thumbnail.flatMap(URL.init(string:)),
-                           headers: pending.headers, start: start, connections: connections, speedLimitKB: limitKB)
+                           headers: pending.headers, start: start, connections: connections, speedLimitKB: limitKB,
+                           queueID: queue)
         case .playlist(_, let entries):
             for entry in entries {
                 guard let videoURL = URL(string: entry.url) else { continue }
-                store.addMedia(url: videoURL, title: entry.title, option: nil, qualityID: playlistQuality,
-                               folder: folder, thumbnail: nil, start: start, connections: connections, speedLimitKB: limitKB)
+                store.addMedia(url: LinkCredentials.strip(videoURL).url, title: entry.title, option: nil, qualityID: playlistQuality,
+                               folder: folder, thumbnail: nil, start: start, connections: connections, speedLimitKB: limitKB,
+                               queueID: queue)
             }
         default: return
         }

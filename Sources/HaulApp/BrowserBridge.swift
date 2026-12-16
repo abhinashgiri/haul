@@ -25,6 +25,86 @@ final class BrowserBridge: @unchecked Sendable {
         var direct: Bool?          // true: start without showing the dialog
     }
 
+    /// Most bytes one request may have (headers and body); larger requests get 413.
+    static let maxRequestBytes = 2 * 1024 * 1024   // like Haul for Windows: "all links on this page" can be big
+    /// Most links one /links request may carry; more are dropped (the extension sends no more than this).
+    static let maxLinks = 5000
+    static let maxLinkText = 300
+
+    /// One link from a page: its http(s) address and the link's text (or alt/title), if any.
+    struct PageLink: Equatable {
+        var url: String
+        var text: String?
+    }
+
+    /// "Download all links on this page" (`POST /links`, same JSON as Haul for Windows):
+    /// `{links: [{url, text?} | "url", …], pageUrl?, pageTitle?, referrer?, cookies?, userAgent?}`. Links are http(s)
+    /// only, without repeats, at most `maxLinks`. Cookies/userAgent/referrer are the page's, for the links picked.
+    struct LinksRequest: Equatable {
+        var links: [PageLink]
+        var pageURL: String?
+        var pageTitle: String?
+        var referrer: String?
+        var cookies: String?
+        var userAgent: String?
+    }
+
+    /// Reads the /links JSON (port of the Windows `ParseLinks`). Nil when it isn't an object with a "links" array
+    /// holding at least one usable link, or when a page field isn't a string. Entries that aren't http(s) links are
+    /// skipped; repeats are dropped (first text wins); texts are trimmed, whitespace collapsed, cut to 300 characters.
+    static func parseLinks(_ body: Data) -> LinksRequest? {
+        guard let root = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+              let array = root["links"] as? [Any] else { return nil }
+        // Missing, null or "" → nil; any other non-string → a bad request.
+        func text(_ name: String) throws -> String? {
+            guard let v = root[name], !(v is NSNull) else { return nil }
+            guard let s = v as? String else { throw CocoaError(.coderInvalidValue) }
+            return s.isEmpty ? nil : s
+        }
+        var seen = Set<String>()
+        var links: [PageLink] = []
+        for entry in array {
+            if links.count >= maxLinks { break }
+            var url: String?
+            var label: String?
+            if let s = entry as? String { url = s }
+            else if let o = entry as? [String: Any] {
+                url = o["url"] as? String
+                label = cleanText(o["text"] as? String)
+            } else { continue }
+            guard let u = url, isWebURL(u), seen.insert(u).inserted else { continue }
+            links.append(PageLink(url: u, text: label))
+        }
+        guard !links.isEmpty else { return nil }
+        do {
+            let page = try text("pageUrl")
+            return LinksRequest(links: links, pageURL: page.flatMap { isWebURL($0) ? $0 : nil }, pageTitle: try text("pageTitle"),
+                                referrer: try text("referrer"), cookies: try text("cookies"), userAgent: try text("userAgent"))
+        } catch {
+            return nil
+        }
+    }
+
+    static func isWebURL(_ text: String) -> Bool {
+        guard let u = URL(string: text), let scheme = u.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              let host = u.host, !host.isEmpty else { return false }
+        return true
+    }
+
+    static func cleanText(_ text: String?) -> String? {
+        guard let text else { return nil }
+        var out = ""
+        var space = false
+        for ch in text.trimmingCharacters(in: .whitespacesAndNewlines) {
+            if ch.isWhitespace || ch.unicodeScalars.allSatisfy({ CharacterSet.controlCharacters.contains($0) }) { space = true; continue }
+            if space && !out.isEmpty { out.append(" ") }
+            space = false
+            out.append(ch)
+            if out.count >= maxLinkText { break }
+        }
+        return out.isEmpty ? nil : out
+    }
+
     func start() {
         guard listener == nil else { return }
         do {
@@ -62,9 +142,16 @@ final class BrowserBridge: @unchecked Sendable {
             guard let self else { return }
             var buffer = buffer
             if let data { buffer.append(data) }
-            if let request = HTTPRequest(buffer) {
+            if let declared = HTTPRequest.declaredLength(buffer), declared > Self.maxRequestBytes {
+                // Too large: say so (the extension tells the user to pick fewer links) instead of just hanging up.
+                let origin = HTTPRequest.origin(buffer)
+                let allowed = origin.map(Self.isExtensionOrigin) == true
+                self.send(connection, status: allowed ? 413 : 403,
+                          body: allowed ? #"{"error":"request too large"}"# : #"{"error":"only the Haul browser extension may use this"}"#,
+                          origin: allowed ? origin : nil)
+            } else if let request = HTTPRequest(buffer) {
                 self.respond(to: request, on: connection)
-            } else if done || error != nil || buffer.count > 1_000_000 {
+            } else if done || error != nil || buffer.count > Self.maxRequestBytes {
                 connection.cancel()
             } else {
                 self.receive(connection, buffer: buffer)
@@ -74,8 +161,7 @@ final class BrowserBridge: @unchecked Sendable {
 
     private func respond(to request: HTTPRequest, on connection: NWConnection) {
         let origin = request.headers["origin"] ?? ""
-        let fromExtension = ["chrome-extension://", "moz-extension://", "safari-web-extension://"].contains { origin.hasPrefix($0) }
-        guard fromExtension else {
+        guard Self.isExtensionOrigin(origin) else {
             return send(connection, status: 403, body: #"{"error":"only the Haul browser extension may use this"}"#, origin: nil)
         }
         switch (request.method, request.path) {
@@ -98,9 +184,21 @@ final class BrowserBridge: @unchecked Sendable {
                 AppActions.receivedFromBrowser(url: url, headers: headers, filename: add.filename, direct: add.direct ?? false)
             }
             send(connection, status: 200, body: #"{"ok":true}"#, origin: origin)
+        case ("POST", "/links"):
+            guard let links = Self.parseLinks(request.body) else {
+                return send(connection, status: 400, body: #"{"error":"bad request"}"#, origin: origin)
+            }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { TaskWindows.showPageLinks(links) }
+            }
+            send(connection, status: 200, body: #"{"ok":true,"count":\#(links.links.count)}"#, origin: origin)
         default:
             send(connection, status: 404, body: #"{"error":"not found"}"#, origin: origin)
         }
+    }
+
+    static func isExtensionOrigin(_ origin: String) -> Bool {
+        ["chrome-extension://", "moz-extension://", "safari-web-extension://"].contains { origin.hasPrefix($0) }
     }
 
     private func send(_ connection: NWConnection, status: Int, body: String, origin: String?) {
@@ -140,5 +238,22 @@ struct HTTPRequest {
         let bodyStart = end.upperBound
         guard data.count - bodyStart >= length else { return nil }
         body = data[bodyStart..<(bodyStart + length)]
+    }
+
+    /// The Content-Length of a request whose headers have arrived (nil before that).
+    static func declaredLength(_ data: Data) -> Int? {
+        header("content-length", in: data).flatMap { Int($0) }
+    }
+
+    /// The Origin header of a request whose headers have arrived.
+    static func origin(_ data: Data) -> String? { header("origin", in: data) }
+
+    private static func header(_ name: String, in data: Data) -> String? {
+        guard let end = data.range(of: Data("\r\n\r\n".utf8)) else { return nil }
+        for line in String(decoding: data[..<end.lowerBound], as: UTF8.self).components(separatedBy: "\r\n").dropFirst() {
+            guard let colon = line.firstIndex(of: ":"), line[..<colon].lowercased() == name else { continue }
+            return line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+        }
+        return nil
     }
 }

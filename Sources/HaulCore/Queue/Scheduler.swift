@@ -84,6 +84,42 @@ public struct QueueTimer: Sendable {
         return result
     }
 
+    /// `minutes` after midnight on the day of `day`, by the clock (02:00 stays 02:00 on a daylight-saving day; adding
+    /// minutes to midnight would be an hour off after the change). Clamped to 00:00–23:59.
+    public static func time(minutesAfterMidnight minutes: Int, on day: Date, calendar: Calendar) -> Date? {
+        let m = min(max(minutes, 0), 24 * 60 - 1)
+        return calendar.date(bySettingHour: m / 60, minute: m % 60, second: 0, of: day)
+    }
+
+    /// Clock times (`minutes` after midnight) in (after, upTo] on days `applies` accepts. `startDayOffset` 1: the time
+    /// counts on the day after an accepted day (a stop time past midnight).
+    public static func occurrences(minutesAfterMidnight minutes: Int, after: Date, upTo: Date, startDayOffset: Int = 0,
+                                   calendar: Calendar, applies: (Date) -> Bool) -> [Date] {
+        var result: [Date] = []
+        var day = calendar.startOfDay(for: after)
+        let lastDay = calendar.startOfDay(for: upTo)
+        while day <= lastDay {
+            if let at = time(minutesAfterMidnight: minutes, on: day, calendar: calendar), at > after, at <= upTo,
+               let startDay = calendar.date(byAdding: .day, value: -startDayOffset, to: day), applies(startDay) {
+                result.append(at)
+            }
+            guard let next = calendar.date(byAdding: .day, value: 1, to: day) else { break }
+            day = next
+        }
+        return result
+    }
+
+    /// The first clock time (`minutes` after midnight) after `now` on a day `applies` accepts (within a week).
+    public static func next(minutesAfterMidnight minutes: Int, after now: Date, calendar: Calendar, applies: (Date) -> Bool) -> Date? {
+        let today = calendar.startOfDay(for: now)
+        for d in 0...7 {
+            guard let day = calendar.date(byAdding: .day, value: d, to: today),
+                  let at = time(minutesAfterMidnight: minutes, on: day, calendar: calendar) else { continue }
+            if at > now, applies(day) { return at }
+        }
+        return nil
+    }
+
     /// When the queue next starts by schedule (for "Starts at 02:00 tomorrow"), or nil when it's off.
     public static func nextStart(_ s: QueueTiming, now: Date, calendar: Calendar = .current) -> Date? {
         guard s.enabled else { return nil }

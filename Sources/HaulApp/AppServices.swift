@@ -21,6 +21,7 @@ enum AppActions {
                 // Ask the server for the real file name (Content-Disposition) unless the browser knew it.
                 if let info = try? await Prober.probe(url: url, headers: headers), info.mimeType != "text/html" {
                     let name = filename?.isEmpty == false ? filename! : info.suggestedFilename
+                    // No choice of its own: Settings › "When a file already exists" ("Ask" = a new name, no question).
                     store.addFile(url: url, name: Prober.sanitizeFilename(name), folder: Prefs.folder, headers: headers)
                 } else {
                     store.pendingAdd = PendingAdd(url: url.absoluteString, headers: headers, suggestedName: filename, fromBrowser: true)

@@ -59,10 +59,19 @@ public enum ZipPreview {
 
     /// Lists the archive at an http(s) link: one `Range: bytes=0-0` request for the size, then range reads near the
     /// end. Throws only for network errors and server answers like 404 (`HaulError`); "not a ZIP", "no partial
-    /// downloads" etc. come back as `ZipListing.problem`.
-    public static func list(url: URL, headers: [String: String] = [:], session: URLSession = .shared,
-                            timeZone: TimeZone = .current) async throws -> ZipListing {
-        let reader = HTTPRangedReader(url: url, headers: headers, session: session)
+    /// downloads" etc. come back as `ZipListing.problem`. ftp:// links are read with `FTPRangedReader` (SIZE, then
+    /// REST + RETR stopped early; `headers` and `session` unused). `network` gives the proxy, user agent and logins
+    /// (site logins, or the link's own user:password, sent only through the challenge handler, never in the URL).
+    public static func list(url: URL, headers: [String: String] = [:], session: URLSession? = nil,
+                            network: NetworkConfig = .current, timeZone: TimeZone = .current) async throws -> ZipListing {
+        if LinkDetection.isFTP(url) {
+            let ftp = FTPRangedReader(url: url, network: network)
+            defer { Task { await ftp.close() } }
+            let (size, ranges) = try await ftp.open()
+            return try await list(reader: ftp, size: size, acceptsRanges: ranges, timeZone: timeZone)
+        }
+        let reader = HTTPRangedReader(url: url, headers: headers, session: session, network: network)
+        defer { reader.finish() }
         let (size, ranges) = try await reader.open()
         return try await list(reader: reader, size: size, acceptsRanges: ranges, timeZone: timeZone)
     }
@@ -118,7 +127,9 @@ public enum ZipPreview {
         if eocd < 0 { return .fail("This is not a ZIP archive (or it is damaged).", size: size) }
         var disk = UInt32(u16(tail, eocd + 4)), directoryDisk = UInt32(u16(tail, eocd + 6))
         var total = UInt64(u16(tail, eocd + 10))
-        var directorySize = UInt64(u32(tail, eocd + 12)), directoryOffset = UInt64(u32(tail, eocd + 16))
+        var directorySize = UInt64(u32(tail, eocd + 12))
+        // The directory's offset isn't used: it is found from the end record (works for self-extracting archives too).
+        let directoryOffset = UInt64(u32(tail, eocd + 16))
         let commentLength = Int(u16(tail, eocd + 20))
         let commentStart = eocd + eocdSize
         let comment = decodeName(tail[commentStart..<commentStart + min(commentLength, tail.count - commentStart)], utf8: false)
@@ -149,7 +160,6 @@ public enum ZipPreview {
             directoryDisk = min(u32(record, 20), UInt32(UInt16.max))
             total = u64(record, 32)
             directorySize = u64(record, 40)
-            directoryOffset = u64(record, 48)
             directoryEnd = recordOffset
         } else if needs64 {
             return .fail("This ZIP64 archive is damaged (its end record is missing).", size: size)
@@ -167,7 +177,6 @@ public enum ZipPreview {
         // Data in front of the archive (self-extracting): the directory ends where the end record starts.
         let length = Int64(directorySize)
         let start = directoryEnd - length
-        _ = directoryOffset
 
         let directory: [UInt8] = length == 0 ? [] : try await slice(reader, tail, tailStart, size, start, Int(length))
         guard let entries = parseDirectory(directory, expected: Int64(total), timeZone: tz) else {
@@ -297,17 +306,38 @@ public final class HTTPRangedReader: RangedReader, @unchecked Sendable {
     public let url: URL
     private let headers: [String: String]
     private let session: URLSession
+    private let ownsSession: Bool
+    private let network: NetworkConfig
     private let timeout: TimeInterval
     private let lock = NSLock()
     private var finalURL: URL
     private var validator: String?
 
-    public init(url: URL, headers: [String: String] = [:], session: URLSession = .shared, timeout: TimeInterval = 30) {
+    /// `session` nil: an ephemeral session with `network`'s proxy (like `Prober`). `url` may contain user:password:
+    /// requests go without it (`NetworkConfig.prepare`) and the login is given only when the server asks.
+    public init(url: URL, headers: [String: String] = [:], session: URLSession? = nil, network: NetworkConfig = .current,
+                timeout: TimeInterval = 30) {
         self.url = url
         self.headers = headers
-        self.session = session
+        self.network = network
         self.timeout = timeout
-        self.finalURL = url
+        self.finalURL = LinkCredentials.withoutUserInfo(url)
+        if let session {
+            self.session = session
+            ownsSession = false
+        } else {
+            let config = URLSessionConfiguration.ephemeral
+            config.timeoutIntervalForRequest = timeout
+            config.urlCache = nil
+            network.apply(to: config, for: url)
+            self.session = URLSession(configuration: config)
+            ownsSession = true
+        }
+    }
+
+    /// Lets go of the session it made (call when done reading).
+    public func finish() {
+        if ownsSession { session.finishTasksAndInvalidate() }
     }
 
     /// Asks for the first byte: returns the total size (nil when unknown) and whether the server sends parts.
@@ -363,9 +393,10 @@ public final class HTTPRangedReader: RangedReader, @unchecked Sendable {
         request.setValue("bytes=\(offset)-\(offset + Int64(count) - 1)", forHTTPHeaderField: "Range")
         request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         if let ifRange { request.setValue(ifRange, forHTTPHeaderField: "If-Range") }
+        network.prepare(&request)
         do {
             // Streamed, so a server that ignores the range doesn't send us the whole file.
-            let (bytes, response) = try await session.bytes(for: request)
+            let (bytes, response) = try await session.bytes(for: request, delegate: NetworkAuthDelegate(network: network, link: self.url))
             guard let http = response as? HTTPURLResponse else { throw HaulError.notHTTP }
             var data = Data()
             if http.statusCode == 206 {
@@ -384,5 +415,77 @@ public final class HTTPRangedReader: RangedReader, @unchecked Sendable {
         } catch {
             throw HaulError.network(error.localizedDescription)
         }
+    }
+}
+
+/// A `RangedReader` over FTP: one logged-in control connection (the link's login, a saved site login, or anonymous),
+/// SIZE for the size, and per read `REST offset` + `RETR`, stopped once `count` bytes arrived. Reads run one at a
+/// time. Call `open()` first and `close()` when done. Errors come back as the engine's (`HaulError`, or a permanent
+/// `FTPError`).
+public actor FTPRangedReader: RangedReader {
+    public let url: URL
+    private let network: NetworkConfig
+    private let timeout: TimeInterval
+    private var session: FTPSession?
+    private var path = ""
+
+    public init(url: URL, network: NetworkConfig = .current, timeout: TimeInterval = 30) {
+        self.url = url
+        self.network = network
+        self.timeout = timeout
+    }
+
+    /// Logs in and asks for the size and whether the server can start in the middle (REST).
+    public func open() async throws -> (size: Int64?, acceptsRanges: Bool) {
+        do {
+            path = try FTPParse.path(of: url)
+            let s = try await connected()
+            let size = try await s.size(path)
+            let restart = (size ?? 0) > 1 ? try await s.supportsRestart() : false
+            return (size, restart)
+        } catch {
+            throw FTPProber.engineError(error)
+        }
+    }
+
+    public func read(offset: Int64, count: Int) async throws -> Data {
+        guard count > 0 else { return Data() }
+        do {
+            let s = try await connected()
+            let stream = try await s.retrieve(path, offset: offset)
+            var data = Data()
+            data.reserveCapacity(count)
+            while data.count < count {
+                let chunk = try await stream.receive(max: min(256 * 1024, count - data.count), timeout: timeout)
+                if chunk.isEmpty { break }
+                data.append(chunk)
+            }
+            if data.count < count {
+                try await s.finishTransfer()
+                throw HaulError.prematureEnd
+            }
+            await s.abortTransfer()
+            return data
+        } catch let e as HaulError {
+            throw e
+        } catch {
+            session?.close()
+            session = nil
+            throw FTPProber.engineError(error)
+        }
+    }
+
+    public func close() async {
+        await session?.quit()
+        session = nil
+    }
+
+    /// The open session, or a new one when there is none or the last one broke.
+    private func connected() async throws -> FTPSession {
+        if let s = session, !s.broken { return s }
+        session?.close()
+        let s = try await FTPSession.open(url: url, network: network, link: url, timeout: timeout)
+        session = s
+        return s
     }
 }

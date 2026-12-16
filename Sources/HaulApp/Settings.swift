@@ -37,6 +37,12 @@ enum Prefs {
     static let syncEnabled = "syncEnabled"
     static let syncIntervalMinutes = "syncIntervalMinutes"
     static let syncKeepBackup = "syncKeepBackup"
+    /// Proxy, site logins, user agent (JSON of NetworkConfig; never passwords: those are in the Keychain).
+    /// Read and written by `NetworkSettings` (NetworkSettingsStore.swift).
+    static let network = "network"
+    /// Links whose password (typed into the link) is kept in the Keychain (`LinkLogins.account`), as stored
+    /// in the list: with user name, without password. JSON array of strings.
+    static let linkLogins = "linkLogins"
     static let autoUpdateTools = "autoUpdateTools"
     static let notifyOnComplete = "notifyOnComplete"
 

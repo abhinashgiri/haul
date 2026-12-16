@@ -13,14 +13,16 @@ struct FTPReply: Equatable, Sendable {
     var description: String { "\(code) \(text)" }
 }
 
-enum FTPError: Error, LocalizedError, Equatable {
+/// An FTP failure. Public so the app's retry rules can see it (`RetryClassifiable`): permanent ones (a refused login,
+/// a 5xx reply such as 550 "no such file") reach the app as `FTPError`; the rest as `HaulError.network`.
+public enum FTPError: Error, LocalizedError, Equatable, RetryClassifiable {
     /// The server refused (code and its text).
     case reply(Int, String)
     case loginFailed(String)
     case network(String)
     case timedOut
 
-    var errorDescription: String? {
+    public var errorDescription: String? {
         switch self {
         case .reply(550, let text): return "The FTP server has no such file (550 \(text))."
         case .reply(let code, let text): return "The FTP server answered \(code) \(text)."
@@ -36,6 +38,19 @@ enum FTPError: Error, LocalizedError, Equatable {
         case .loginFailed: return true
         case .reply(let code, _): return code == 550 || code == 553
         default: return false
+        }
+    }
+
+    /// For `RetryPolicy`: 4xx replies (421 too many users, 425/426 data connection trouble), lost connections and
+    /// timeouts are worth another try; a refused login and 5xx replies are not. Other replies: the policy decides.
+    public var isRetryable: Bool? {
+        switch self {
+        case .loginFailed: return false
+        case .reply(let code, _):
+            if RetryPolicy.isTemporaryFTPReply(code) { return true }
+            return (500...599).contains(code) ? false : nil
+        case .network(let message): return !RetryPolicy.isDiskFull(message)
+        case .timedOut: return true
         }
     }
 }
@@ -604,7 +619,8 @@ enum FTPProber {
     static func engineError(_ error: Error) -> Error {
         switch error {
         case let e as HaulError: return e
-        case let e as FTPError: return HaulError.network(e.errorDescription ?? "FTP error.")
+        // Permanent ones stay FTPError so RetryPolicy (via RetryClassifiable) doesn't retry them; same message.
+        case let e as FTPError: return e.isRetryable == false ? e : HaulError.network(e.errorDescription ?? "FTP error.")
         case is CancellationError: return HaulError.paused
         default: return HaulError.network(LinkCredentials.redact(error.localizedDescription))
         }

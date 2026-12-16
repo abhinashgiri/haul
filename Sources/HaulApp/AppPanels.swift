@@ -24,26 +24,16 @@ enum FileExistsChoice: String, CaseIterable, Identifiable {
     }
 }
 
-@MainActor
-enum FileExistsPrompt {
-    /// Settings › "When a file already exists", or ask (with "Remember my choice", which sets that setting).
-    static func choice(for name: String, in folder: URL) -> FileExistsChoice {
-        if let saved = FileExistsChoice(rawValue: Prefs.d.string(forKey: Prefs.fileExistsAction) ?? "ask") { return saved }
-        let alert = NSAlert()
-        alert.messageText = "“\(name)” already exists"
-        alert.informativeText = "A file with this name is already in \((folder.path as NSString).abbreviatingWithTildeInPath). "
-            + "Save the new download with another name, replace the existing file once the download is complete, or skip it?"
-        alert.addButton(withTitle: "Rename")
-        alert.addButton(withTitle: "Replace")
-        alert.addButton(withTitle: "Skip")
-        alert.showsSuppressionButton = true
-        alert.suppressionButton?.title = "Remember my choice (change it in Settings › General)"
-        NSApp.activate(ignoringOtherApps: true)
-        let answer = alert.runModal()
-        let choice: FileExistsChoice = answer == .alertFirstButtonReturn ? .rename
-            : answer == .alertSecondButtonReturn ? .overwrite : .skip
-        if alert.suppressionButton?.state == .on { Prefs.d.set(choice.rawValue, forKey: Prefs.fileExistsAction) }
-        return choice
+extension FileExistsChoice {
+    /// Settings › "When a file already exists" for adds without a choice of their own (browser, lists, page links):
+    /// never a question per file, "Ask" saves under a new name. The Add dialog asks inside the dialog instead.
+    @MainActor static var fromSettings: FileExistsChoice {
+        FileExistsChoice(rawValue: Prefs.d.string(forKey: Prefs.fileExistsAction) ?? "ask") ?? .rename
+    }
+
+    /// Settings says "Ask" (the Add dialog then offers the choices itself, starting with a new name).
+    @MainActor static var settingAsks: Bool {
+        FileExistsChoice(rawValue: Prefs.d.string(forKey: Prefs.fileExistsAction) ?? "ask") == nil
     }
 }
 
@@ -145,34 +135,51 @@ struct CompleteView: View {
 }
 
 /// A queue's "when done": quit Haul, or sleep / shut down the Mac after a 30 s countdown that can be cancelled.
+/// One countdown at a time; closing its window cancels it, and so does any download starting (`cancelCountdown`).
 @MainActor
 enum SystemActions {
     private static var countdown: FloatingPanel?
+    /// Identifies the current countdown, so a late tick from a closed one can't act.
+    private static var countdownToken: UUID?
+    private static var closeWatcher: WindowCloseWatcher?
 
-    static func whenDone(_ action: WhenDoneAction, queueName: String) {
+    static func whenDone(_ action: WhenDoneAction, queueNames: [String]) {
         switch action {
         case .nothing: return
         case .quit:
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) { NSApp.terminate(nil) }
         case .sleep, .shutdown:
-            guard countdown?.panel.isVisible != true else { return }
-            var fired = false
-            let view = WhenDoneCountdown(action: action, queueName: queueName, seconds: 30) {
-                guard !fired else { return }
-                fired = true
-                countdown?.close()
-                countdown = nil
+            guard countdown == nil else { return }
+            let token = UUID()
+            countdownToken = token
+            let view = WhenDoneCountdown(action: action, queueNames: queueNames, seconds: 30) {
+                guard countdownToken == token else { return }
+                cancelCountdown()
                 perform(action)
             } cancel: {
-                fired = true
-                countdown?.close()
-                countdown = nil
+                guard countdownToken == token else { return }
+                cancelCountdown()
             }
             let p = FloatingPanel(title: "Downloads Finished", view: view)
             countdown = p
+            // The window's close button cancels too (the panel isn't released when closed, so its timer would go on).
+            let watcher = WindowCloseWatcher { if countdownToken == token { cancelCountdown() } }
+            closeWatcher = watcher
+            p.panel.delegate = watcher
             NSApp.activate(ignoringOtherApps: true)
             p.show()
         }
+    }
+
+    /// Stops a running sleep/shut-down countdown (Cancel, its close button, or a download starting).
+    static func cancelCountdown() {
+        guard let p = countdown else { return }
+        countdown = nil
+        countdownToken = nil
+        p.panel.delegate = nil
+        closeWatcher = nil
+        p.panel.contentViewController = nil   // ends the countdown view and its timer
+        p.close()
     }
 
     private static func perform(_ action: WhenDoneAction) {
@@ -194,18 +201,26 @@ enum SystemActions {
     }
 }
 
+/// Calls `onClose` when its window is about to close.
+@MainActor
+final class WindowCloseWatcher: NSObject, NSWindowDelegate {
+    private let onClose: () -> Void
+    init(onClose: @escaping () -> Void) { self.onClose = onClose }
+    func windowWillClose(_ notification: Notification) { onClose() }
+}
+
 struct WhenDoneCountdown: View {
     let action: WhenDoneAction
-    let queueName: String
+    let queueNames: [String]
     let seconds: Int
     let confirm: () -> Void
     let cancel: () -> Void
     @State private var remaining: Int
     private let timer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
-    init(action: WhenDoneAction, queueName: String, seconds: Int, confirm: @escaping () -> Void, cancel: @escaping () -> Void) {
+    init(action: WhenDoneAction, queueNames: [String], seconds: Int, confirm: @escaping () -> Void, cancel: @escaping () -> Void) {
         self.action = action
-        self.queueName = queueName
+        self.queueNames = queueNames
         self.seconds = seconds
         self.confirm = confirm
         self.cancel = cancel
@@ -214,7 +229,8 @@ struct WhenDoneCountdown: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("“\(queueName)” has finished").font(.headline)
+            Text(queueNames.count == 1 ? "“\(queueNames[0])” has finished" : "The queues have finished: " + queueNames.joined(separator: ", "))
+                .font(.headline)
             Text(action == .shutdown ? "The Mac will shut down in \(remaining) s." : "The Mac will go to sleep in \(remaining) s.")
                 .monospacedDigit()
             ProgressView(value: Double(seconds - remaining), total: Double(seconds))
