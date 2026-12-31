@@ -42,6 +42,12 @@ public sealed partial class SegmentedDownload
         public long? MaxRequestSize { get; set; }
         /// <summary>Matches saved progress to this key instead of the URL, for links that expire (video sites). Size must still match.</summary>
         public string? ResumeKey { get; set; }
+        /// <summary>
+        /// A video site's signed link: it works without a login, soon expires, and then comes back as another link to the
+        /// same file. Needs a <see cref="ResumeKey"/>. Only the server's name is written to the state file, and a refusal
+        /// (403/410) ends the download after a few tries, so new links can be asked for.
+        /// </summary>
+        public bool SignedLink { get; set; }
         /// <summary>With Adaptive, the connection count to start at (what worked last time on this site).</summary>
         public int? StartConnections { get; set; }
         /// <summary>
@@ -139,6 +145,7 @@ public sealed partial class SegmentedDownload
             _started = true;
         }
         await using var registration = cancellationToken.Register(Pause).ConfigureAwait(false);
+        if (Settings.SignedLink) RemoveSavedLink();
         if (info is null)
         {
             try { info = await Prober.ProbeAsync(Url, Settings.Headers, Settings.Timeout, Settings.Credential, cancellationToken).ConfigureAwait(false); }
@@ -533,7 +540,9 @@ public sealed partial class SegmentedDownload
             Retire(w);
             return false;
         }
-        if (w.Failures > Settings.MaxRetries)
+        // An expired link stays refused: waiting through every retry would only delay the new lookup.
+        int retries = Settings.SignedLink && error is { Kind: HaulErrorKind.BadStatus, StatusCode: 403 or 410 } ? Math.Min(2, Settings.MaxRetries) : Settings.MaxRetries;
+        if (w.Failures > retries)
         {
             Stop(error, keepPartial: true);
             return false;
@@ -715,7 +724,10 @@ public sealed partial class SegmentedDownload
             // swaps the link); the file must still be unchanged on the server, or old and new bytes would mix.
             if (Settings.ResumeKey is { } key) { if (state.Key != key) return null; }
             else if (!SameUrl(state.Url, info.OriginalUrl)) return null;
-            if (IgnoreModifiedTime)
+            // Another server of the site: its ETag and date say nothing about this copy. The key names the video and the
+            // format, and the size matches.
+            if (Settings.SignedLink && ServerOnly(state.Url) != ServerOnly(info.OriginalUrl.AbsoluteUri)) { }
+            else if (IgnoreModifiedTime)
             {
                 // IDM's "ignore modification time": only a strong ETag on both sides can veto; else the size decides.
                 if (RemoteInfo.Strong(state.ETag) is { } oldStrong && info.StrongETag is { } newStrong && oldStrong != newStrong) return null;
@@ -740,6 +752,29 @@ public sealed partial class SegmentedDownload
             ? new UriBuilder(url) { UserName = "", Password = "" }.Uri.AbsoluteUri
             : url.AbsoluteUri;
 
+    /// <summary>"https://host/", nothing that could be used as a link; "" if it isn't one.</summary>
+    static string ServerOnly(string url) =>
+        Uri.TryCreate(url, UriKind.Absolute, out var u) && Http.IsHttp(u) ? u.GetLeftPart(UriPartial.Authority).Replace(u.UserInfo + "@", "") + "/" : "";
+
+    /// <summary>Haul 0.1.1 saved the whole signed link. Rewritten before anything can fail; the progress stays.</summary>
+    void RemoveSavedLink()
+    {
+        try
+        {
+            TryDelete(StatePath + ".tmp");
+            if (!File.Exists(StatePath)) return;
+            PersistedState? state = null;
+            try { state = JsonSerializer.Deserialize(File.ReadAllBytes(StatePath), StateJson.Default.PersistedState); }
+            catch (JsonException) { }
+            if (state is null) { TryDelete(StatePath); return; }   // unreadable: start over
+            string server = ServerOnly(state.Url ?? "");
+            if (server == state.Url) return;
+            state.Url = server;
+            Write(state);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { /* the next save replaces it */ }
+    }
+
     static bool SameUrl(string saved, Uri current) =>
         Uri.TryCreate(saved, UriKind.Absolute, out var u) && Uri.Compare(new Uri(SafeUrl(u)), new Uri(SafeUrl(current)),
             UriComponents.AbsoluteUri, UriFormat.UriEscaped, StringComparison.Ordinal) == 0;
@@ -749,20 +784,22 @@ public sealed partial class SegmentedDownload
         if (!_rangeMode || Info is null || _segments.Count == 0) return;
         var state = new PersistedState
         {
-            Url = SafeUrl(Info.OriginalUrl),
+            Url = Settings.SignedLink ? ServerOnly(Info.OriginalUrl.AbsoluteUri) : SafeUrl(Info.OriginalUrl),
             Key = Settings.ResumeKey,
             Size = Info.Size,
             ETag = Info.ETag,
             LastModified = Info.LastModified,
             Segments = _segments.Select(s => new Segment(s.Start, s.End, s.Received)).ToList(),
         };
-        try
-        {
-            string temp = StatePath + ".tmp";
-            File.WriteAllBytes(temp, JsonSerializer.SerializeToUtf8Bytes(state, StateJson.Default.PersistedState));
-            File.Move(temp, StatePath, overwrite: true);
-        }
+        try { Write(state); }
         catch (Exception) { /* next second's save will try again */ }
+    }
+
+    void Write(PersistedState state)
+    {
+        string temp = StatePath + ".tmp";
+        File.WriteAllBytes(temp, JsonSerializer.SerializeToUtf8Bytes(state, StateJson.Default.PersistedState));
+        File.Move(temp, StatePath, overwrite: true);
     }
 
     void CheckCompletion()

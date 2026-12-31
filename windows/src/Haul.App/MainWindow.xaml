@@ -54,25 +54,30 @@
 
     <!-- Toolbar -->
     <Border DockPanel.Dock="Top" BorderThickness="0,1,0,1" BorderBrush="{DynamicResource Line}" Background="{DynamicResource PanelBg}">
-      <WrapPanel Margin="8,6">
+      <!-- Two groups: on a narrow window the queue buttons go to a second row together. -->
+      <WrapPanel Margin="8,4">
         <WrapPanel.Resources>
           <Style TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
-            <Setter Property="Margin" Value="0,0,6,0" />
-            <Setter Property="Padding" Value="12,5" />
+            <Setter Property="Margin" Value="0,2,4,2" />
+            <Setter Property="Padding" Value="8,5" />
           </Style>
         </WrapPanel.Resources>
+        <StackPanel Orientation="Horizontal">
         <Button Click="Add_Click" AutomationProperties.AutomationId="AddLinkButton" AutomationProperties.Name="Add link" ToolTip="Download a link (Ctrl+N)" FontWeight="SemiBold">＋ Add link</Button>
         <Button Click="Resume_Click" AutomationProperties.AutomationId="ResumeButton" AutomationProperties.Name="Resume" ToolTip="Start or continue the selected downloads">▶ Resume</Button>
         <Button Click="Pause_Click" AutomationProperties.AutomationId="PauseButton" AutomationProperties.Name="Pause" ToolTip="Pause the selected downloads">⏸ Pause</Button>
         <Button Click="StopAll_Click" AutomationProperties.AutomationId="StopAllButton" AutomationProperties.Name="Stop all" ToolTip="Pause every download">⏹ Stop all</Button>
         <Button Click="Delete_Click" AutomationProperties.AutomationId="DeleteButton" AutomationProperties.Name="Delete" ToolTip="Remove the selected downloads from the list (Delete)">🗑 Delete</Button>
-        <Separator Margin="4,2,10,2" />
+        <Separator Margin="2,2,6,2" />
+        </StackPanel>
+        <StackPanel Orientation="Horizontal">
         <Button Click="StartQueue_Click" x:Name="StartQueueButton" AutomationProperties.Name="Start queue" ToolTip="Start the downloads waiting in a queue">Start queue ▾</Button>
         <Button Click="StopQueue_Click" x:Name="StopQueueButton" AutomationProperties.Name="Stop queue" ToolTip="Stop a queue; its downloads wait until it starts again">Stop queue ▾</Button>
         <Button Click="Scheduler_Click" AutomationProperties.AutomationId="SchedulerButton" AutomationProperties.Name="Scheduler" ToolTip="Start and stop queues at set times">⏰ Scheduler</Button>
         <Button Click="Batch_Click" AutomationProperties.AutomationId="BatchButton" ToolTip="Add numbered files or a list of links">Batch…</Button>
         <Button Click="Grabber_Click" AutomationProperties.AutomationId="GrabberButton" ToolTip="Find files on a website">Grabber…</Button>
         <Button Click="Settings_Click" AutomationProperties.AutomationId="SettingsButton" AutomationProperties.Name="Settings" ToolTip="Haul's settings">⚙ Settings</Button>
+        </StackPanel>
       </WrapPanel>
     </Border>
 
@@ -133,7 +138,16 @@
                         <Expander.Header>
                           <StackPanel Orientation="Horizontal">
                             <TextBlock Text="{Binding Items[0].GroupText}" FontWeight="SemiBold" VerticalAlignment="Center" />
-                            <TextBlock Text="{Binding ItemCount, StringFormat='  ·  {0} videos'}" Foreground="{DynamicResource SubtleFg}" VerticalAlignment="Center" />
+                            <TextBlock Foreground="{DynamicResource SubtleFg}" VerticalAlignment="Center">
+                              <TextBlock.Style>
+                                <Style TargetType="TextBlock">
+                                  <Setter Property="Text" Value="{Binding ItemCount, StringFormat='  ·  {0} videos'}" />
+                                  <Style.Triggers>
+                                    <DataTrigger Binding="{Binding ItemCount}" Value="1"><Setter Property="Text" Value="  ·  1 video" /></DataTrigger>
+                                  </Style.Triggers>
+                                </Style>
+                              </TextBlock.Style>
+                            </TextBlock>
                             <Button Content="Pause group" Margin="14,0,0,0" Padding="8,1" FontSize="11" Click="PauseGroupHeader_Click" />
                             <Button Content="Resume group" Margin="6,0,0,0" Padding="8,1" FontSize="11" Click="ResumeGroupHeader_Click" />
                           </StackPanel>
@@ -160,16 +174,16 @@
         </ListView.GroupStyle>
         <ListView.View>
           <GridView x:Name="Columns" AllowsColumnReorder="True">
-            <GridViewColumn x:Name="ColName" Header="Name" Width="300">
+            <GridViewColumn x:Name="ColName" Header="Name" Width="260">
               <GridViewColumn.CellTemplate>
                 <DataTemplate><TextBlock Text="{Binding Name}" TextTrimming="CharacterEllipsis" /></DataTemplate>
               </GridViewColumn.CellTemplate>
             </GridViewColumn>
             <GridViewColumn x:Name="ColSize" Header="Size" Width="85" DisplayMemberBinding="{Binding SizeText}" />
-            <GridViewColumn x:Name="ColProgress" Header="Progress" Width="190">
+            <GridViewColumn x:Name="ColProgress" Header="Progress" Width="170">
               <GridViewColumn.CellTemplate>
                 <DataTemplate>
-                  <Grid MinWidth="150">
+                  <Grid MinWidth="120">
                     <Grid.ColumnDefinitions>
                       <ColumnDefinition Width="*" />
                       <ColumnDefinition Width="52" />
@@ -181,8 +195,8 @@
               </GridViewColumn.CellTemplate>
             </GridViewColumn>
             <GridViewColumn x:Name="ColSpeed" Header="Speed" Width="90" DisplayMemberBinding="{Binding SpeedText}" />
-            <GridViewColumn x:Name="ColEta" Header="Time left" Width="75" DisplayMemberBinding="{Binding EtaText}" />
-            <GridViewColumn x:Name="ColStatus" Header="Status" Width="200">
+            <GridViewColumn x:Name="ColEta" Header="Time left" Width="95" DisplayMemberBinding="{Binding EtaText}" />
+            <GridViewColumn x:Name="ColStatus" Header="Status" Width="170">
               <GridViewColumn.CellTemplate>
                 <DataTemplate><TextBlock Text="{Binding StatusText}" TextTrimming="CharacterEllipsis" /></DataTemplate>
               </GridViewColumn.CellTemplate>
@@ -192,8 +206,8 @@
                 <DataTemplate><TextBlock Text="{Binding GroupText}" TextTrimming="CharacterEllipsis" /></DataTemplate>
               </GridViewColumn.CellTemplate>
             </GridViewColumn>
-            <GridViewColumn x:Name="ColSync" Header="Last checked" Width="110" DisplayMemberBinding="{Binding SyncText}" />
-            <GridViewColumn x:Name="ColAdded" Header="Added" Width="110" DisplayMemberBinding="{Binding AddedText}" />
+            <GridViewColumn x:Name="ColSync" Header="Last checked" Width="125" DisplayMemberBinding="{Binding SyncText}" />
+            <GridViewColumn x:Name="ColAdded" Header="Added" Width="115" DisplayMemberBinding="{Binding AddedText}" />
           </GridView>
         </ListView.View>
         <ListView.ContextMenu>

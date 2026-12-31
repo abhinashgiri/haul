@@ -572,10 +572,12 @@ def fresh_haul(step):
 def extension_files(folder):
     """{relative path: content} of the extension's own files (not notes, tools or things left by the user)."""
     found = {}
-    for d, _, names in os.walk(folder):
+    for d, folders, names in os.walk(folder):
+        if d == folder:   # same rule as ExtensionSetup.IsPartOfExtension
+            folders[:] = [x for x in folders if x.lower() not in ("tools", "node_modules", "dist", ".git")]
         for n in names:
             path = os.path.join(d, n)
-            if not n.endswith(".md"):
+            if not n.lower().endswith(".md") and not n.startswith("."):
                 with open(path, "rb") as f:
                     found[os.path.relpath(path, folder)] = f.read()
     return found
@@ -679,8 +681,13 @@ def address(b):
     return ""
 
 
+def edge_menu(b):
+    """Edge's ≡ button: in a narrow window it hides the left side, with Developer mode in it."""
+    return elements(b.hwnd, r"(?i)^extensions menu$", {"Button"}) if b.exe == "msedge.exe" else []
+
+
 def page_ready(b):
-    return bool(elements(b.hwnd, r"(?i)^developer mode$")) if b.hwnd else False
+    return bool(elements(b.hwnd, r"(?i)^developer mode$") or edge_menu(b)) if b.hwnd else False
 
 
 def go_to_page(b):
@@ -897,7 +904,17 @@ def browser_steps(b):
         step.require(wait_until(lambda: page_ready(b), 20), f"{b.page} shows, with a Developer mode switch")
 
     def developer_mode(step):
-        switches = [e for e in elements(b.hwnd, r"(?i)^developer mode$") if e.element_info.control_type in ("Button", "CheckBox")]
+        def find_switches():
+            return [e for e in elements(b.hwnd, r"(?i)^developer mode$") if e.element_info.control_type in ("Button", "CheckBox")]
+        switches = find_switches()
+        if not switches and edge_menu(b):
+            r = rect_of(b.hwnd)
+            finding(f"{b.name}: at {r[2] - r[0]} px wide, Developer mode is hidden behind the ≡ button; step 3 says to maximize the window")
+            front(b.hwnd)
+            user32.ShowWindow(b.hwnd, 3)   # SW_MAXIMIZE
+            switches = wait_until(find_switches, 10) or []
+            shot(f"{b.name}-maximized", b.hwnd)
+            dump(f"{b.name}-maximized", b.hwnd)
         switch = step.require(switches[0] if switches else None, "the Developer mode switch")
         w, s = rect_of(b.hwnd), switch.rectangle()
         x = ((s.left + s.right) / 2 - w[0]) / max(1, w[2] - w[0])

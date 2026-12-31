@@ -114,6 +114,7 @@ public partial class MainWindow : Window
             _columnOrder = order.Select(k => _columns[k].Column).ToList();
             Dispatcher.BeginInvoke(() => _app.Settings.Update(s => s.ColumnOrder = order));
         };
+        List.SizeChanged += (_, _) => FitNameColumn();
         SetUpColumnMenu();
         SetUpFileDrag();
         BuildSidebar();
@@ -289,8 +290,30 @@ public partial class MainWindow : Window
         var hide = hidden.Where(k => k != "name").ToHashSet(StringComparer.OrdinalIgnoreCase);
         var wanted = _columnOrder.Where(c => !hide.Contains(KeyOf(c) ?? "")).ToList();
         if (Columns.Columns.SequenceEqual(wanted)) return;
+        double othersBefore = OtherColumns();
         Columns.Columns.Clear();
         foreach (var c in wanted) Columns.Columns.Add(c);
+        if (_listRoom <= 0) return;
+        // A column came or went: the name gives or takes the room, if everything fitted before.
+        ColName.Width = WindowPlacement.FillColumn(ColName.Width, othersBefore, _listRoom, OtherColumns(), _listRoom, MinNameWidth);
+    }
+
+    const double MinNameWidth = 160;
+    /// <summary>What the columns could use when last looked at.</summary>
+    double _listRoom;
+
+    double OtherColumns() => Columns.Columns.Where(c => c != ColName).Sum(c => double.IsNaN(c.Width) ? c.ActualWidth : c.Width);
+
+    /// <summary>The name column follows the window's width, so the columns fill the list without a horizontal scroll bar.</summary>
+    void FitNameColumn()
+    {
+        double room = Math.Floor(List.ActualWidth) - 24;   // the row's padding and the vertical scroll bar
+        double others = OtherColumns();
+        if (room <= 0 || room == _listRoom) return;
+        // At the start the remembered widths count; without any, the name takes what is left.
+        if (_listRoom > 0) ColName.Width = WindowPlacement.FillColumn(ColName.Width, others, _listRoom, others, room, MinNameWidth);
+        else if (!_app.Settings.Current.ColumnWidths.ContainsKey("name")) ColName.Width = Math.Max(MinNameWidth, room - others);
+        _listRoom = room;
     }
 
     string? KeyOf(GridViewColumn column) => _columns.FirstOrDefault(c => c.Value.Column == column).Key;

@@ -18,7 +18,8 @@ public sealed class SettingsWindow : Window
     readonly AppSettings _s;
     /// <summary>The settings as they were when this window opened, to tell what was changed here.</summary>
     readonly AppSettings _opened;
-    readonly TabControl _tabs = new() { Margin = new Thickness(12, 12, 12, 0) };
+    /// <summary>The pages, listed on the left: tabs above the page took two rows, which swapped places when clicked.</summary>
+    readonly TabControl _tabs = new() { Margin = new Thickness(12, 12, 12, 0), TabStripPlacement = Dock.Left };
     readonly Dictionary<string, TabItem> _tabByKey = [];
     readonly List<Func<string?>> _validators = [];
     readonly List<Action> _afterSave = [];
@@ -27,9 +28,9 @@ public sealed class SettingsWindow : Window
     {
         Theme.Attach(this);
         Title = "Haul settings";
-        Width = 680;
+        Width = 840;
         Height = 600;
-        MinWidth = 560;
+        MinWidth = 700;
         MinHeight = 460;
         WindowStartupLocation = WindowStartupLocation.CenterOwner;
         _opened = _app.Settings.Current.Clone();
@@ -59,7 +60,7 @@ public sealed class SettingsWindow : Window
 
     void AddTab(string key, string header, UIElement content)
     {
-        var tab = new TabItem { Header = header, Content = new ScrollViewer { Content = content, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Padding = new Thickness(16) } };
+        var tab = new TabItem { Header = header, Padding = new Thickness(4, 0, 14, 0), Content = new ScrollViewer { Content = content, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Padding = new Thickness(18, 8, 18, 12) } };
         System.Windows.Automation.AutomationProperties.SetAutomationId(tab, "SettingsTab_" + key);
         _tabByKey[key] = tab;
         _tabs.Items.Add(tab);
@@ -98,9 +99,9 @@ public sealed class SettingsWindow : Window
     static Grid Row(string label, UIElement control)
     {
         var g = new Grid { Margin = new Thickness(0, 4, 0, 4) };
-        g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(200) });
+        g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(212) });
         g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        var t = new TextBlock { Text = label, VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.Wrap };
+        var t = new TextBlock { Text = label, VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 12, 0) };
         g.Children.Add(t);
         Shell.NameAfterLabel(control, label);
         Grid.SetColumn((FrameworkElement)control, 1);
@@ -221,9 +222,9 @@ public sealed class SettingsWindow : Window
         System.Windows.Automation.AutomationProperties.SetName(minutes, "Minutes");
         var quotaRow = new StackPanel { Orientation = Orientation.Horizontal };
         quotaRow.Children.Add(mb);
-        quotaRow.Children.Add(new TextBlock { Text = " MB every ", VerticalAlignment = VerticalAlignment.Center });
+        quotaRow.Children.Add(new TextBlock { Text = "MB every", VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 8, 0) });
         quotaRow.Children.Add(minutes);
-        quotaRow.Children.Add(new TextBlock { Text = " minutes", VerticalAlignment = VerticalAlignment.Center });
+        quotaRow.Children.Add(new TextBlock { Text = "minutes", VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 0, 0) });
         p.Children.Add(Row("Amount", quotaRow));
         p.Children.Add(Note("For plans with a data cap per hour: when the amount is reached, downloads pause and continue by themselves when the time is up (the list says when)."));
         _validators.Add(() =>

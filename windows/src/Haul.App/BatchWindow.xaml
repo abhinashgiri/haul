@@ -1,7 +1,7 @@
 <Window x:Class="Haul.App.BatchWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Add many downloads" Width="780" Height="700" MinWidth="560" MinHeight="420"
+        Title="Add many downloads" Width="780" Height="700" MinWidth="620" MinHeight="420"
         ResizeMode="CanResize" WindowStartupLocation="CenterOwner">
   <Grid>
     <!-- The buttons always show; on a low screen the rest scrolls. (Buttons last: Tab goes through the fields first.) -->
@@ -71,19 +71,30 @@
         <Button Content="Select all" Padding="8,2" Click="SelectAll_Click" />
         <Button Content="Select none" Padding="8,2" Margin="6,0,0,0" Click="SelectNone_Click" />
       </StackPanel>
-      <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Margin="0,0,0,6">
+      <Grid DockPanel.Dock="Top" Margin="0,0,12,6">
+        <Grid.ColumnDefinitions>
+          <ColumnDefinition Width="Auto" />
+          <ColumnDefinition Width="Auto" />
+          <ColumnDefinition Width="Auto" />
+          <ColumnDefinition Width="*" MaxWidth="220" />
+        </Grid.ColumnDefinitions>
         <TextBlock Text="Show" VerticalAlignment="Center" Margin="0,0,6,0" />
-        <ComboBox x:Name="TypeFilterBox" AutomationProperties.Name="Show types" Width="150" SelectionChanged="Filter_Changed" />
-        <TextBox x:Name="FilterTextBox" AutomationProperties.Name="Filter" Width="200" Margin="8,0,0,0" TextChanged="Filter_Changed"
+        <ComboBox Grid.Column="1" x:Name="TypeFilterBox" AutomationProperties.Name="Show types" Width="150" SelectionChanged="Filter_Changed" />
+        <TextBlock Grid.Column="2" Text="containing" VerticalAlignment="Center" Margin="8,0,6,0" />
+        <TextBox Grid.Column="3" x:Name="FilterTextBox" AutomationProperties.Name="Filter" TextChanged="Filter_Changed"
                  ToolTip="Only links containing one of these words or extensions, e.g. zip, pdf or /downloads/" />
-      </StackPanel>
+      </Grid>
       <TextBlock x:Name="PreviewText" TextWrapping="Wrap" VerticalAlignment="Center" />
     </DockPanel>
     <ListBox x:Name="PreviewList" Grid.Row="2" AutomationProperties.Name="Links"
              VirtualizingPanel.IsVirtualizing="True" VirtualizingPanel.VirtualizationMode="Recycling">
+      <ListBox.Resources>
+        <!-- One line per link, not the Fluent theme's 58 pixels -->
+        <Thickness x:Key="ListBoxItemPadding">8,1</Thickness>
+      </ListBox.Resources>
       <ListBox.ItemTemplate>
         <DataTemplate>
-          <CheckBox IsChecked="{Binding Selected}" Content="{Binding Label}" ToolTip="{Binding Detail}" />
+          <CheckBox MinHeight="26" IsChecked="{Binding Selected}" Content="{Binding Label}" ToolTip="{Binding Detail}" />
         </DataTemplate>
       </ListBox.ItemTemplate>
     </ListBox>
@@ -100,31 +111,30 @@
         <RowDefinition Height="Auto" />
         <RowDefinition Height="Auto" />
         <RowDefinition Height="Auto" />
+        <RowDefinition Height="Auto" />
       </Grid.RowDefinitions>
       <TextBlock Text="Save to" VerticalAlignment="Center" Margin="0,0,10,0" />
       <DockPanel Grid.Column="1" Grid.ColumnSpan="3">
         <Button DockPanel.Dock="Right" Content="Browse…" Margin="6,0,0,0" Padding="10,3" Click="Browse_Click" />
         <TextBox x:Name="FolderBox" AutomationProperties.Name="Save to" ToolTip="Leave empty to use Haul's download folder (sorted by category if that's on in Settings)." />
       </DockPanel>
-      <TextBlock Grid.Row="1" Text="Category" VerticalAlignment="Center" Margin="0,8,10,0" />
-      <ComboBox Grid.Row="1" Grid.Column="1" x:Name="CategoryBox" AutomationProperties.Name="Category" Margin="0,8,12,0" />
-      <TextBlock Grid.Row="1" Grid.Column="2" Text="Queue" VerticalAlignment="Center" Margin="0,8,10,0" />
-      <ComboBox Grid.Row="1" Grid.Column="3" x:Name="QueueBox" AutomationProperties.Name="Queue" Margin="0,8,0,0" DisplayMemberPath="Name" />
-      <CheckBox Grid.Row="2" Grid.ColumnSpan="4" x:Name="SkipExistingBox" Margin="0,10,0,0" IsChecked="True"
+      <TextBlock x:Name="FolderHint" Grid.Row="1" Grid.Column="1" Grid.ColumnSpan="3" Foreground="{DynamicResource SubtleFg}" FontSize="12" Margin="0,3,0,0"
+                 TextWrapping="Wrap" Text="Empty = Haul's download folder." />
+      <TextBlock Grid.Row="2" Text="Category" VerticalAlignment="Center" Margin="0,8,10,0" />
+      <ComboBox Grid.Row="2" Grid.Column="1" x:Name="CategoryBox" AutomationProperties.Name="Category" Margin="0,8,12,0" />
+      <TextBlock Grid.Row="2" Grid.Column="2" Text="Queue" VerticalAlignment="Center" Margin="0,8,10,0" />
+      <ComboBox Grid.Row="2" Grid.Column="3" x:Name="QueueBox" AutomationProperties.Name="Queue" Margin="0,8,0,0" DisplayMemberPath="Name" />
+      <CheckBox Grid.Row="3" Grid.ColumnSpan="4" x:Name="SkipExistingBox" Margin="0,10,0,0" IsChecked="True"
                 Content="Leave out links that are already in Haul's list" />
     </Grid>
   </Grid>
     </ScrollViewer>
-    <DockPanel Grid.Row="1" Margin="20,14,20,20">
-      <TextBlock x:Name="FolderHint" Foreground="{DynamicResource SubtleFg}" FontSize="12" VerticalAlignment="Center" TextWrapping="Wrap"
-                 Text="Empty = Haul's download folder." DockPanel.Dock="Left" MaxWidth="260" />
-      <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+    <StackPanel Grid.Row="1" Orientation="Horizontal" HorizontalAlignment="Right" Margin="20,14,20,20">
         <Button x:Name="AddButton" Content="Add to queue" Padding="14,5" IsDefault="True" Click="Add_Click" IsEnabled="False"
                 ToolTip="Add them waiting; they start when the queue starts (Start queue, or the scheduler)." />
         <Button x:Name="StartButton" Content="Add and start" Padding="14,5" Margin="8,0,0,0" Click="Start_Click" IsEnabled="False"
                 ToolTip="Add them and start downloading (a few at a time, as set in Settings)." />
         <Button Content="Cancel" Padding="14,5" Margin="8,0,0,0" IsCancel="True" Click="Cancel_Click" />
-      </StackPanel>
-    </DockPanel>
+    </StackPanel>
   </Grid>
 </Window>

@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 
 namespace Haul.Core;
@@ -134,8 +135,15 @@ public sealed partial class MediaDownload
         var lines = stderr.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
         string? line = lines.LastOrDefault(l => l.Contains("ERROR")) ?? lines.LastOrDefault();
         if (line is null) return null;
-        return ErrorPrefix().Replace(line.Replace("ERROR: ", ""), "");
+        return LinkPath().Replace(ErrorPrefix().Replace(line.Replace("ERROR: ", ""), ""), "$1$2/…");
     }
+
+    /// <summary>
+    /// Errors end up in downloads.json, errors.log and on screen, and yt-dlp may name a signed stream link in them: only
+    /// the server's name is kept of any link.
+    /// </summary>
+    [GeneratedRegex(@"(https?://)(?:[^\s/?#'""<>@]*@)?([^\s/?#'""<>@]+)[/?#][^\s'""<>]*", RegexOptions.IgnoreCase)]
+    private static partial Regex LinkPath();
 
     [GeneratedRegex(@"\[[a-z:]+\] [\w-]+: ")]
     private static partial Regex ErrorPrefix();
@@ -179,10 +187,10 @@ public sealed partial class MediaDownload
                 // Expired links: look the page up once more and continue where the streams stopped. Otherwise (the site
                 // wants extra checks) yt-dlp knows the site's tricks, so let it try.
                 produced = (IsRefused(e) ? await RetryWithNewLinksAsync(work).ConfigureAwait(false) : null)
-                    ?? await RunWithYtdlpAsync(work, reuseLookup: false).ConfigureAwait(false);
+                    ?? await RunWithYtdlpAsync(work).ConfigureAwait(false);
             }
         }
-        else produced = await RunWithYtdlpAsync(work, reuseLookup: true).ConfigureAwait(false);
+        else produced = await RunStreamedAsync(work).ConfigureAwait(false);
 
         string target = FileNames.Unique(Path.Combine(Directory, FinalName()));
         await FileSystem.MoveWithRetryAsync(produced, target).ConfigureAwait(false);
@@ -238,6 +246,7 @@ public sealed partial class MediaDownload
                 Headers = new Dictionary<string, string>(format.HttpHeaders ?? [], StringComparer.OrdinalIgnoreCase),
                 MaxRequestSize = format.ChunkSize,
                 ResumeKey = $"{Info.Id}-{format.FormatId}",
+                SignedLink = true,
                 StartConnections = StartConnections,
                 Adaptive = Adaptive,
                 Limiters = Limiters,
@@ -333,20 +342,56 @@ public sealed partial class MediaDownload
         return output;
     }
 
-    /// <param name="reuseLookup">
-    /// Give yt-dlp its own answer from the lookup back (through its standard input: signed links belong neither on a command
-    /// line nor on disk), so it starts downloading at once. If the links have expired it looks the page up itself.
+    /// <summary>
+    /// Streamed formats (HLS): yt-dlp downloads them from its own answer to the lookup, so it starts at once. If that
+    /// fails (the links have expired), exactly one more run looks the page up again. That run has its own folder: yt-dlp
+    /// continues a partial file by counting its pieces, and a new lookup may cut the video differently. The first run's
+    /// partial file stays, so after a lost connection "Resume" goes on from there.
+    /// </summary>
+    async Task<string> RunStreamedAsync(string work)
+    {
+        string again = Path.Combine(work, "again");
+        if (System.IO.Directory.Exists(again)) System.IO.Directory.Delete(again, recursive: true);
+        if (Info.Raw is { } raw && WithoutPage(raw) is { } answer)
+        {
+            try { return await RunWithYtdlpAsync(work, answer).ConfigureAwait(false); }
+            catch (HaulException e) when (e.Kind is not (HaulErrorKind.Paused or HaulErrorKind.Cancelled) && !IsPaused
+                && HelperProblem.In(e) is null && Info.WebpageUrl is not null) { }
+            System.IO.Directory.CreateDirectory(again);
+            return await RunWithYtdlpAsync(again).ConfigureAwait(false);
+        }
+        return await RunWithYtdlpAsync(work).ConfigureAwait(false);
+    }
+
+    /// <summary>yt-dlp's answer without the page address: with it, yt-dlp would look the page up again by itself when a link fails.</summary>
+    internal static string? WithoutPage(string raw)
+    {
+        try
+        {
+            if (JsonNode.Parse(raw) is not JsonObject answer) return null;
+            answer.Remove("webpage_url");
+            return answer.ToJsonString();
+        }
+        catch (Exception e) when (e is JsonException or ArgumentException or InvalidOperationException) { return null; }
+    }
+
+    /// <param name="answer">
+    /// yt-dlp's own answer from the lookup, given back through its standard input (signed links belong neither on a command
+    /// line nor on disk). Null: it looks the page up itself.
     /// </param>
-    async Task<string> RunWithYtdlpAsync(string work, bool reuseLookup)
+    async Task<string> RunWithYtdlpAsync(string work, string? answer = null)
     {
         string ytdlp = Tools.Require("yt-dlp");
-        string? answer = reuseLookup ? Info.Raw : null;
         string page = Info.WebpageUrl ?? (answer is not null ? "" : throw HaulException.Tool("No page address to give yt-dlp."));
+        // A finished-looking file may be a half joined one (ffmpeg failed or Haul was stopped); yt-dlp would take it as done.
+        foreach (string old in Finished(work)) File.Delete(old);
         // yt-dlp can't share our limiters, so it gets the strictest limit as it stands now. Its --limit-rate
         // applies to each parallel fragment download separately, so with a limit it fetches one fragment at a time.
         long? limit = Limiters.Select(l => l.BytesPerSecond).Where(r => r > 0).Select(r => (long?)r).Min();
         int parallel = limit is null ? Math.Max(1, Connections) : 1;
         var args = Tools.YtdlpBaseArguments();
+        // By default yt-dlp skips pieces it can't get and still reports success: a video with holes.
+        args.AddRange(["--abort-on-error", "--abort-on-unavailable-fragments"]);
         args.AddRange(["--no-playlist", "--no-warnings", "--newline", "--no-mtime", "-N", parallel.ToString(CultureInfo.InvariantCulture),
             "-P", work, "-o", "output.%(ext)s",
             "--progress-template",
@@ -380,10 +425,13 @@ public sealed partial class MediaDownload
         if (result.ExitCode != 0)
             throw await HelperMonitor.Shared.ExplainAsync(CleanError(result.Stderr) ?? "yt-dlp failed.",
                 Option.Kind == QualityKind.Video ? ["ffmpeg"] : ["ffmpeg", "ffprobe"]).ConfigureAwait(false);
-        string? made = System.IO.Directory.EnumerateFiles(work, "output.*")
-            .FirstOrDefault(f => !f.EndsWith(".part", StringComparison.OrdinalIgnoreCase) && !f.EndsWith(".ytdl", StringComparison.OrdinalIgnoreCase));
-        return made ?? throw HaulException.Tool("yt-dlp finished but no file was produced.");
+        return Finished(work).FirstOrDefault() ?? throw HaulException.Tool("yt-dlp finished but no file was produced.");
     }
+
+    /// <summary>"output.mp4", but not a single stream ("output.f137.mp4") or a partial file ("output.mp4.part-Frag3").</summary>
+    static List<string> Finished(string work) =>
+        [.. System.IO.Directory.EnumerateFiles(work, "output.*").Where(f => Path.GetFileName(f).Split('.') is [_, var ext]
+            && !ext.Equals("part", StringComparison.OrdinalIgnoreCase) && !ext.Equals("ytdl", StringComparison.OrdinalIgnoreCase))];
 
     static double? Number(string s) =>
         double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out double d) ? d : null;

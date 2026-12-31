@@ -69,7 +69,7 @@ public partial class GrabberWindow
         var parts = new List<string>();
         parts.Add(p.LastRun is { } last ? $"Last run {last.LocalDateTime:g}: {p.LastResult}" : "Not run yet.");
         if (p.NextRun() is { } next) parts.Add($"Next run {next.LocalDateTime:g}.");
-        if (p.Seen.Count > 0) parts.Add($"{p.Seen.Count:N0} file(s) already found.");
+        if (p.Seen.Count > 0) parts.Add($"{Shell.Count(p.Seen.Count, "file")} already found.");
         ProjectInfo.Text = string.Join("  ", parts);
     }
 
@@ -271,7 +271,7 @@ public partial class GrabberWindow
                 foreach (var f in result.Files) p.Seen.Add(f.Url.AbsoluteUri);
                 p.Seen.TrimTo(GrabberProjects.MaxSeen);
                 p.LastRun = DateTimeOffset.Now;
-                p.LastResult = $"{result.Files.Count:N0} file(s) found; {added:N0} added by hand.";
+                p.LastResult = $"{Shell.Count(result.Files.Count, "file")} found; {added:N0} added by hand.";
             });
         }
         catch (Exception) { }

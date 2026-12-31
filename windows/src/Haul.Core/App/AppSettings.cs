@@ -201,8 +201,14 @@ public sealed class AppSettings
     public bool SortDescending { get; set; }
     /// <summary>Show videos of one playlist as a collapsible group in the list.</summary>
     public bool GroupPlaylists { get; set; } = true;
-    /// <summary>List columns the user hid (by column key).</summary>
-    public List<string> HiddenColumns { get; set; } = [];
+    /// <summary>List columns not shown (by column key). The usual ones fit the window; a right-click on the titles shows the rest.</summary>
+    public List<string> HiddenColumns { get; set; } = [.. UsuallyHidden];
+    static readonly string[] UsuallyHidden = ["group", "sync", "added"];
+    /// <summary>The widths of Haul 0.1, wider together than the window. Saved when it closed, also if nobody changed them.</summary>
+    static readonly Dictionary<string, double> FirstWidths = new()
+    {
+        ["name"] = 300, ["size"] = 85, ["progress"] = 190, ["speed"] = 90, ["eta"] = 75, ["status"] = 200, ["group"] = 120, ["sync"] = 110, ["added"] = 110,
+    };
     /// <summary>"system", "light" or "dark".</summary>
     public string Theme { get; set; } = "system";
     public List<QueueSettings> Queues { get; set; } = [new()];
@@ -336,6 +342,15 @@ public sealed class AppSettings
         ColumnWidths ??= [];
         HiddenColumns ??= [];
         ColumnOrder ??= [];
+        if (HiddenColumns.Count == 0 && ColumnOrder.Count == 0 && ColumnWidths.Count == FirstWidths.Count
+            && FirstWidths.All(w => ColumnWidths.TryGetValue(w.Key, out double saved) && saved == w.Value))
+        {
+            // Never touched: the new, fitting layout.
+            ColumnWidths = [];
+            HiddenColumns = [.. UsuallyHidden];
+        }
+        // Too narrow for its title "Time left".
+        else if (ColumnWidths.TryGetValue("eta", out double eta) && eta == FirstWidths["eta"]) ColumnWidths["eta"] = 95;
         Quota ??= new QuotaSettings();
         Quota.MegaBytes = Math.Clamp(Quota.MegaBytes, 1, 10_000_000);
         Quota.Minutes = Math.Clamp(Quota.Minutes, 1, 60 * 24 * 31);

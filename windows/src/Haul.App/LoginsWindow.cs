@@ -34,10 +34,11 @@ public sealed class LoginsWindow : Window
         WindowStartupLocation = WindowStartupLocation.CenterOwner;
 
         var grid = new GridView();
-        grid.Columns.Add(new GridViewColumn { Header = "Site", Width = 300, DisplayMemberBinding = new System.Windows.Data.Binding(nameof(Row.Site)) });
+        grid.Columns.Add(new GridViewColumn { Header = "Site", Width = 260, DisplayMemberBinding = new System.Windows.Data.Binding(nameof(Row.Site)) });
         grid.Columns.Add(new GridViewColumn { Header = "User name", Width = 150, DisplayMemberBinding = new System.Windows.Data.Binding(nameof(Row.UserName)) });
-        grid.Columns.Add(new GridViewColumn { Header = "Sent over", Width = 110, DisplayMemberBinding = new System.Windows.Data.Binding(nameof(Row.Connections)) });
+        grid.Columns.Add(new GridViewColumn { Header = "Sent over", Width = 130, DisplayMemberBinding = new System.Windows.Data.Binding(nameof(Row.Connections)) });
         _list.View = grid;
+        Shell.FillWithFirstColumn(_list, grid, 120);
         System.Windows.Automation.AutomationProperties.SetAutomationId(_list, "LoginsList");
         System.Windows.Automation.AutomationProperties.SetName(_list, "Site logins");
         _list.MouseDoubleClick += (_, _) => Edit();

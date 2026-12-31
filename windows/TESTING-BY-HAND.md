@@ -16,7 +16,7 @@ person on a real Windows 10 or 11 PC. Tick each box; note anything confusing, sl
   1. Click your browser. Haul copies the location of the extension folder and opens the browser.
   2. Go to the browser's extensions page: click the address bar, type `chrome://extensions` and press Enter (in
      Edge: `edge://extensions`). Skip this if the page is already open.
-  3. Turn on "Developer mode". In Chrome the switch is at the top right; in Edge it's on the left, near the bottom.
+  3. Turn on "Developer mode". In Chrome the switch is at the top right; in Edge it's on the left, near the bottom (maximize the Edge window if you don't see it).
   4. Click "Load unpacked". In the window that opens, click the "Folder:" box at the bottom, press Ctrl+A, then Ctrl+V,
      and click "Select Folder".
 

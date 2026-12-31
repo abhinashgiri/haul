@@ -148,7 +148,7 @@ public static class ExtensionSetupText
 {
     public const string Step1 = "Click your browser. Haul copies the location of the extension folder and opens the browser.";
     public const string Step2 = "Go to the browser's extensions page: click the address bar, type chrome://extensions and press Enter (in Edge: edge://extensions). Skip this if the page is already open.";
-    public const string Step3 = "Turn on “Developer mode”. In Chrome the switch is at the top right; in Edge it's on the left, near the bottom.";
+    public const string Step3 = "Turn on “Developer mode”. In Chrome the switch is at the top right; in Edge it's on the left, near the bottom (maximize the Edge window if you don't see it).";
     public const string Step4 = "Click “Load unpacked”. In the window that opens, click the “Folder:” box at the bottom, press Ctrl+A, then Ctrl+V, and click “Select Folder”.";
     public const string NoItems = "“No items match your search”? The location went into the Search box at the top right. Click Cancel, click “Load unpacked” again, and use the “Folder:” box at the bottom.";
     public const string ManifestMissing = "“Manifest file is missing or unreadable”? A different folder was picked. Click “Copy location” in Haul, then do step 4 again.";

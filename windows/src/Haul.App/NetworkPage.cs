@@ -165,9 +165,9 @@ public sealed class NetworkPage : StackPanel
     static Grid Row(string label, UIElement control)
     {
         var g = new Grid { Margin = new Thickness(0, 4, 0, 4) };
-        g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(176) });
+        g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(188) });
         g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        g.Children.Add(new TextBlock { Text = label, VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.Wrap });
+        g.Children.Add(new TextBlock { Text = label, VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 12, 0) });
         Grid.SetColumn((FrameworkElement)control, 1);
         g.Children.Add(control);
         Shell.NameAfterLabel(control, label);

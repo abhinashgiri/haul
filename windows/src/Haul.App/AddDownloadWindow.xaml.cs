@@ -148,7 +148,7 @@ public partial class AddDownloadWindow : Window
                 _playlist.Clear();
                 for (int i = 0; i < entries.Count; i++) _playlist.Add(new PlaylistPick(entries[i], i + 1));
                 PlaylistList.Items.Refresh();
-                PlaylistTitle.Text = $"{title} — {entries.Count} videos";
+                PlaylistTitle.Text = $"{title} — {Shell.Count(entries.Count, "video")}";
                 _playlistTitle = title;
                 ShowMode(entries.Count > 0 ? Mode.Playlist : Mode.None);
                 PlaylistQuality_Changed(this, null!);

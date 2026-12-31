@@ -89,20 +89,18 @@ public static partial class Shell
         catch (Exception) { }
     }
 
-    /// <summary>
-    /// Makes sure a folder the user typed exists. False when it can't be used, also for "Downloads" without a drive: that
-    /// would end up inside Haul's own program folder.
-    /// </summary>
-    public static bool UsableFolder(string? folder)
-    {
-        try
-        {
-            if (string.IsNullOrWhiteSpace(folder) || !Path.IsPathFullyQualified(folder.Trim())) return false;
-            Directory.CreateDirectory(folder.Trim());
-            return true;
-        }
-        catch (Exception) { return false; }
-    }
+    /// <summary>Makes sure a folder the user typed exists and Haul can save in it.</summary>
+    public static bool UsableFolder(string? folder) => Haul.Core.App.FolderCheck.CanSaveIn(folder);
+
+    /// <summary>The first column takes the room the others leave, so the list needs no horizontal scroll bar.</summary>
+    public static void FillWithFirstColumn(ListView list, GridView view, double least) => list.SizeChanged += (_, _) =>
+        view.Columns[0].Width = Math.Max(least, Math.Floor(list.ActualWidth) - 24 - view.Columns.Skip(1).Sum(c => c.Width));
+
+    /// <summary>"1 file", "2 files".</summary>
+    public static string Count(long n, string one) => n == 1 ? "1 " + one : $"{n:N0} {one}s";
+
+    /// <summary>Room on the right of a scrolling page: the Fluent theme draws the scroll bar over the page.</summary>
+    public const double ScrollBarRoom = 16;
 
     /// <summary>A name for a menu item or button: "_" would otherwise be taken as the access key and disappear.</summary>
     public static string MenuText(string name) => name.Replace("_", "__");

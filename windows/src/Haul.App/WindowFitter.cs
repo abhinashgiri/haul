@@ -115,14 +115,28 @@ public sealed class WindowFitter
 
     static void Set(double now, double wanted, Action<double> set) { if (now != wanted) set(wanted); }
 
+    /// <summary>The open windows in the lower right corner (only used on the UI thread).</summary>
+    static readonly List<WindowFitter> LowerRight = [];
+
     void PlaceInCorner()
     {
         if (_corner == Corner.None || GetWindowRect(_hwnd, out var r) == 0) return;
         if (Monitors().FirstOrDefault(m => m.Primary) is not { Scale: > 0 } primary) return;
-        double right = primary.Work.Right - (r.Right - r.Left) - _marginX * primary.Scale;
-        double top = _corner == Corner.TopRight ? primary.Work.Top + _marginY * primary.Scale
-            : primary.Work.Bottom - (r.Bottom - r.Top) - _marginY * primary.Scale;
-        MoveTo(_hwnd, right, top);
+        double marginX = _marginX * primary.Scale, marginY = _marginY * primary.Scale;
+        if (_corner == Corner.TopRight)
+        {
+            MoveTo(_hwnd, primary.Work.Right - (r.Right - r.Left) - marginX, primary.Work.Top + marginY);
+            return;
+        }
+        // Several files can finish while the first box is still open: each new one goes above the others.
+        var area = Box.FromEdges(primary.Work.Left, primary.Work.Top, primary.Work.Right - marginX, primary.Work.Bottom - marginY);
+        var taken = new List<Box>();
+        foreach (var other in LowerRight)
+            if (GetWindowRect(other._hwnd, out var o) != 0) taken.Add(Box.FromEdges(o.Left, o.Top, o.Right, o.Bottom));
+        var place = WindowPlacement.Stack(r.Right - r.Left, r.Bottom - r.Top, area, taken, 8 * primary.Scale);
+        MoveTo(_hwnd, place.Left, place.Top);
+        LowerRight.Add(this);
+        _window.Closed += (_, _) => LowerRight.Remove(this);
     }
 
     // MARK: Used by the main window to remember its place

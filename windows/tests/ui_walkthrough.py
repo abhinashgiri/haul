@@ -593,6 +593,11 @@ def layout_problems(root, scale=1.0, measure=None):
     def walk(node, viewer, path):
         for c in node.children:
             shown = not empty(c.rect)
+            if c.cls == "ScrollViewer" and not shown:
+                # A page that isn't open (the grabber's other steps): UI Automation can keep the places of what is in it.
+                if not c.offscreen:
+                    notes.append("a scrolling page without a size: not checked")
+                continue
             box = viewer or root
             if shown and c.offscreen:
                 # Not shown at all (a hidden panel keeps its old rectangle), or scrolled out of view.
@@ -973,6 +978,28 @@ def find_anywhere(timeout=10, **criteria):
     return wait_until(look, timeout, interval=0.4)
 
 
+def in_front():
+    """For the log: clicks and keys go nowhere if another program (or the sign-in screen) has them."""
+    h = user32.GetForegroundWindow()
+    p = wintypes.POINT()
+    user32.GetCursorPos(ctypes.byref(p))
+    print(f"   in front: {window_text(h)!r} ({window_class(h) if h else 'no window'}, {'Haul' if h and window_pid(h) == pid() else 'not Haul'}); "
+          f"mouse at {p.x}, {p.y}", flush=True)
+
+
+def button(hwnd, title, timeout=15):
+    """A button in the window itself, not the one in its title bar ("Close" is the name of both)."""
+    return child(hwnd, timeout=timeout, title=title, control_type="Button", class_name="Button")
+
+
+def edit_named(hwnd, name, timeout=10):
+    """A text box by its name. (pywinauto's title= compares a text box's contents instead.)"""
+    found = wait_until(lambda: next((e for e in ui(hwnd).wrapper_object().descendants(control_type="Edit") if e.element_info.name == name), None), timeout)
+    if not found:
+        raise StepFailed(f"text box {name!r} not found")
+    return found
+
+
 def click(element):
     """A real mouse click, like a person; Invoke if that isn't possible."""
     try:
@@ -1025,7 +1052,7 @@ def close_complete_boxes(count, timeout=30, screenshot=None):
         if screenshot and closed == 0:
             shot(screenshot, box)
         try:
-            click(child(box, title="Close", control_type="Button", timeout=5))
+            click(button(box, "Close", timeout=5))
         except Exception:
             user32.PostMessageW(box, WM_CLOSE, 0, 0)
         gone(box, 5)
@@ -1199,11 +1226,15 @@ def run(title, fn, functional=True, needs_haul=True):
             fn(step)
         except Skip as e:
             step.skipped = str(e)
-        except StepFailed:
+        except StepFailed as e:
+            if not step.failures:       # raised by a helper such as open_add, which has no step to write it down in
+                step.expect(False, str(e) or "the step stopped")
+            in_front()
             shot(f"fail-{title}")
         except Exception as e:
             step.expect(False, f"{type(e).__name__}: {e}")
             traceback.print_exc()
+            in_front()
             shot(f"fail-{title}")
     if haul[0] is not None and haul[0].poll() is None:
         check_error_windows(step)
@@ -1543,7 +1574,7 @@ def site_logins(step):
         click(child(ask, title="Yes", control_type="Button"))
         step.expect(bool(wait_until(lambda: not listed(), 10)), "the login is gone from the list")
         step.expect(f"Haul:{site}" not in cmdkey_list(), "and from Credential Manager")
-    click(child(logins, title="Close", control_type="Button", found_index=0))
+    click(button(logins, "Close"))
     step.expect(gone(logins), "Close closes Site logins")
     click(child(settings, title="Cancel", control_type="Button"))
 
@@ -1620,6 +1651,13 @@ def batch(step):
     for i in (1, 2, 3):
         step.expect(bool(wait_until(lambda: finished(DOWNLOADS, f"batch{i}.bin", os.path.join(SERVED, f"batch{i}.bin")), 60)),
                     f"batch{i}.bin downloaded byte-identical")
+    # One box per file, all open now: each must have a place of its own.
+    boxes = wait_until(lambda: (lambda b: b if len(b) == 3 else None)([h for h, t, _ in top_windows(pid()) if t == "Download complete"]), 10) or []
+    places = [rect_of(h) for h in boxes]
+    covered = [(p, q) for i, p in enumerate(places) for q in places[i + 1:]
+               if min(p[2], q[2]) > max(p[0], q[0]) and min(p[3], q[3]) > max(p[1], q[1])]
+    if step.warn(len(boxes) == 3, f"three Download complete boxes are open ({len(boxes)})"):
+        step.warn(not covered, f"they don't cover each other: {places}")
     close_complete_boxes(3, timeout=20)
     time.sleep(0.5)
     shot("main-window-after-batch", main_hwnd[0])
@@ -1951,6 +1989,12 @@ def get_text(hwnd, auto_id):
 def menu_click(step, title=None, auto_id=None, timeout=8):
     criteria = {"auto_id": auto_id} if auto_id else {"title": title, "control_type": "MenuItem"}
     found = step.require(find_anywhere(timeout=timeout, **criteria), f"menu item {auto_id or title}")
+    if found.element_info.element.CurrentIsOffscreen or found.rectangle().bottom > work_area(main_hwnd[0])[3]:
+        # A menu longer than the screen scrolls; a click where the item would be lands somewhere else.
+        step.warn(False, f"menu item {auto_id or title} is below the edge of the screen: the menu has to be scrolled")
+        found.set_focus()
+        time.sleep(0.4)
+        found = step.require(find_anywhere(timeout=timeout, **criteria), "it's still there after scrolling")
     click(found)
 
 
@@ -2084,7 +2128,8 @@ def folder_shown(step):
     shown = add_link(step, f"{BASE}/move2.bin")   # the folder box isn't touched this time
     print(f"   the dialog now suggests {shown}", flush=True)
     step.expect(wait_until(lambda: finished(shown, "move2.bin", served("move2.bin")), 30), f"the next file lands in the folder the dialog showed ({shown})")
-    saved = (item("move2.bin") or {}).get("savedPath") or ""
+    # The list is written to disk a moment after the file is complete.
+    saved = wait_until(lambda: (item("move2.bin") or {}).get("savedPath"), 10) or ""
     step.expect(os.path.normcase(os.path.dirname(saved)) == os.path.normcase(shown), f"and Haul's list says so too ({saved})")
 
 
@@ -2196,13 +2241,13 @@ def bad_folders(step):
             click(child(add, auto_id="CancelButton"))
             gone(add)
         step.expect(not items(), "nothing was added")
-        # An existing folder without write permission: refused at once, or a failed download that says why.
+        # An existing folder without write permission: refused at once (Haul tries it with a temporary file).
         add = open_add()
         check_link(step, add, f"{BASE}/move4.bin")
         set_text(add, "FolderBox", locked)
         click(child(add, auto_id="StartButton"))
         outcome = wait_until(lambda: "box" if find_top(cls_re=r"^#32770$", timeout=0) else "row" if state("move4.bin") == "Failed" else None, 60)
-        if step.warn(outcome == "box", f"the Add dialog refuses a folder without write permission (instead: {outcome})"):
+        if step.expect(outcome == "box", f"the Add dialog refuses a folder without write permission (instead: {outcome})"):
             answer_box(step, "can't save to that folder", "OK", "Haul's message")
             click(child(add, auto_id="CancelButton"))
         else:
@@ -2349,8 +2394,8 @@ def scheduler_runs(step):
     box = child(settings, title="Start this queue by itself at a set time", control_type="CheckBox")
     if box.get_toggle_state() != 1:
         box.toggle()
-    child(settings, title="Start at (e.g. 02:00)", control_type="Edit").iface_value.SetValue(start)
-    child(settings, title="Stop at (empty = run until done)", control_type="Edit").iface_value.SetValue(stop)
+    edit_named(settings, "Start at (e.g. 02:00)").iface_value.SetValue(start)
+    edit_named(settings, "Stop at (empty = run until done)").iface_value.SetValue(stop)
     shot("queue-schedule-set", settings)
     click(child(settings, title="Save", control_type="Button"))
     step.require(gone(settings), f"start {start}, stop {stop} is saved")
@@ -2533,22 +2578,27 @@ def second_launch(step):
 
 def focused():
     """(kind, name) of the element with the keyboard focus."""
+    return focus()[1:]
+
+
+def focus():
+    """(an id of its own, kind, name): two controls can have the same name, for example "Browse…"."""
     from pywinauto.uia_defines import IUIA
     e = IUIA().iuia.GetFocusedElement()
-    return UIA_TYPES.get(e.CurrentControlType, "?"), (e.CurrentName or e.CurrentAutomationId or e.CurrentClassName or "?")[:50]
+    return tuple(e.GetRuntimeId()), UIA_TYPES.get(e.CurrentControlType, "?"), (e.CurrentName or e.CurrentAutomationId or e.CurrentClassName or "?")[:50]
 
 
-def tab_order(limit=45):
-    """Presses Tab until the focus is back where it began."""
-    seen = [focused()]
+def tab_order(limit=70):
+    """Presses Tab until the focus comes to a control it was on before."""
+    seen = [focus()]
     for _ in range(limit):
         send_keys("{TAB}")
         time.sleep(0.06)
-        now = focused()
-        if now == seen[0] or (len(seen) > 4 and now == seen[1]):
+        now = focus()
+        if now[0] in [s[0] for s in seen]:
             break
         seen.append(now)
-    return seen
+    return [s[1:] for s in seen]
 
 
 def check_tabbing(step, what, buttons):
@@ -2605,7 +2655,7 @@ def keyboard(step):
         message_free()
     settings = open_settings()
     front(settings)
-    settings_tab(settings, "general")
+    settings_tab(settings, "general").set_focus()      # the first control: buttons before the fields would show
     check_tabbing(step, "Settings", ["Save", "Cancel"])
     esc(settings, "Settings")
     click(main_menu("MenuTasks", "MenuBatch"))
@@ -2613,7 +2663,7 @@ def keyboard(step):
     if w:
         set_text(w, "PatternBox", f"{BASE}/batch[1-3].bin")
         wait_until(lambda: usable(w, "StartButton"), 10)
-        child(w, auto_id="PatternBox").set_focus()
+        child(w, title="Numbered files (pattern)", control_type="TabItem").set_focus()     # the window's first control
         check_tabbing(step, "Batch window", ["Add to queue", "Add and start", "Cancel"])
         esc(w, "the batch window")
     click(main_menu("MenuTasks", "MenuGrabber"))
@@ -2829,7 +2879,7 @@ def look_start(colours):
         box = step.require(find_top(title="Download complete", timeout=30), "the Download complete box shows")
         time.sleep(1)
         shot(f"{colours}-download-complete", box)
-        click(child(box, title="Close", control_type="Button"))
+        click(button(box, "Close"))
         gone(box)
         cli("/d", f"{BASE}/no-such-file.bin", "/n")
         cli("/d", f"{SLOW}/slow1.bin", "/a", "/n")

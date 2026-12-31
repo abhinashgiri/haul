@@ -98,8 +98,8 @@ jobs:
         shell: pwsh
         run: |
           $env:PATH = "$PWD\vendor\win-x64;$env:PATH"   # our ffmpeg, for the tests that finish a real video
-          ffmpeg -hide_banner -version | Select-Object -First 1
-          if ($LASTEXITCODE -ne 0) { throw "no ffmpeg for the tests" }
+          $ffmpeg = (Get-Command ffmpeg -ErrorAction SilentlyContinue).Source
+          if ($ffmpeg -notlike "*\vendor\*") { throw "our ffmpeg is not the one the tests would use: $ffmpeg" }
           dotnet test tests/Haul.Core.Tests -c Release --logger "console;verbosity=normal"
 
       - name: Publish self-contained haul.exe (x64, ARM64, x86)
@@ -223,8 +223,8 @@ jobs:
         shell: pwsh
         run: |
           $env:PATH = "$PWD\vendor\win-arm64;$env:PATH"   # our ffmpeg, for the tests that finish a real video
-          ffmpeg -hide_banner -version | Select-Object -First 1
-          if ($LASTEXITCODE -ne 0) { throw "no ffmpeg for the tests" }
+          $ffmpeg = (Get-Command ffmpeg -ErrorAction SilentlyContinue).Source
+          if ($ffmpeg -notlike "*\vendor\*") { throw "our ffmpeg is not the one the tests would use: $ffmpeg" }
           dotnet test tests/Haul.Core.Tests -c Release --logger "console;verbosity=normal"
       - name: haul.exe end to end, ARM64
         shell: pwsh

@@ -221,7 +221,7 @@ public partial class BatchWindow : Window
     }
 
     string FileSummary() => _fileImport is null || _fileName is null ? "" :
-        $"# {_fileName}: {_fileImport.Links.Count:N0} links (edit this text to type your own links instead)\r\n" +
+        $"# {_fileName}: {Shell.Count(_fileImport.Links.Count, "link")} (edit this text to type your own links instead)\r\n" +
         string.Join("\r\n", _fileImport.Links.Take(200).Select(l => l.Url)) + (_fileImport.Links.Count > 200 ? "\r\n# …" : "");
 
     void Paste_Click(object sender, RoutedEventArgs e)

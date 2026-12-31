@@ -72,6 +72,42 @@ public static class WindowPlacement
     }
 
     /// <summary>
+    /// The new width of the column that takes the free room of a list, after the list or the other columns changed. It
+    /// keeps filling a list it filled, and shrinks (not below <paramref name="least"/>) before a scroll bar is needed.
+    /// Columns the user made wider than the list, or left short of its edge, stay as they are.
+    /// </summary>
+    public static double FillColumn(double width, double othersBefore, double roomBefore, double others, double room, double least)
+    {
+        double free = Math.Max(least, room - others);
+        double total = width + othersBefore;
+        bool squeezed = width <= least + 0.5 && total >= roomBefore - 2;   // at its least because there was no room
+        if (total > roomBefore + 2 && !squeezed) return width;
+        bool filled = squeezed || total >= roomBefore - 2;
+        return filled ? free : Math.Min(width, free);
+    }
+
+    /// <summary>
+    /// Where a box in the lower right corner goes when others are already there: above them, then in a column to their
+    /// left; with the screen full, a little up and left of the corner for each one, so every title stays visible.
+    /// </summary>
+    public static Box Stack(double width, double height, Box area, IReadOnlyList<Box> taken, double gap)
+    {
+        for (double right = area.Right; right - width >= area.Left; right -= width + gap)
+        {
+            double bottom = area.Bottom;
+            while (bottom - height >= area.Top)
+            {
+                var place = new Box(right - width, bottom - height, width, height);
+                var inTheWay = taken.Where(t => t.Overlap(place) > 0).ToList();
+                if (inTheWay.Count == 0) return place;
+                bottom = inTheWay.Min(t => t.Top) - gap;
+            }
+        }
+        double step = 2 * gap * (taken.Count % 10 + 1);
+        return Fit(new Box(area.Right - width - step, area.Bottom - height - step, width, height), area);
+    }
+
+    /// <summary>
     /// The full column order after the user dragged a column header: the shown columns in their new order, hidden ones
     /// staying at their places.
     /// </summary>

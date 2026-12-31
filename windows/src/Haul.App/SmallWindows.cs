@@ -130,6 +130,7 @@ public sealed class PropertiesWindow : Window
             Grid.SetRow(value, r);
             Grid.SetColumn(value, 1);
             grid.Children.Add(value);
+            Shell.NameAfterLabel(value, label);
         }
         TextBox ReadOnly(string text) => new() { Text = text, IsReadOnly = true, BorderThickness = new Thickness(0), Background = Brushes.Transparent, TextWrapping = TextWrapping.Wrap };
 
@@ -174,13 +175,18 @@ public sealed class PropertiesWindow : Window
         if (item.Kind == DownloadKind.File)
         {
             var sync = new StackPanel();
-            keep = new CheckBox { Content = "Keep this file up to date (download it again when it changes on the server)", IsChecked = item.KeepsInSync };
+            const string keepText = "Keep this file up to date (download it again when it changes on the server)";
+            keep = new CheckBox { Content = new TextBlock { Text = keepText, TextWrapping = TextWrapping.Wrap }, IsChecked = item.KeepsInSync };
+            System.Windows.Automation.AutomationProperties.SetName(keep, keepText);
             sync.Children.Add(keep);
-            var options = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(20, 6, 0, 0) };
-            options.Children.Add(new TextBlock { Text = "Check", VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 0) });
+            var options = new StackPanel { Margin = new Thickness(28, 6, 0, 0) };
+            var how = new StackPanel { Orientation = Orientation.Horizontal };
+            how.Children.Add(new TextBlock { Text = "Check", VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 0) });
             interval = SyncIntervals.Combo(item.Sync?.IntervalMinutes);
-            options.Children.Add(interval);
-            backup = new CheckBox { Content = "Keep the previous version", IsChecked = item.Sync?.KeepBackup ?? app.Settings.Current.Sync.KeepBackup, Margin = new Thickness(12, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
+            System.Windows.Automation.AutomationProperties.SetName(interval, "Check");
+            how.Children.Add(interval);
+            options.Children.Add(how);
+            backup = new CheckBox { Content = "Keep the previous version", IsChecked = item.Sync?.KeepBackup ?? app.Settings.Current.Sync.KeepBackup, Margin = new Thickness(0, 4, 0, 0) };
             options.Children.Add(backup);
             sync.Children.Add(options);
             if (item.Sync is { } info)
@@ -193,7 +199,7 @@ public sealed class PropertiesWindow : Window
                 if (lines.Count > 0)
                 {
                     var t = Shell.Text(string.Join("\n", lines), 12, subtle: true);
-                    t.Margin = new Thickness(20, 6, 0, 0);
+                    t.Margin = new Thickness(28, 6, 0, 0);
                     sync.Children.Add(t);
                 }
             }
@@ -207,7 +213,7 @@ public sealed class PropertiesWindow : Window
                         MessageBoxButton.OK, MessageBoxImage.Information);
                 });
                 now.HorizontalAlignment = HorizontalAlignment.Left;
-                now.Margin = new Thickness(20, 8, 0, 0);
+                now.Margin = new Thickness(28, 8, 0, 0);
                 sync.Children.Add(now);
             }
             void Toggle() => options.IsEnabled = keep.IsChecked == true;
@@ -242,6 +248,7 @@ public sealed class PropertiesWindow : Window
                 Close();
             }, isDefault: true),
             Shell.Button("Cancel", Close, isCancel: true));
+        grid.Margin = new Thickness(0, 0, Shell.ScrollBarRoom, 0);
         var panel = Shell.AboveButtons(new ScrollViewer { Content = grid, Focusable = false, VerticalScrollBarVisibility = ScrollBarVisibility.Auto }, buttons);
         panel.Margin = new Thickness(20);
         Content = panel;
@@ -287,7 +294,7 @@ public sealed class WhenDoneWindow : Window
             WhenDoneAction.Sleep => "put the PC to sleep",
             WhenDoneAction.Hibernate => "hibernate the PC",
             WhenDoneAction.Shutdown => "shut down the PC",
-            _ => "close Haul",
+            _ => "close",
         };
         var countdown = Shell.Text("", 13);
         void Refresh() => countdown.Text = $"Haul will {what} in {_left} seconds.";
@@ -435,9 +442,10 @@ public sealed class ZipPreviewWindow : Window
         GridViewColumn Col(string header, string path, double width) => new() { Header = header, Width = width, DisplayMemberBinding = new System.Windows.Data.Binding(path) };
         view.Columns.Add(Col("Name", nameof(Row.Name), 330));
         view.Columns.Add(Col("Size", nameof(Row.Size), 90));
-        view.Columns.Add(Col("Date", nameof(Row.Modified), 120));
-        view.Columns.Add(Col("", nameof(Row.Note), 70));
+        view.Columns.Add(Col("Date", nameof(Row.Modified), 165));
+        view.Columns.Add(Col("", nameof(Row.Note), 100));
         list.View = view;
+        Shell.FillWithFirstColumn(list, view, 140);
         var root = new DockPanel { Margin = new Thickness(16) };
         DockPanel.SetDock(status, Dock.Top);
         root.Children.Add(status);
@@ -460,7 +468,7 @@ public sealed class ZipPreviewWindow : Window
                 int files = listing.Entries.Count(e => !e.IsFolder);
                 long total = ZipSummary.UnpackedSize(listing.Entries);   // saturating: sizes come from the server
                 bool encrypted = listing.Entries.Any(e => e.IsEncrypted);
-                status.Text = $"{files} file(s), {Format.Bytes(total)} when unpacked"
+                status.Text = $"{Shell.Count(files, "file")}, {Format.Bytes(total)} when unpacked"
                     + (listing.FileSize is { } z ? $" · {ZipSummary.Size(z)} to download" : "")
                     + (encrypted ? " · 🔒 some files need a password to unpack" : "")
                     + (string.IsNullOrWhiteSpace(listing.Comment) ? "" : "\nComment: " + listing.Comment.Trim());

@@ -210,4 +210,95 @@ public class AppCoreTestsWindowBugs
         Assert.Equal(DownloadState.Paused, f.State(a.Id));
         Assert.Equal(DownloadState.Queued, f.State(b.Id));   // continues at the next start
     }
+
+    [Theory]
+    [InlineData(260, 610, 870, 610, 1000, 390)]   // filled the list: keeps filling it when the window grows
+    [InlineData(260, 610, 870, 610, 800, 190)]    // and gives room when it shrinks
+    [InlineData(260, 610, 870, 610, 600, 160)]    // never below its least
+    [InlineData(160, 610, 600, 610, 870, 260)]    // and comes back from there
+    [InlineData(260, 610, 870, 735, 870, 160)]    // another column is shown
+    [InlineData(200, 610, 870, 610, 1000, 200)]   // the user left room at the edge: unchanged
+    [InlineData(200, 610, 870, 610, 790, 180)]    // unless it doesn't fit any more
+    [InlineData(500, 610, 870, 610, 1000, 500)]   // the user made it wider than the list: unchanged
+    public void NameColumnTakesTheFreeRoom(double width, double othersBefore, double roomBefore, double others, double room, double expected) =>
+        Assert.Equal(expected, WindowPlacement.FillColumn(width, othersBefore, roomBefore, others, room, 160));
+
+    [Fact]
+    public void BoxesInTheCornerDoNotCoverEachOther()
+    {
+        var area = new Box(0, 0, 1350, 704);
+        var open = new List<Box>();
+        for (int i = 0; i < 6; i++)
+        {
+            var place = WindowPlacement.Stack(520, 210, area, open, 8);
+            Assert.True(area.Contains(place));
+            Assert.All(open, o => Assert.Equal(0, o.Overlap(place)));
+            open.Add(place);
+        }
+        Assert.Equal(new Box(830, 494, 520, 210), open[0]);
+        Assert.Equal(new Box(830, 276, 520, 210), open[1]);
+        // The screen is full: still inside, and not exactly on another one.
+        var next = WindowPlacement.Stack(520, 210, area, open, 8);
+        Assert.True(area.Contains(next));
+        Assert.DoesNotContain(next, open);
+        // A closed box leaves its place to the next one.
+        var first = open[0];
+        open.RemoveAt(0);
+        Assert.Equal(first, WindowPlacement.Stack(520, 210, area, open, 8));
+    }
+
+    [Fact]
+    public void UntouchedOldColumnsGetTheFittingLayoutOthersStay()
+    {
+        Dictionary<string, double> Old() => new()
+        {
+            ["name"] = 300, ["size"] = 85, ["progress"] = 190, ["speed"] = 90, ["eta"] = 75, ["status"] = 200, ["group"] = 120, ["sync"] = 110, ["added"] = 110,
+        };
+        AppSettings Load(Dictionary<string, double> widths)
+        {
+            string dir = Directory.CreateTempSubdirectory("haul-columns").FullName;
+            try
+            {
+                string file = Path.Combine(dir, "settings.json");
+                File.WriteAllText(file, System.Text.Json.JsonSerializer.Serialize(new { columnWidths = widths, hiddenColumns = Array.Empty<string>() }));
+                return new SettingsStore(file).Current;
+            }
+            finally { Directory.Delete(dir, true); }
+        }
+        var untouched = Load(Old());
+        Assert.Empty(untouched.ColumnWidths);
+        Assert.Equal(["group", "sync", "added"], untouched.HiddenColumns);
+        var changed = Old();
+        changed["name"] = 350;
+        var kept = Load(changed);
+        Assert.Equal(350, kept.ColumnWidths["name"]);
+        Assert.Equal(95, kept.ColumnWidths["eta"]);
+        Assert.Empty(kept.HiddenColumns);
+    }
+
+    [Fact]
+    public void AFolderIsTriedWithARealFileThatIsRemovedAgain()
+    {
+        string dir = Directory.CreateTempSubdirectory("haul-folder").FullName;
+        try
+        {
+            string made = Path.Combine(dir, "new", "Téléchargements 1");
+            Assert.True(FolderCheck.CanSaveIn("  " + made + " "));
+            Assert.True(Directory.Exists(made));
+            Assert.Empty(Directory.GetFileSystemEntries(made));
+            string file = Path.Combine(dir, "a file");
+            File.WriteAllText(file, "x");
+            Assert.False(FolderCheck.CanSaveIn(file));
+            Assert.False(FolderCheck.CanSaveIn("Downloads"));
+            Assert.False(FolderCheck.CanSaveIn(" "));
+            if (!OperatingSystem.IsWindows() && Environment.UserName != "root")
+            {
+                // Exists, but nothing may be created in it.
+                File.SetUnixFileMode(made, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+                Assert.False(FolderCheck.CanSaveIn(made));
+                File.SetUnixFileMode(made, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            }
+        }
+        finally { Directory.Delete(dir, true); }
+    }
 }

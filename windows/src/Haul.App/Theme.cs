@@ -34,6 +34,7 @@ public static partial class Theme
     {
         _choice = choice;
         Watch();
+        MenuLook.Attach();
         bool dark = choice switch { "dark" => true, "light" => false, _ => WindowsPrefersDark() };
         IsDark = dark;
 #pragma warning disable WPF0001 // Fluent theme is marked experimental, but is what .NET ships for Windows 11 looks.
