@@ -644,7 +644,8 @@ final class DownloadStore: ObservableObject {
             let oldFile = item.replace != nil ? item.savedPath : nil
             tasks[id] = Task { @MainActor in
                 do {
-                    let info = try await MediaDownload.fetchInfo(url: item.url)
+                    // The Add dialog's answer if it is recent enough, else a new lookup.
+                    let info = try await MediaLookup.shared.info(for: item.url)
                     try Task.checkCancellation()
                     let choices = QualityPicker.options(for: info)
                     guard let option = choices.first(where: { $0.id == item.qualityID })
@@ -681,6 +682,7 @@ final class DownloadStore: ObservableObject {
                 } catch is CancellationError {
                     self.stopped(id, error: HaulError.paused)
                 } catch {
+                    if (error as? HaulError) != .paused { await MediaLookup.shared.forget(item.url) }   // trying again asks again
                     self.stopped(id, error: error)
                 }
             }

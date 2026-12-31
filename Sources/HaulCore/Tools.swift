@@ -1,11 +1,19 @@
+import Darwin
 import Foundation
 
 /// Finds the helper programs (yt-dlp, ffmpeg, deno) Haul relies on.
 ///
-/// Search order: Haul's own updatable copy in Application Support, then the copy shipped inside
-/// the app bundle, then Homebrew and the system PATH.
+/// Search order: Haul's own copy in Application Support, then the copy shipped inside
+/// the app bundle, then Homebrew and the system PATH. yt-dlp has its own rules: `YtDlpStore`.
 public enum Tools {
+    /// Tests: programs to use instead of the real ones, for the current task and its children.
+    @TaskLocal static var overrides: [String: URL] = [:]
+
+    /// ~/Library/Application Support/Haul. HAUL_SUPPORT_DIR puts it elsewhere (tests, trying a build).
     public static var supportDirectory: URL {
+        if let other = ProcessInfo.processInfo.environment["HAUL_SUPPORT_DIR"], !other.isEmpty {
+            return URL(fileURLWithPath: other, isDirectory: true)
+        }
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         return base.appendingPathComponent("Haul", isDirectory: true)
     }
@@ -27,17 +35,33 @@ public enum Tools {
     static var bundledOnly: Bool { ProcessInfo.processInfo.environment["HAUL_BUNDLED_ONLY"] == "1" }
 
     public static func find(_ name: String) -> URL? {
-        var candidates: [URL] = [binDirectory.appendingPathComponent(name)]
-        candidates += bundledDirectories.map { $0.appendingPathComponent(name) }
-        if !bundledOnly {
-            for dir in ["/opt/homebrew/bin", "/usr/local/bin"] {
-                candidates.append(URL(fileURLWithPath: dir).appendingPathComponent(name))
-            }
-            for dir in (ProcessInfo.processInfo.environment["PATH"] ?? "").split(separator: ":") {
-                candidates.append(URL(fileURLWithPath: String(dir)).appendingPathComponent(name))
-            }
+        if let override = overrides[name] { return override }
+        if name == "yt-dlp" { return YtDlpStore.shared.resolve()?.executable }
+        let own = [binDirectory] + bundledDirectories
+        return own.map { $0.appendingPathComponent(name) }.first(where: isProgram) ?? findOutside(name)
+    }
+
+    /// Homebrew's or the PATH's copy.
+    static func findOutside(_ name: String) -> URL? {
+        guard !bundledOnly else { return nil }
+        let path = (ProcessInfo.processInfo.environment["PATH"] ?? "").split(separator: ":").map(String.init)
+        return (["/opt/homebrew/bin", "/usr/local/bin"] + path)
+            .map { URL(fileURLWithPath: $0).appendingPathComponent(name) }.first(where: isProgram)
+    }
+
+    /// An executable file (a folder is "executable" too).
+    static func isProgram(_ url: URL) -> Bool {
+        var isFolder: ObjCBool = false
+        return FileManager.default.fileExists(atPath: url.path, isDirectory: &isFolder) && !isFolder.boolValue
+            && FileManager.default.isExecutableFile(atPath: url.path)
+    }
+
+    /// yt-dlp, held so that an update doesn't replace it while it runs. Release the lease when the program has ended.
+    static func ytdlp() async throws -> YtDlpStore.Lease {
+        if let override = overrides["yt-dlp"] {
+            return YtDlpStore.Lease(copy: .init(kind: .external, executable: override, version: nil), lock: nil)
         }
-        return candidates.first { FileManager.default.isExecutableFile(atPath: $0.path) }
+        return try await YtDlpStore.shared.lease()
     }
 
     public static func require(_ name: String) throws -> URL {
@@ -84,25 +108,69 @@ public final class ChildProcess: @unchecked Sendable {
     }
 
     private let process = Process()
+    private let input: Data?
     private let lock = NSLock()
+    private var stopped = false
 
-    public init(_ executable: URL, _ arguments: [String]) {
+    /// `input` is given to the program on its standard input (never written to disk).
+    public init(_ executable: URL, _ arguments: [String], input: Data? = nil) {
+        self.input = input
         process.executableURL = executable
         process.arguments = arguments
         process.environment = Tools.childEnvironment
     }
 
+    /// Stops the program and the programs it started (yt-dlp runs QuickJS and ffmpeg). Before `run`: it won't start.
     public func terminate() {
         lock.lock(); defer { lock.unlock() }
-        if process.isRunning { process.terminate() }
+        stopped = true
+        guard process.isRunning else { return }
+        let pid = process.processIdentifier
+        let helpers = Self.descendants(of: pid)
+        process.terminate()
+        helpers.forEach { kill($0, SIGTERM) }
+        // Still there after 2 s: no more asking.
+        DispatchQueue.global().asyncAfter(deadline: .now() + 2) { [process] in
+            if process.isRunning { kill(pid, SIGKILL) }
+        }
     }
 
-    /// `onLine` receives stdout line by line, for progress parsing.
+    private static func descendants(of pid: pid_t) -> [pid_t] {
+        var found: [pid_t] = [], next = [pid]
+        while let parent = next.popLast(), found.count < 256 {
+            var children = [pid_t](repeating: 0, count: 64)
+            let n = proc_listchildpids(parent, &children, Int32(children.count * MemoryLayout<pid_t>.size))
+            guard n > 0 else { continue }
+            let some = children.prefix(Int(min(n, 64))).filter { $0 > 0 }
+            found += some
+            next += some
+        }
+        return found
+    }
+
+    /// Like `run`, but stops the program and throws when it takes longer than `timeout`.
+    func run(timeout: TimeInterval) async throws -> Result {
+        try await withThrowingTaskGroup(of: Result?.self) { group in
+            group.addTask { try await self.run() }
+            group.addTask {
+                try await Task.sleep(nanoseconds: UInt64(timeout * 1e9))
+                return nil
+            }
+            defer { group.cancelAll() }
+            guard let first = try await group.next(), let result = first else {
+                throw HaulError.tool("\(process.executableURL?.lastPathComponent ?? "The program") did not finish in time.")
+            }
+            return result
+        }
+    }
+
+    /// `onLine` receives stdout line by line, for progress parsing. Throws `CancellationError` if stopped before it started.
     public func run(onLine: (@Sendable (String) -> Void)? = nil) async throws -> Result {
         let out = Pipe(), err = Pipe()
         process.standardOutput = out
         process.standardError = err
-        process.standardInput = FileHandle.nullDevice
+        let feed = input == nil ? nil : Pipe()
+        process.standardInput = feed ?? FileHandle.nullDevice
 
         let collected = Collected()
         out.fileHandleForReading.readabilityHandler = { handle in
@@ -128,10 +196,29 @@ public final class ChildProcess: @unchecked Sendable {
                     cont.resume(returning: Result(status: p.terminationStatus, stdout: collected.out,
                                                   stderr: String(decoding: collected.err, as: UTF8.self)))
                 }
-                do {
-                    try process.run()
-                } catch {
-                    cont.resume(throwing: HaulError.tool("Could not start \(process.executableURL?.lastPathComponent ?? "tool"): \(error.localizedDescription)"))
+                // Started under the lock, so a `terminate` either comes first (nothing starts) or finds it running.
+                lock.lock()
+                let failure: Error?
+                if stopped {
+                    failure = CancellationError()
+                } else {
+                    do { try process.run(); failure = nil } catch {
+                        failure = HaulError.tool("Could not start \(process.executableURL?.lastPathComponent ?? "tool"): \(error.localizedDescription)")
+                    }
+                }
+                lock.unlock()
+                if let failure {
+                    out.fileHandleForReading.readabilityHandler = nil
+                    err.fileHandleForReading.readabilityHandler = nil
+                    return cont.resume(throwing: failure)
+                }
+                if let feed, let input {
+                    // A program that stops reading must not take Haul down with a SIGPIPE.
+                    _ = fcntl(feed.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        try? feed.fileHandleForWriting.write(contentsOf: input)
+                        try? feed.fileHandleForWriting.close()
+                    }
                 }
             }
         } onCancel: {

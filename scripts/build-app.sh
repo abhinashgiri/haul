@@ -50,7 +50,11 @@ fi
 
 cp Resources/Credits.html "$APP/Contents/Resources/Credits.html"   # shown in Haul › About Haul
 if [ $TOOLS = 1 ]; then
-  cp vendor/bin/* "$APP/Contents/Resources/bin/"
+  [ -f vendor/yt-dlp/VERSION ] || { echo "missing vendor/yt-dlp: run scripts/build-vendor.sh SOURCE_DIR yt-dlp" >&2; exit 1; }
+  for f in vendor/bin/*; do
+    [ "$(basename "$f")" = yt-dlp ] || cp "$f" "$APP/Contents/Resources/bin/"   # not an old one-file yt-dlp
+  done
+  ditto vendor/yt-dlp "$APP/Contents/Resources/yt-dlp"   # unpacked: yt-dlp_macos, _internal, VERSION
   # Licence texts and build record of the helpers (written by scripts/build-vendor.sh), plus the notice
   # Resources/Licenses.txt with the versions filled in. The DMG shows this folder as "Licenses".
   LIC=vendor/licenses
@@ -65,4 +69,5 @@ if [ $TOOLS = 1 ]; then
 fi
 
 codesign --force --deep --sign - "$APP"
+codesign --verify --deep --strict "$APP"
 echo "built $APP"

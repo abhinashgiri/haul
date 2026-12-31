@@ -24,8 +24,9 @@ public final class MediaDownload: @unchecked Sendable {
         }
     }
 
-    public let info: MediaInfo
-    public let option: QualityOption
+    /// What yt-dlp said about the page. Replaced when its links were refused and the page was looked up again.
+    public private(set) var info: MediaInfo
+    public private(set) var option: QualityOption
     public let directory: URL
     public let connections: Int
     /// Connection count to start each stream at (learned from earlier downloads from the same site).
@@ -40,6 +41,8 @@ public final class MediaDownload: @unchecked Sendable {
     /// Proxy, logins and user agent for the stream downloads and yt-dlp.
     public var network: NetworkConfig = .current
     public var onProgress: (@Sendable (Progress) -> Void)?
+    /// Looks the page up again when the site refuses the links (they expired). nil = `MediaLookup.shared`.
+    var lookUpAgain: (@Sendable () async throws -> MediaInfo)?
 
     private let lock = NSLock()
     private func locked<T>(_ body: () throws -> T) rethrows -> T {
@@ -48,6 +51,7 @@ public final class MediaDownload: @unchecked Sendable {
     }
     private var engines: [SegmentedDownload] = []
     private var child: ChildProcess?
+    private var lookup: Task<MediaInfo, Error>?
     private var streamProgress: [Int: DownloadProgress] = [:]
     private var paused = false
 
@@ -63,16 +67,20 @@ public final class MediaDownload: @unchecked Sendable {
     /// Asks yt-dlp what is on a page. Throws if the page has no video yt-dlp understands.
     public static func fetchInfo(url: URL, cookiesFromBrowser: String? = nil,
                                  network: NetworkConfig = .current) async throws -> MediaInfo {
-        let ytdlp = try Tools.require("yt-dlp")
+        let ytdlp = try await Tools.ytdlp()
+        defer { ytdlp.release() }
         var args = Tools.ytdlpArguments(network: network) + ["--dump-json", "--no-playlist", "--no-warnings", "--no-progress"]
         if let browser = cookiesFromBrowser { args += ["--cookies-from-browser", browser] }
         args.append(url.absoluteString)
-        let result = try await ChildProcess(ytdlp, args).run()
+        let result = try await ChildProcess(ytdlp.executable, args).run()
+        try Task.checkCancellation()   // stopped, not failed
         guard result.status == 0, let line = result.stdout.split(separator: 10).first else {
             throw HaulError.tool(cleanError(result.stderr) ?? "No video found on this page.")
         }
         do {
-            return try JSONDecoder().decode(MediaInfo.self, from: Data(line))
+            var info = try JSONDecoder().decode(MediaInfo.self, from: Data(line))
+            info.raw = Data(line)
+            return info
         } catch {
             throw HaulError.tool("Could not read the video details: \(error.localizedDescription)")
         }
@@ -80,8 +88,10 @@ public final class MediaDownload: @unchecked Sendable {
 
     /// Lists the videos in a playlist or channel without looking each one up.
     public static func fetchPlaylist(url: URL, network: NetworkConfig = .current) async throws -> (title: String, entries: [(id: String, title: String, url: String)]) {
-        let ytdlp = try Tools.require("yt-dlp")
-        let result = try await ChildProcess(ytdlp, Tools.ytdlpArguments(network: network) + ["--flat-playlist", "--dump-single-json", "--no-warnings", url.absoluteString]).run()
+        let ytdlp = try await Tools.ytdlp()
+        defer { ytdlp.release() }
+        let result = try await ChildProcess(ytdlp.executable, Tools.ytdlpArguments(network: network) + ["--flat-playlist", "--dump-single-json", "--no-warnings", url.absoluteString]).run()
+        try Task.checkCancellation()
         guard result.status == 0,
               let json = try? JSONSerialization.jsonObject(with: result.stdout) as? [String: Any] else {
             throw HaulError.tool(cleanError(result.stderr) ?? "Could not read the playlist.")
@@ -98,42 +108,66 @@ public final class MediaDownload: @unchecked Sendable {
     static func cleanError(_ stderr: String) -> String? {
         let line = stderr.split(separator: "\n").last { $0.contains("ERROR") } ?? stderr.split(separator: "\n").last
         guard let line else { return nil }
-        return line.replacingOccurrences(of: "ERROR: ", with: "")
-            .replacingOccurrences(of: #"\[[a-z:]+\] [\w-]+: "#, with: "", options: .regularExpression)
+        return hideLinks(line.replacingOccurrences(of: "ERROR: ", with: "")
+            .replacingOccurrences(of: #"\[[a-z:]+\] [\w-]+: "#, with: "", options: .regularExpression))
+    }
+
+    /// Cuts links to "https://server/…": this text is shown and saved with the download, and video links are signed.
+    static func hideLinks(_ text: String) -> String {
+        text.replacingOccurrences(of: #"(https?://)(?:[^/\s@'"<>]*@)?([^/\s'"<>?#]+)[/?#][^\s'"<>]*"#, with: "$1$2/…",
+                                  options: [.regularExpression, .caseInsensitive])
     }
 
     // MARK: - Control
 
     public func pause() {
-        let (engines, child) = locked { () -> ([SegmentedDownload], ChildProcess?) in
+        let (engines, child, lookup) = locked { () -> ([SegmentedDownload], ChildProcess?, Task<MediaInfo, Error>?) in
             paused = true
-            return (self.engines, self.child)
+            return (self.engines, self.child, self.lookup)
         }
         engines.forEach { $0.pause() }
         child?.terminate()
+        lookup?.cancel()
     }
 
     // MARK: - Running
 
     public func run() async throws -> URL {
+        do {
+            return try await download()
+        } catch is CancellationError {
+            throw HaulError.paused   // stopped between two steps
+        }
+    }
+
+    private func download() async throws -> URL {
         let work = directory.appendingPathComponent(".haul-media", isDirectory: true)
             .appendingPathComponent(Prober.sanitizeFilename("\(info.id)-\(option.id)"), isDirectory: true)
         try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
 
-        let streams = [option.video, option.audio].compactMap { $0 }
         let produced: URL
-        if !streams.isEmpty, streams.allSatisfy(\.isDirectHTTP) {
+        if isDirect {
             do {
-                produced = try await runDirect(streams: streams, work: work)
-            } catch let error as HaulError where error == .paused || error == .cancelled {
+                produced = try await runDirect(work: work)
+            } catch where Self.isStopped(error) {
                 throw error
+            } catch where Self.isRefused(error) {
+                // The links have expired: ask yt-dlp for new ones, once, and go on where the download stopped.
+                use(try await freshInfo())
+                do {
+                    guard isDirect else { throw error }
+                    produced = try await runDirect(work: work)
+                } catch where Self.isStopped(error) {
+                    throw error
+                } catch {
+                    produced = try await runWithYTDLP(work: work)
+                }
             } catch {
-                // The direct links were refused (expired, or the site wants extra checks).
-                // yt-dlp knows the site's tricks, so let it try.
+                // The site wants extra checks: yt-dlp knows its tricks, so let it try.
                 produced = try await runWithYTDLP(work: work)
             }
         } else {
-            produced = try await runWithYTDLP(work: work)
+            produced = try await runStreamed(work: work)
         }
 
         let target = uniqueDestination(for: finalName())
@@ -145,23 +179,92 @@ public final class MediaDownload: @unchecked Sendable {
         return target
     }
 
-    private func runDirect(streams: [MediaFormat], work: URL) async throws -> URL {
+    private var streams: [MediaFormat] { [option.video, option.audio].compactMap { $0 } }
+    private var isDirect: Bool { !streams.isEmpty && streams.allSatisfy(\.isDirectHTTP) }
+
+    static func isStopped(_ error: Error) -> Bool {
+        error is CancellationError || (error as? HaulError) == .paused || (error as? HaulError) == .cancelled
+    }
+
+    /// The server no longer accepts the link: 403 Forbidden or 410 Gone.
+    static let refusedStatuses: Set<Int> = [403, 410]
+    static func isRefused(_ error: Error) -> Bool {
+        guard case HaulError.badStatus(let code)? = error as? HaulError else { return false }
+        return refusedStatuses.contains(code)
+    }
+
+    private func freshInfo() async throws -> MediaInfo {
+        let again = lookUpAgain ?? { [info, network] in
+            guard let page = info.webpage_url.flatMap(URL.init(string:)) else { throw HaulError.tool("No page address to look up again.") }
+            return try await MediaLookup.shared.info(for: page, network: network, refresh: true)
+        }
+        let task = Task { try await again() }
+        let stopped = locked { () -> Bool in lookup = task; return paused }
+        if stopped { task.cancel() }
+        defer { locked { lookup = nil } }
+        let fresh = try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
+        if locked({ paused }) { throw HaulError.paused }
+        return fresh
+    }
+
+    /// Takes over new links for the same formats, so the partial files still fit. If the site no longer offers those
+    /// formats: whatever it offers now for this quality.
+    private func use(_ fresh: MediaInfo) {
+        let formats = Dictionary(fresh.allFormats.map { ($0.format_id, $0) }, uniquingKeysWith: { first, _ in first })
+        let video = option.video.flatMap { formats[$0.format_id] }
+        let audio = option.audio.flatMap { formats[$0.format_id] }
+        if fresh.id == info.id, (video == nil) == (option.video == nil), (audio == nil) == (option.audio == nil) {
+            option.video = video
+            option.audio = audio
+        } else if let same = QualityPicker.options(for: fresh).first(where: { $0.id == option.id }) {
+            option = same
+        }
+        info = fresh
+    }
+
+    /// Written next to a stream that is complete, so it isn't downloaded again when the other one has to go on later.
+    private struct DoneMark: Codable { var key: String; var size: Int64 }
+
+    private static func doneMark(_ file: URL) -> URL { file.appendingPathExtension("haul-done") }
+
+    /// The size of a stream already downloaded completely, if it is the same file (format and size).
+    private static func finishedSize(_ file: URL, key: String, expected: Int64?) -> Int64? {
+        guard let data = try? Data(contentsOf: doneMark(file)), let mark = try? JSONDecoder().decode(DoneMark.self, from: data),
+              mark.key == key, expected == nil || expected == mark.size,
+              (try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? Int64) == mark.size else { return nil }
+        return mark.size
+    }
+
+    private func runDirect(work: URL) async throws -> URL {
+        let streams = streams
+        locked { engines.removeAll() }
         let files: [URL] = try await withThrowingTaskGroup(of: (Int, URL).self) { group in
+            var results: [Int: URL] = [:]
             for (index, format) in streams.enumerated() {
+                let file = work.appendingPathComponent("stream\(index).\(format.ext)")
+                let key = "\(info.id)-\(format.format_id)"
+                if let size = Self.finishedSize(file, key: key, expected: format.filesize) {
+                    results[index] = file
+                    update(stream: index, progress: DownloadProgress(received: size, total: size, bytesPerSecond: 0,
+                                                                     activeConnections: 0, segments: []))
+                    continue
+                }
+                try? FileManager.default.removeItem(at: file)   // another format's
+                try? FileManager.default.removeItem(at: Self.doneMark(file))
                 guard let link = format.url.flatMap(URL.init(string:)) else { throw HaulError.tool("Missing stream address.") }
                 var options = SegmentedDownload.Options()
                 // The video stream is the big one; give it most of the connections.
                 options.connections = index == 0 && streams.count > 1 ? connections : max(2, connections / 2)
                 options.headers = format.http_headers ?? [:]
                 options.maxRequestSize = format.downloader_options?.http_chunk_size
-                options.resumeKey = "\(info.id)-\(format.format_id)"
+                options.resumeKey = key
+                options.refusedStatuses = Self.refusedStatuses
                 options.startConnections = startConnections
                 options.adaptive = adaptive
                 options.limiters = limiters
                 options.connectionGate = connectionGate
                 options.network = network
-                let engine = SegmentedDownload(
-                    url: link, destination: work.appendingPathComponent("stream\(index).\(format.ext)"), options: options)
+                let engine = SegmentedDownload(url: link, destination: file, options: options)
                 engine.onProgress = { [weak self] p in self?.update(stream: index, progress: p) }
                 let stopped = locked { () -> Bool in
                     if paused { return true }
@@ -169,9 +272,14 @@ public final class MediaDownload: @unchecked Sendable {
                     return false
                 }
                 if stopped { throw HaulError.paused }
-                group.addTask { (index, try await engine.run()) }
+                group.addTask {
+                    let saved = try await engine.run()
+                    if let size = try? FileManager.default.attributesOfItem(atPath: saved.path)[.size] as? Int64 {
+                        try? JSONEncoder().encode(DoneMark(key: key, size: size)).write(to: Self.doneMark(saved), options: .atomic)
+                    }
+                    return (index, saved)
+                }
             }
-            var results: [Int: URL] = [:]
             do {
                 for try await (index, url) in group { results[index] = url }
             } catch {
@@ -232,7 +340,8 @@ public final class MediaDownload: @unchecked Sendable {
         args.append(output.path)
 
         let child = ChildProcess(ffmpeg, args)
-        locked { self.child = child }
+        let stopped = locked { () -> Bool in self.child = child; return paused }
+        if stopped { throw HaulError.paused }
         let result = try await child.run()
         let wasPaused = locked { () -> Bool in self.child = nil; return paused }
         if wasPaused { throw HaulError.paused }
@@ -242,15 +351,48 @@ public final class MediaDownload: @unchecked Sendable {
         return output
     }
 
-    private func runWithYTDLP(work: URL) async throws -> URL {
-        let ytdlp = try Tools.require("yt-dlp")
-        guard let page = info.webpage_url else { throw HaulError.tool("No page address to give yt-dlp.") }
+    /// Streamed formats (HLS): yt-dlp downloads them, from its own answer to the lookup. If that fails (the links have
+    /// expired), exactly one more run looks the page up again. That run has its own folder: yt-dlp continues a partial
+    /// file by counting its pieces, and a new lookup may cut the video differently. The first run's partial file stays,
+    /// so after a lost connection "Resume" goes on from there.
+    private func runStreamed(work: URL) async throws -> URL {
+        let again = work.appendingPathComponent("again", isDirectory: true)
+        try? FileManager.default.removeItem(at: again)
+        guard let known = info.raw.flatMap(Self.withoutPage) else { return try await runWithYTDLP(work: work) }
+        do {
+            return try await runWithYTDLP(work: work, known: known)
+        } catch where Self.isStopped(error) || info.webpage_url == nil {
+            throw error
+        } catch {}
+        try FileManager.default.createDirectory(at: again, withIntermediateDirectories: true)
+        return try await runWithYTDLP(work: again)
+    }
+
+    /// yt-dlp's answer without the page address: with it, yt-dlp would look the page up again by itself when a link
+    /// fails, and then once more for each retry of ours.
+    private static func withoutPage(_ raw: Data) -> Data? {
+        guard var answer = try? JSONSerialization.jsonObject(with: raw) as? [String: Any] else { return nil }
+        answer["webpage_url"] = nil
+        return try? JSONSerialization.data(withJSONObject: answer)
+    }
+
+    /// `known`: yt-dlp's own answer from the lookup, given back on standard input so it goes straight to downloading.
+    /// nil: it looks the page up itself.
+    private func runWithYTDLP(work: URL, known: Data? = nil) async throws -> URL {
+        let ytdlp = try await Tools.ytdlp()
+        defer { ytdlp.release() }
+        let page = info.webpage_url
+        guard known != nil || page != nil else { throw HaulError.tool("No page address to give yt-dlp.") }
+        // A finished-looking file may be a half joined one (ffmpeg failed or Haul was stopped); yt-dlp would take it as done.
+        Self.finished(in: work).forEach { try? FileManager.default.removeItem(at: $0) }
         // yt-dlp can't share our limiters, so it gets the strictest limit as it stands now.
         // Its --limit-rate applies to each parallel fragment download separately, so with a
         // limit it downloads one fragment at a time to keep the total within the limit.
         let limit = limiters.map(\.bytesPerSecond).filter { $0 > 0 }.min()
         let parallel = limit == nil ? max(1, connections) : 1
         var args = Tools.ytdlpArguments(network: network) + ["--no-playlist", "--no-warnings", "--newline", "--no-mtime",
+                    // By default yt-dlp skips parts it can't get and still reports success: a video with holes.
+                    "--abort-on-error", "--abort-on-unavailable-fragments",
                     "-N", String(parallel),
                     "-P", work.path, "-o", "output.%(ext)s",
                     "--progress-template",
@@ -265,10 +407,11 @@ public final class MediaDownload: @unchecked Sendable {
             args += ["-f", option.audio?.format_id ?? "ba", "-x", "--audio-format", "mp3", "--audio-quality", "0"]
         }
         if let limit { args += ["--limit-rate", String(limit)] }
-        args.append(page)
+        args += known == nil ? [page].compactMap { $0 } : ["--load-info-json", "-"]
 
-        let child = ChildProcess(ytdlp, args)
-        locked { self.child = child }
+        let child = ChildProcess(ytdlp.executable, args, input: known)
+        let stopped = locked { () -> Bool in self.child = child; return paused }
+        if stopped { throw HaulError.paused }
         let result = try await child.run { [weak self] line in
             guard let self, line.hasPrefix("HAUL ") else { return }
             let parts = line.split(separator: " ").map(String.init)
@@ -283,11 +426,18 @@ public final class MediaDownload: @unchecked Sendable {
         guard result.status == 0 else {
             throw HaulError.tool(Self.cleanError(result.stderr) ?? "yt-dlp failed.")
         }
-        let made = (try? FileManager.default.contentsOfDirectory(at: work, includingPropertiesForKeys: nil)) ?? []
-        guard let output = made.first(where: { $0.lastPathComponent.hasPrefix("output.") && !$0.pathExtension.hasSuffix("part") }) else {
+        guard let output = Self.finished(in: work).first else {
             throw HaulError.tool("yt-dlp finished but no file was produced.")
         }
         return output
+    }
+
+    /// "output.mp4", but not a single stream ("output.f137.mp4") or a partial file ("output.mp4.part-Frag3").
+    static func finished(in folder: URL) -> [URL] {
+        ((try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []).filter {
+            let parts = $0.lastPathComponent.split(separator: ".", omittingEmptySubsequences: false)
+            return parts.count == 2 && parts[0] == "output" && !["part", "ytdl"].contains(parts[1].lowercased())
+        }
     }
 
     // MARK: - Names

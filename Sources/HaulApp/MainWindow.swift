@@ -174,7 +174,9 @@ struct MainWindow: View {
         }
         .onChange(of: selection) { MainWindowState.shared.selection = $0 }
         .sheet(item: $store.pendingAdd) { pending in
-            AddDownloadSheet(pending: pending)
+            // A second link while the dialog is open: SwiftUI keeps the open sheet and only swaps its content, so without
+            // its own identity the content would go on showing the first link.
+            AddDownloadSheet(pending: pending).id(pending.id)
         }
         .sheet(isPresented: Binding(get: { queues.editingQueueID != nil }, set: { if !$0 { queues.endEditing() } })) {
             if let id = queues.editingQueueID, let q = queues.editable(id) {

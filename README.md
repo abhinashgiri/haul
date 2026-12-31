@@ -21,7 +21,7 @@ a Chrome/Edge/Brave/Arc extension that catches downloads; menu bar, queue, sched
 
 ```bash
 swift build -c release                      # engine, CLI and app
-scripts/build-vendor.sh <sources-folder>    # universal ffmpeg/ffprobe, QuickJS, yt-dlp into vendor/bin
+scripts/build-vendor.sh <sources-folder>    # universal ffmpeg/ffprobe, QuickJS into vendor/bin, yt-dlp into vendor/yt-dlp
 scripts/build-app.sh --universal --bundle-tools
 scripts/make-dmg.sh                         # dist/Haul-<version>.dmg
 ```
@@ -42,7 +42,7 @@ Without `--bundle-tools` the app uses Homebrew's `yt-dlp`, `ffmpeg` and `deno` i
 | Extension: link click, video button, security (web pages refused) | all pass |
 | Bundled helpers only (`HAUL_BUNDLED_ONLY=1`, no Homebrew): lookup / 720p / 1080p60 / 4K / MP3 | ~10 s / 16 s / 19 s / 32 s / 15 s, verified with ffprobe |
 
-Bundled helpers: yt-dlp 2026.12.06 (official), QuickJS 0.18.0 and ffmpeg 8.0 + LAME 3.100
+Bundled helpers: yt-dlp 2026.12.12 (official, unpacked), QuickJS 0.18.0 and ffmpeg 8.0 + LAME 3.100
 (built by `scripts/build-vendor.sh`), all universal and running on macOS 13 or newer.
 
 ## Not done yet

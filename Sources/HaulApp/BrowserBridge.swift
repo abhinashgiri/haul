@@ -148,7 +148,7 @@ final class BrowserBridge: @unchecked Sendable {
                 let allowed = origin.map(Self.isExtensionOrigin) == true
                 self.send(connection, status: allowed ? 413 : 403,
                           body: allowed ? #"{"error":"request too large"}"# : #"{"error":"only the Haul browser extension may use this"}"#,
-                          origin: allowed ? origin : nil)
+                          origin: allowed ? origin : nil, unread: true)
             } else if let request = HTTPRequest(buffer) {
                 self.respond(to: request, on: connection)
             } else if done || error != nil || buffer.count > Self.maxRequestBytes {
@@ -201,7 +201,9 @@ final class BrowserBridge: @unchecked Sendable {
         ["chrome-extension://", "moz-extension://", "safari-web-extension://"].contains { origin.hasPrefix($0) }
     }
 
-    private func send(_ connection: NWConnection, status: Int, body: String, origin: String?) {
+    /// `unread`: the client is still sending. Closing now would reset the connection and it would never see the answer,
+    /// so the rest is read and dropped first (at most 3 s and 8 MB).
+    private func send(_ connection: NWConnection, status: Int, body: String, origin: String?, unread: Bool = false) {
         let reason = HTTPURLResponse.localizedString(forStatusCode: status).capitalized
         var head = "HTTP/1.1 \(status) \(reason)\r\n"
         head += "Content-Type: application/json\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n"
@@ -210,7 +212,20 @@ final class BrowserBridge: @unchecked Sendable {
             head += "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\n"
             head += "Access-Control-Allow-Private-Network: true\r\n"
         }
-        connection.send(content: Data((head + "\r\n" + body).utf8), completion: .contentProcessed { _ in connection.cancel() })
+        let answer = Data((head + "\r\n" + body).utf8)
+        guard unread else {
+            return connection.send(content: answer, completion: .contentProcessed { _ in connection.cancel() })
+        }
+        connection.send(content: answer, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in })
+        queue.asyncAfter(deadline: .now() + 3) { connection.cancel() }
+        drain(connection, left: 8 * 1024 * 1024)
+    }
+
+    private func drain(_ connection: NWConnection, left: Int) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 256 * 1024) { [weak self] data, _, done, error in
+            let left = left - (data?.count ?? 0)
+            if done || error != nil || left <= 0 { connection.cancel() } else { self?.drain(connection, left: left) }
+        }
     }
 }
 

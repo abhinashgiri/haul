@@ -30,7 +30,10 @@ enum AppActions {
             }
             return
         }
-        store.pendingAdd = PendingAdd(url: url.absoluteString, headers: headers, suggestedName: filename, fromBrowser: true)
+        // The same link again (a double click): the dialog for it is open already, with its lookup running.
+        if store.pendingAdd?.url != url.absoluteString {
+            store.pendingAdd = PendingAdd(url: url.absoluteString, headers: headers, suggestedName: filename, fromBrowser: true)
+        }
         showMainWindow()
     }
 
@@ -81,50 +84,55 @@ final class ClipboardWatcher {
     }
 }
 
-/// Keeps Haul's own copy of yt-dlp current, since video sites change often.
+/// Puts the helpers in place and keeps Haul's own copy of yt-dlp current, since video sites change often.
 enum ToolUpdater {
     static let lastCheckKey = "toolsLastUpdateCheck"
 
-    /// Copies the helpers shipped inside the app into Application Support on first run, so they
-    /// can update themselves there without touching the signed app.
+    /// Copies the helpers shipped inside the app (ffmpeg, QuickJS) into Application Support. yt-dlp isn't among them:
+    /// the app's copy runs where it is, and newer versions go to Haul's own folder (`YtDlpStore`).
     static func installBundledTools() {
         guard let bundled = Bundle.main.resourceURL?.appendingPathComponent("bin"),
               FileManager.default.fileExists(atPath: bundled.path) else { return }
         let fm = FileManager.default
         try? fm.createDirectory(at: Tools.binDirectory, withIntermediateDirectories: true)
-        for name in (try? fm.contentsOfDirectory(atPath: bundled.path)) ?? [] {
+        for name in (try? fm.contentsOfDirectory(atPath: bundled.path)) ?? [] where name != "yt-dlp" {
             let target = Tools.binDirectory.appendingPathComponent(name)
             let source = bundled.appendingPathComponent(name)
             let bundledDate = (try? fm.attributesOfItem(atPath: source.path)[.modificationDate] as? Date) ?? .distantPast
             let installedDate = (try? fm.attributesOfItem(atPath: target.path)[.modificationDate] as? Date)
             // Install if missing, or if the app shipped a newer copy than the one installed.
-            if installedDate == nil || name != "yt-dlp" && bundledDate > installedDate! {
+            if installedDate == nil || bundledDate > installedDate! {
                 try? fm.removeItem(at: target)
                 try? fm.copyItem(at: source, to: target)
             }
         }
     }
 
-    /// Updates yt-dlp at most once a day, in the background.
+    /// At launch, in the background: gets yt-dlp ready to start fast (see `YtDlpStore.prepare`), then the daily update.
+    /// When only an old one-file copy is new enough, or no copy starts, the update doesn't wait for its day.
+    static func launch() async {
+        let ready = await YtDlpStore.shared.prepare()
+        guard Prefs.d.bool(forKey: Prefs.autoUpdateTools) else { return }
+        _ = await updateIfDue(force: !ready)
+    }
+
+    /// Updates yt-dlp at most once a day, in the background. nil = not due.
     static func updateIfDue(force: Bool = false) async -> String? {
         let last = Prefs.d.object(forKey: lastCheckKey) as? Date ?? .distantPast
         guard force || Date().timeIntervalSince(last) > 24 * 3600 else { return nil }
-        Prefs.d.set(Date(), forKey: lastCheckKey)
-        let own = Tools.binDirectory.appendingPathComponent("yt-dlp")
-        guard FileManager.default.isExecutableFile(atPath: own.path) else {
-            return "yt-dlp is managed outside Haul (for example by Homebrew)."
-        }
-        guard let result = try? await ChildProcess(own, ["--update-to", "stable"]).run() else { return "Update failed to start." }
-        let text = String(decoding: result.stdout, as: UTF8.self) + result.stderr
-        return text.split(separator: "\n").last.map(String.init) ?? "Done."
+        let outcome = await YtDlpUpdater().update()
+        // A failed try (offline, for example) is repeated at the next launch, not only tomorrow.
+        if case .failed = outcome {} else { Prefs.d.set(Date(), forKey: lastCheckKey) }
+        return outcome.message
     }
 
     static func version(of tool: String) async -> String {
         guard let url = Tools.find(tool) else { return "not found" }
         let args = tool == "ffmpeg" ? ["-version"] : ["--version"]
-        guard let result = try? await ChildProcess(url, args).run() else { return "not working" }
+        guard let result = try? await ChildProcess(url, args).run(), result.status == 0 else { return "not working" }
         let first = String(decoding: result.stdout, as: UTF8.self).split(separator: "\n").first.map(String.init) ?? "?"
-        let where_ = url.path.hasPrefix(Tools.binDirectory.path) ? "Haul" : url.path.contains("homebrew") ? "Homebrew" : url.deletingLastPathComponent().path
+        let ours = [Tools.binDirectory.path, Bundle.main.resourceURL?.path].compactMap { $0 }
+        let where_ = ours.contains { url.path.hasPrefix($0 + "/") } ? "Haul" : url.path.contains("homebrew") ? "Homebrew" : url.deletingLastPathComponent().path
         return "\(first.replacingOccurrences(of: "ffmpeg version ", with: "").components(separatedBy: " Copyright").first ?? first)  (\(where_))"
     }
 }

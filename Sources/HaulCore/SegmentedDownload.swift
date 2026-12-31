@@ -40,6 +40,9 @@ public final class SegmentedDownload: NSObject, URLSessionDataDelegate, @uncheck
         /// Matches saved progress to this key instead of the URL, for links that expire and
         /// change between sessions (video sites). Size must still match.
         public var resumeKey: String?
+        /// HTTP statuses that mean "this link is no longer good" (403/410 for signed links): with one connection left
+        /// and refused twice in a row, the download stops (keeping its data) instead of trying for minutes.
+        public var refusedStatuses: Set<Int> = []
         /// With `adaptive`, the connection count to start at (for example what worked last time
         /// on this site). The engine still backs off if the server objects.
         public var startConnections: Int?
@@ -565,6 +568,9 @@ public final class SegmentedDownload: NSObject, URLSessionDataDelegate, @uncheck
             retire(worker)
             return
         }
+        if case HaulError.badStatus(let code) = error, options.refusedStatuses.contains(code), worker.failures >= 2 {
+            return stop(with: .failure(error), keepPartial: true)
+        }
         if worker.failures > options.maxRetries {
             return stop(with: .failure(error), keepPartial: true)
         }
@@ -764,7 +770,13 @@ public final class SegmentedDownload: NSObject, URLSessionDataDelegate, @uncheck
 
     private func saveState() {
         guard rangeMode, let info, !segments.isEmpty else { return }
-        let state = PersistedState(url: info.originalURL, key: options.resumeKey, size: info.size, etag: info.etag,
+        // With a key the link isn't needed to resume, and it can be signed: only its server is noted.
+        var link = info.originalURL
+        if options.resumeKey != nil, var parts = URLComponents(url: link, resolvingAgainstBaseURL: false) {
+            (parts.user, parts.password, parts.path, parts.query, parts.fragment) = (nil, nil, "/", nil, nil)
+            link = parts.url ?? URL(fileURLWithPath: "/")
+        }
+        let state = PersistedState(url: link, key: options.resumeKey, size: info.size, etag: info.etag,
                                    lastModified: info.lastModified, segments: segments)
         if let data = try? JSONEncoder().encode(state) {
             try? data.write(to: stateURL, options: .atomic)

@@ -38,6 +38,8 @@ struct AddDownloadSheet: View {
 
     private enum Phase {
         case idle, checking
+        /// A video page being looked up (a few seconds). Everything but the quality can be chosen meanwhile.
+        case lookingUp
         case file(RemoteInfo)
         case media(MediaInfo, [QualityOption])
         case playlist(String, [(id: String, title: String, url: String)])
@@ -76,7 +78,7 @@ struct AddDownloadSheet: View {
 
             content.frame(minHeight: 120, alignment: .top)
 
-            if ready { limitsRow }
+            if ready || isLookingUp { limitsRow }
 
             HStack {
                 Text("Save to").foregroundStyle(.secondary)
@@ -124,6 +126,16 @@ struct AddDownloadSheet: View {
                 .font(.callout).foregroundStyle(.secondary)
         case .checking:
             HStack(spacing: 8) { ProgressView().controlSize(.small); Text("Checking the link…").foregroundStyle(.secondary) }
+        case .lookingUp:
+            HStack(alignment: .top, spacing: 12) {
+                RoundedRectangle(cornerRadius: 6).fill(.quaternary).frame(width: 160, height: 90)
+                    .overlay { ProgressView().controlSize(.small) }
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Looking up the video…").font(.headline)
+                    Text("The qualities appear here in a few seconds. You can already choose the folder and the queue.")
+                        .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+            }
         case .failed(let message):
             Label(message, systemImage: "exclamationmark.triangle").foregroundStyle(.red)
         case .file(let info):
@@ -280,6 +292,8 @@ struct AddDownloadSheet: View {
         return true
     }
 
+    private var isLookingUp: Bool { if case .lookingUp = phase { return true } else { return false } }
+
     private var ready: Bool {
         switch phase {
         case .file: return !fileName.trimmed.isEmpty
@@ -297,7 +311,7 @@ struct AddDownloadSheet: View {
             return
         }
         checkTask?.cancel()
-        phase = .checking
+        phase = VideoSites.isVideoPage(url) && !VideoSites.isPlaylist(url) ? .lookingUp : .checking
         checkTask = Task { @MainActor in
             do {
                 if LinkDetection.isFTP(url) {
@@ -314,20 +328,24 @@ struct AddDownloadSheet: View {
                     let info = try await Prober.probe(url: url, headers: pending.headers)
                     if info.mimeType == "text/html" {
                         // A web page: look for a video on it, otherwise offer to save the page.
-                        do { try await loadMedia(url); return } catch {}
+                        do { try await loadMedia(url); return } catch { try Task.checkCancellation() }
                     }
                     if fileName.isEmpty { fileName = info.suggestedFilename }
                     phase = .file(info)
                 }
             } catch is CancellationError {
             } catch {
+                if Task.isCancelled { return }   // another check has started, or the dialog is closed
                 phase = .failed(LinkCredentials.redact(error.localizedDescription, password: url.password(percentEncoded: false)))
             }
         }
     }
 
     private func loadMedia(_ url: URL) async throws {
-        let info = try await MediaDownload.fetchInfo(url: url)
+        // Shared with the download that follows (and with another dialog for the same page). Closing this dialog
+        // cancels `checkTask`, which stops yt-dlp unless someone else is waiting for the same lookup.
+        let info = try await MediaLookup.shared.info(for: url)
+        try Task.checkCancellation()
         let options = QualityPicker.options(for: info)
         guard !options.isEmpty else { throw HaulError.tool("No downloadable video on this page.") }
         let preferred = QualityPicker.match(defaultQuality, in: options) ?? QualityPicker.defaultOption(options)

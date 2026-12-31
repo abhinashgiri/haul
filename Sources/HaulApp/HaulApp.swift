@@ -195,8 +195,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             QueueScheduler.shared.start()
             SyncChecker.shared.start()
             GrabberService.shared.start()
-            if Prefs.d.bool(forKey: Prefs.autoUpdateTools) { _ = await ToolUpdater.updateIfDue() }
         }
+        Task.detached(priority: .utility) { await ToolUpdater.launch() }
         if Bundle.main.bundleIdentifier != nil {
             let center = UNUserNotificationCenter.current()
             center.delegate = self

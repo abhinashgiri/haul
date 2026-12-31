@@ -15,6 +15,13 @@ public struct MediaInfo: Decodable, Sendable {
     public var url: String?
     public var ext: String?
     public var http_headers: [String: String]?
+    /// yt-dlp's whole answer, given back to it for streamed formats so it doesn't look the page up again
+    /// (`MediaDownload.runWithYTDLP`). Contains signed links: memory only, never written or logged.
+    var raw: Data?
+
+    private enum CodingKeys: String, CodingKey {
+        case id, title, duration, thumbnail, uploader, webpage_url, extractor_key, formats, url, ext, http_headers
+    }
 
     public var allFormats: [MediaFormat] {
         if let formats, !formats.isEmpty { return formats }

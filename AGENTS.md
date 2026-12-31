@@ -2,8 +2,8 @@
 
 Read this whole file before changing anything. It records what the project is, every decision the
 owner made and why, how the code works, how to build, test and release it, what went wrong before,
-and what is left to do. Last updated 2026-12-16 (Mac parity with Haul for Windows: queues, scheduler, sync, network
-settings, FTP, batch/lists/site grabber, ZIP preview, bridge `/links`; unreleased 0.2.0. Released: Mac 0.1.1, Windows 0.1.1).
+and what is left to do. Last updated 2026-12-31 (Mac 0.2.1, **unreleased**: faster video lookups, unpacked yt-dlp, one lookup
+per video). Released: Mac 0.2.0, Windows 0.1.2.
 
 ---
 
@@ -31,7 +31,7 @@ A **Windows version** is planned next (see §11).
 | Not the Mac App Store | Guideline 5.2.3 forbids downloading from YouTube etc. without permission; 2.5.2 forbids yt-dlp self-updating. An App Store "lite" (no video sites) was offered; not chosen. |
 | Browser extension install | **"Load unpacked" in Developer mode** with a read-me, accepted by the owner. No Chrome Web Store listing for now. Haul's setup window makes this as easy as possible (§6.4). |
 | Single self-contained package | Friends must not need Homebrew/Terminal. All helpers (yt-dlp, ffmpeg, ffprobe, QuickJS) are bundled inside the app, universal (Apple Silicon + Intel), macOS 13+. |
-| Repo | `github.com/abhinashgiri/haul`, **public** (made public 2026-12; Mac 0.1.1 and Windows 0.1.1 released). The DMG goes in **GitHub Releases**, not in git. |
+| Repo | `github.com/abhinashgiri/haul`, **public** (made public 2026-12; Mac 0.2.0 and Windows 0.1.2 released). The DMG goes in **GitHub Releases**, not in git. |
 | Name | "Haul" is a working name. Bundle id `app.haul.Haul`. |
 
 ## 3. Status (v0.1.0)
@@ -55,7 +55,10 @@ Sources/HaulCore/             Engine + media logic, no UI. Shared by CLI and app
   Models.swift                RemoteInfo, Segment, PersistedState, DownloadProgress, HaulError.
   Media.swift                 yt-dlp JSON models + QualityPicker (which formats make each quality).
   MediaDownload.swift         Video pipeline: yt-dlp info → our engine for streams → ffmpeg join.
+  MediaLookup.swift           One yt-dlp lookup per video: remembered answers (memory only), shared lookups (§6.1).
   Tools.swift                 Finds/runs helpers (yt-dlp, ffmpeg, qjs, deno); ChildProcess runner.
+  YtDlp.swift                 Haul's unpacked yt-dlp copies: which one runs, leases (file locks), switching, clean-up (§6.2).
+  YtDlpUpdater.swift          Updates it from GitHub releases: checksum, safe unpacking, test start, switch.
   Format.swift                Bytes/speed/duration formatting, size parsing.
   NetworkConfig.swift         Proxy (system/none/manual HTTP or SOCKS5, bypass list), site logins, user agent;
                               Keychain secrets (service "Haul"). Ported from Windows.
@@ -97,7 +100,7 @@ Sources/HaulApp/              SwiftUI app.
                               (General/Video/Browser/Network/Queues/Sync).
 BrowserExtension/             Manifest V3 extension (Chromium and Firefox, see §6.4). background.js, rules.js, catch.js,
                               content.js/css, popup; tools/package.mjs (Chromium zip + Firefox .xpi), FIREFOX.md.
-Resources/Info.plist          Bundle id app.haul.Haul, version 0.2.0, min macOS 13, URL scheme haul://.
+Resources/Info.plist          Bundle id app.haul.Haul, version 0.2.1, min macOS 13, URL scheme haul://.
 Resources/Read Me First.txt   End-user install guide, copied into the DMG.
 Resources/Licenses.txt        Third-party notice (template: build-app.sh fills in versions from vendor/licenses).
 Resources/Credits.html        Acknowledgements shown in Haul › About Haul.
@@ -105,7 +108,7 @@ scripts/build-app.sh          Builds dist/Haul.app. Flags: --universal, --bundle
 scripts/build-vendor.sh       Builds/fetches bundled helpers into vendor/bin, licences into vendor/licenses (see §8).
 scripts/make-dmg.sh           dist/Haul-<version>.dmg (app + Applications link + read-me + Licenses folder).
 scripts/make-icon.swift       Draws the app icon iconset.
-Tests/HaulCoreTests/          Swift Testing unit tests (140 in 20 suites). Run with Tests/run-tests.sh (see §9).
+Tests/HaulCoreTests/          Swift Testing unit tests (166 in 22 suites). Run with Tests/run-tests.sh (see §9).
 Tests/rangeserver.py          Local test HTTP server (throttling, drops, no-ranges, connection limits).
 Tests/ftpserver.py, proxyserver.py, netserver.py   Local FTP / proxy / network test servers (from windows/tests).
 Tests/extension/              Playwright end-to-end test of the extension against the running app.
@@ -162,17 +165,31 @@ How it beats single-connection downloaders, and matches aria2/IDM:
 ## 6. Video, app, bridge, extension
 
 ### 6.1 Video pipeline (`Media.swift`, `MediaDownload.swift`)
-1. `yt-dlp --dump-json --no-playlist` (+ `Tools.ytdlpBaseArguments`) → `MediaInfo`.
+1. `yt-dlp --dump-json --no-playlist` (+ `Tools.ytdlpBaseArguments`) → `MediaInfo`. **Once per video**: the Add dialog
+   and the download both ask `MediaLookup.shared`, which remembers an answer for 10 minutes (at most 16 answers, under the
+   typed address and `webpage_url`; key = SHA-256 of page address + proxy, user agent, bypass list and logins). Requests
+   for the same key share one yt-dlp run; when the last one waiting is cancelled (dialog closed), yt-dlp and its children
+   are stopped. **Memory only**: the answers contain signed links, never write or log them.
 2. `QualityPicker` groups formats by height+fps. Codec preference: **H.264 up to 1080p** (plays in
    QuickTime everywhere); above 1080p **AV1 if the Mac hardware-decodes it** (`VTIsHardwareDecodeSupported`),
    else VP9. Audio: best stereo AAC, excluding DRC tracks. Default quality 1080, prefers QuickTime-playable.
+   **Refused links** (403/410, `refusedStatuses`): the engine gives up after two refusals on its last connection, the
+   page is looked up once more, and both streams go on with the new links of the same format ids. What is there is kept:
+   partial streams by `resumeKey` + size, a complete one by `<stream>.haul-done` ({key, size}). Refused again → yt-dlp
+   itself (step 5). Other errors go straight to step 5.
 3. Direct HTTP streams are downloaded **by our engine in parallel** (video gets full connections, audio
    max(2, n/2)), with yt-dlp's `http_headers`, `http_chunk_size`, resumeKey `<videoid>-<formatid>`.
 4. `ffmpeg -c copy -movflags +faststart -tag:v avc1` joins video+audio (no re-encode). M4A: `-vn -c copy`.
    MP3: libmp3lame `-q:a 0`. Title/artist metadata added.
-5. Fallback: if formats are HLS or refuse direct download, run yt-dlp itself (`--progress-template` parsed).
+5. Fallback: if formats are HLS or refuse direct download, run yt-dlp itself (`--progress-template` parsed). For HLS it
+   gets the lookup's JSON back on stdin (`--load-info-json -`), so it doesn't look the page up a second time; if that
+   fails, yt-dlp runs once more from the page address, in its own folder `again` (a new lookup may cut the video
+   differently). **Every** yt-dlp download has `--abort-on-error --abort-on-unavailable-fragments`: else yt-dlp skips
+   refused parts and "succeeds" with a broken video. Only `output.<ext>` counts as finished, not `output.f137.mp4`.
    With a speed limit it passes `--limit-rate` (strictest limit at start) and `-N 1`: yt-dlp applies
    `--limit-rate` to each parallel fragment download separately, so `-N 8` would allow 8× the limit.
+- yt-dlp's error texts are shown and saved with the download, so links in them are cut to `https://server/…`
+  (`MediaDownload.hideLinks`): video links are signed.
 - `MediaDownload.limiters`, `.adaptive`, `.connectionGate` are passed to both stream engines. In 0.1.0 video
   downloads ignored the speed limit entirely.
 - Output names: `Title [1080p60].mp4`, `Title.mp3`. Temp work dir `<dir>/.haul-media/<id>-<option>`, removed after.
@@ -185,10 +202,22 @@ How it beats single-connection downloaders, and matches aria2/IDM:
 - Persistence: `~/Library/Application Support/Haul/downloads.json` (debounced). Active items become queued on load.
   Decoded item by item (`LossyArray`): one unreadable entry doesn't lose the list; if any fail, the file is first
   copied to `downloads.json.bad` (`.bad-2`, … if taken). Grabber projects: `…/Haul/Grabber projects/`.
-- Helpers: on launch `ToolUpdater.installBundledTools()` copies `Contents/Resources/bin/*` to
-  `~/Library/Application Support/Haul/bin` (so yt-dlp can self-update there, daily, `--update-to stable`).
-  `Tools.find` order: App Support bin → bundle Resources/bin (also found from `Contents/Helpers` for the CLI)
-  → /opt/homebrew/bin → /usr/local/bin → PATH. **`HAUL_BUNDLED_ONLY=1`** skips Homebrew/PATH (simulates a friend's Mac).
+- Helpers: on launch `ToolUpdater.installBundledTools()` copies `Contents/Resources/bin/*` (ffmpeg, ffprobe, qjs) to
+  `~/Library/Application Support/Haul/bin`. `Tools.find` order: App Support bin → bundle Resources/bin (also found from
+  `Contents/Helpers` for the CLI) → /opt/homebrew/bin → /usr/local/bin → PATH. **`HAUL_BUNDLED_ONLY=1`** skips
+  Homebrew/PATH (simulates a friend's Mac); **`HAUL_SUPPORT_DIR=<folder>`** replaces `~/Library/Application Support/Haul`.
+- **yt-dlp is unpacked** (`yt-dlp_macos` + `_internal/`), because the one-file program unpacks itself on every start
+  (6 s and more, 0.2 s unpacked). The app's copy, `Contents/Resources/yt-dlp` (with a `VERSION` file), runs where it is.
+  Newer versions go to `…/Haul/bin/ytdlp/` (`YtDlpStore`; layout in its header comment): one folder per version,
+  `current.json` names the one in use. The newest of the two runs, the app's when equal. Every run holds a shared
+  `flock` on `locks/<version>.lock` (`Tools.ytdlp()` returns a lease; **always run yt-dlp through it**).
+- **yt-dlp updates** (`YtDlpUpdater`, daily, or Settings › Video): newest tag from `releases/latest`, zip + `SHA2-256SUMS`,
+  checksum, unpack into `.staging-…` (archives with entries or links leading outside are refused), `--version` must
+  answer the right version, `verified.json`, rename to `<version>/`, then `current.json` is replaced while holding the old
+  copy's lock exclusively (so not during a lookup or download: then it waits, at the latest until the next launch). Any
+  failure leaves the old copy in use. `locks/update.lock`: never two updates at once, also across processes.
+- **Old one-file copy** (`bin/yt-dlp`, until 0.2.0): deleted once an unpacked copy is at least as new. If it had updated
+  itself past the app's copy it stays in use, and the update runs at launch without waiting for its day.
 - Finished files get `com.apple.quarantine` (`0081;%08x;Haul;UUID`) and `kMDItemWhereFroms`, like Safari.
 - Keeps the Mac awake while downloading (`ProcessInfo.beginActivity`); optional sleep when all done (`pmset sleepnow`).
 - Clipboard watcher (1 s poll) offers copied links. `haul://add?url=...` URL scheme (handy for testing:
@@ -240,7 +269,8 @@ How it beats single-connection downloaders, and matches aria2/IDM:
   400 when no usable http(s) link or a page field isn't a string. At most 5000 links, repeats dropped, texts cleaned and
   cut to 300 characters (`BrowserBridge.parseLinks`). Opens the pick-links window (`TaskWindows.showPageLinks`); the
   page's cookies go only to links on the page's own scheme+host (`PageLinks.sameOriginCookies`).
-- Requests over 2 MB (Content-Length) get **413** (the extension then says to select part of the page), the same cap
+- Requests over 2 MB (Content-Length) get **413**; the rest of the request is read and dropped first (at most 3 s, 8 MB),
+  else the connection is reset and the client never sees the answer (the extension then says to select part of the page), the same cap
   Haul for Windows has for /links. Tested with curl against a harness (BrowserBridge.swift + stubs, then a 1 MB cap):
   extension Origin 200, other/no Origin 403, bad JSON 400, oversize body 413, OPTIONS 204 with CORS headers.
 - `/add` → `AppActions.receivedFromBrowser`: if ask-before is off (or `direct`) and not a video page, it probes
@@ -310,7 +340,7 @@ Requirements on the build Mac: Xcode Command Line Tools (Swift 6.3 used; full Xc
 swift build -c release                         # quick dev build (arm64)
 scripts/build-app.sh                           # dist/Haul.app, host arch, uses Homebrew helpers at runtime
 scripts/build-app.sh --universal --bundle-tools   # release app: arm64+x86_64, helpers from vendor/bin
-scripts/make-dmg.sh                            # dist/Haul-0.1.0.dmg (~49 MB)
+scripts/make-dmg.sh                            # dist/Haul-<version>.dmg (0.2.1: ~76 MB)
 ```
 `--bundle-tools` also needs `vendor/licenses` (written by `scripts/build-vendor.sh`; if only that is missing, run
 `scripts/build-vendor.sh SOURCE_DIR licenses`, which takes seconds) and fills them into `Contents/Resources/Licenses`.
@@ -319,21 +349,22 @@ Node on the build Mac adds the Firefox extension (§6.4); without it the app jus
 Bump the version in `Resources/Info.plist` (CFBundleShortVersionString/CFBundleVersion) and
 `BrowserExtension/manifest.json` together (the extension can also move on its own, as 0.1.1 did).
 
-## 8. Bundled helpers (`scripts/build-vendor.sh SOURCE_DIR [qjs]`)
+## 8. Bundled helpers (`scripts/build-vendor.sh SOURCE_DIR [yt-dlp|qjs|licenses]`)
 
 | Helper | Version | Source | Notes |
 |---|---|---|---|
-| yt-dlp | 2026.12.06 | official `yt-dlp_macos` (universal), checked against `SHA2-256SUMS` | ~37 MB; self-updates in App Support |
+| yt-dlp | 2026.12.12 | official `yt-dlp_macos.zip` (unpacked, universal, macOS 11+), version + sha256 pinned in the script | in `vendor/yt-dlp`, 130 MB (zip 56 MB); updated by Haul (§6.2) |
 | QuickJS | 0.18.0 | built from source tarball, sha256 `28bcd89aa3683fd2a946537e5ce3f11cc46b5cbf3383c7561aaef3df5ff9f1dd` | CMake target is **`qjs_exe`** (target `qjs` is the library). Official prebuilt Mac binaries need **macOS 26** — don't use them. |
 | ffmpeg + ffprobe | 8.0 | source, minimal LGPL config, static, `--disable-network`, `--disable-autodetect` | Only the needed demuxers/muxers/decoders/parsers/bsfs; no lavfi (so `-f lavfi` tests fail by design) |
 | LAME | 3.100 | source, static | macOS fix: remove `lame_init_old` from `include/libmp3lame.sym` |
 
-SOURCE_DIR must contain `ffmpeg.tar.xz` (8.0), `lame.tar.gz` (3.100), `yt-dlp_macos`, `SHA2-256SUMS`; the QuickJS
-tarball is downloaded and checked if missing. Full run ≈10–15 min (ffmpeg twice). `qjs` argument refreshes only
-yt-dlp + QuickJS. All outputs are universal with minimum macOS 13.0 (yt-dlp: 10.13/11.0) and link only system libraries.
+SOURCE_DIR must contain `ffmpeg.tar.xz` (8.0) and `lame.tar.gz` (3.100); the QuickJS tarball and yt-dlp's zip are
+downloaded and checked if missing. Full run ≈10–15 min (ffmpeg twice). `qjs` refreshes only yt-dlp + QuickJS, `yt-dlp`
+only yt-dlp (seconds; needed once after 0.2.0, whose vendor/bin had the one-file yt-dlp). All outputs are universal with minimum macOS 13.0 (yt-dlp: 11.0) and link only system libraries.
 Licensing: ffmpeg/LAME are LGPL (we link statically into separate executables, not into Haul) — keep the config LGPL
 (no `--enable-gpl`/`--enable-nonfree`/`--enable-version3`; the script refuses them and checks that ffmpeg's configure
-says "LGPL version 2.1 or later"). The script also writes **`vendor/licenses/`**: `LICENSE-ffmpeg.txt`
+says "LGPL version 2.1 or later"). The script signs ffmpeg, ffprobe and qjs ad hoc (the linker signs only the arm64
+half); yt-dlp's files stay exactly as released (its `Python.framework` fails `codesign --verify` on its own, upstream too). The script also writes **`vendor/licenses/`**: `LICENSE-ffmpeg.txt`
 (COPYING.LGPLv2.1), `LICENSE-lame.txt` (COPYING), `LICENSE-quickjs.txt` (LICENSE), all taken from the source tarballs;
 `BUILDINFO.txt` (exact versions read from the tarballs, source sha256, configure flags, compiler, sha256 of the
 binaries); `VERSIONS` (the same for `build-app.sh`); and a copy of `build-vendor.sh` itself as the build recipe
@@ -384,7 +415,8 @@ Tasks/Downloads menus; batch download of 12 links; site grabber found 15 files o
 Settings › Network and Queues; Add dialog with queue, keep up to date and ZIP preview — all worked. The queue editor
 resize fix was not seen on screen (unverified).
 
-**Unit tests**: `Tests/HaulCoreTests` (Swift Testing, 140 tests in 20 suites: ConnectionRamp, queues/slots, scheduler,
+**Unit tests**: `Tests/HaulCoreTests` (Swift Testing, 166 tests in 22 suites: video lookups and yt-dlp updates with fake
+programs and a local server, ConnectionRamp, queues/slots, scheduler,
 when done, retry, sync, network/proxy, link logins, FTP, batch, link lists, link detection, HTML links, grabber +
 projects, ZIP preview). On a Mac with
 only the Command Line Tools run **`Tests/run-tests.sh`** (plain `swift test` doesn't find Testing.framework there; the
@@ -417,6 +449,9 @@ and confused the ramp's measurements).
   downloads.json, copy dist/Haul.app to dist/test/ with the new binaries, then restore. `defaults import`
   MERGES — `defaults delete` keys the test added. Plain `open "haul://…"` goes to whichever Haul.app
   LaunchServices registered (it started dist/Haul.app); use `open -a <test app> "haul://add?url=…"`.
+- **Isolated test copy** (no backup needed): copy the app, give it its own `CFBundleIdentifier` (own prefs), re-sign it ad
+  hoc, and start its binary with `CFFIXED_USER_HOME=<folder>` (own Application Support). The variable alone is not enough:
+  prefs go through cfprefsd by bundle id and landed in the owner's real ones.
 - Prefs written from outside (`defaults write`) are read by new downloads but don't trigger live changes
   (`UserDefaults.didChangeNotification` is in-process only); the Settings window does.
 - The Settings/Add pickers can't be operated by background computer-use tools (menus); it needs full-screen control.
@@ -424,8 +459,7 @@ and confused the ramp's measurements).
 ## 11. What's next (prioritized)
 0. **Next**: friend testing of 0.2.0, and Firefox add-on signing (item 5).
 1. **Real-world checks**: run the DMG on an Intel Mac and on macOS 13/14/15; test Gatekeeper "Open Anyway" flow
-   from a downloaded DMG on a clean Mac. Before the next DMG, run `scripts/build-vendor.sh SOURCE_DIR licenses`
-   once (vendor/licenses doesn't exist yet on the owner's Mac; build-app.sh --bundle-tools stops without it).
+   from a downloaded DMG on a clean Mac.
 2. **Windows version** (owner asked for it after the Mac app). Recommended plan:
    - Native **C# / .NET 8+ with WinUI 3** (or WPF), same architecture: engine port (HttpClient with one handler
      per connection, ranges, dynamic re-splitting, `RandomAccess.Write` into pre-sized file, JSON state, adaptive
