@@ -10,13 +10,13 @@ an admin password.**
 
 ## 1. Download the installer
 
-1. Open this page: **https://github.com/abhinashgiri/haul/releases/tag/windows-v0.1.1**
-2. Under **Assets**, click **Haul-Setup-0.1.1.exe** (about 205 MB).
+1. Open this page: **https://github.com/abhinashgiri/haul/releases/tag/windows-v0.1.2**
+2. Under **Assets**, click **Haul-Setup-0.1.2.exe** (about 205 MB).
 3. If your browser asks whether to keep it, choose **Keep**.
 
 ## 2. Install Haul
 
-1. Open the downloaded **Haul-Setup-0.1.1.exe**.
+1. Open the downloaded **Haul-Setup-0.1.2.exe**.
 2. Windows will probably show a blue box saying **"Windows protected your PC"**. This is normal: Haul is new and
    isn't signed with a paid certificate yet. Click **More info**, then **Run anyway**.
 3. Click **Next** through the installer, then **Install**, then **Finish**. Haul starts by itself.
