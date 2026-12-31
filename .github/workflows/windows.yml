@@ -95,7 +95,12 @@ jobs:
       - name: Unit and engine tests
         env:
           HAUL_BIG_TEST: "1"   # also download a 2 GB file over 8 connections (sparse-file check)
-        run: dotnet test tests/Haul.Core.Tests -c Release --logger "console;verbosity=normal"
+        shell: pwsh
+        run: |
+          $env:PATH = "$PWD\vendor\win-x64;$env:PATH"   # our ffmpeg, for the tests that finish a real video
+          ffmpeg -hide_banner -version | Select-Object -First 1
+          if ($LASTEXITCODE -ne 0) { throw "no ffmpeg for the tests" }
+          dotnet test tests/Haul.Core.Tests -c Release --logger "console;verbosity=normal"
 
       - name: Publish self-contained haul.exe (x64, ARM64, x86)
         shell: pwsh
@@ -215,7 +220,12 @@ jobs:
       - name: Unit and engine tests
         env:
           HAUL_BIG_TEST: "1"
-        run: dotnet test tests/Haul.Core.Tests -c Release --logger "console;verbosity=normal"
+        shell: pwsh
+        run: |
+          $env:PATH = "$PWD\vendor\win-arm64;$env:PATH"   # our ffmpeg, for the tests that finish a real video
+          ffmpeg -hide_banner -version | Select-Object -First 1
+          if ($LASTEXITCODE -ne 0) { throw "no ffmpeg for the tests" }
+          dotnet test tests/Haul.Core.Tests -c Release --logger "console;verbosity=normal"
       - name: haul.exe end to end, ARM64
         shell: pwsh
         run: |
@@ -343,7 +353,7 @@ jobs:
   ui-walkthrough:
     # Clicks through the installed app like a person (pywinauto, UI Automation) and keeps a screenshot of every
     # screen for a reviewer: artifact "ui-screenshots" (and "ui-screenshots-arm64"), with summary.md.
-    name: UI walkthrough (${{ matrix.os }})
+    name: UI walkthrough (${{ matrix.os }}${{ matrix.what }})
     needs: installer
     strategy:
       fail-fast: false
@@ -351,14 +361,22 @@ jobs:
         include:
           - os: windows-latest
             artifact: ui-screenshots
+            flags: --set-resolution 1920x1080
+          # Laptop screens and scaling: every window in light and dark, with the layout check (warnings only for now).
+          - { os: windows-latest, what: ", 1920x1080 at 100%", artifact: ui-layout-1920-100, flags: --set-resolution 1920x1080 --scale 100 --steps layout }
+          - { os: windows-latest, what: ", 1920x1080 at 150%", artifact: ui-layout-1920-150, flags: --set-resolution 1920x1080 --scale 150 --steps layout }
+          - { os: windows-latest, what: ", 1366x768 at 100%", artifact: ui-layout-1366-100, flags: --set-resolution 1366x768 --scale 100 --steps layout }
+          - { os: windows-latest, what: ", 1366x768 at 125%", artifact: ui-layout-1366-125, flags: --set-resolution 1366x768 --scale 125 --steps layout }
+          - { os: windows-latest, what: ", more features", artifact: ui-extended, flags: --set-resolution 1920x1080 --steps extended }
           - os: windows-11-arm
+            flags: --set-resolution 1920x1080
             artifact: ui-screenshots-arm64
             # GitHub's ARM image may still show Windows' first-login privacy screen over the desktop, which hides
             # every window from the test; that's the machine, not Haul, so this leg only reports.
             optional: true
     runs-on: ${{ matrix.os }}
     continue-on-error: ${{ matrix.optional == true }}
-    timeout-minutes: 30
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -374,12 +392,119 @@ jobs:
         shell: pwsh
         run: |
           $setup = (Get-ChildItem setup/Haul-Setup-*.exe | Select-Object -First 1).FullName
-          python -I windows/tests/ui_walkthrough.py $setup "$PWD/Tests/rangeserver.py" --out "$PWD/ui-screenshots" --set-resolution 1920x1080
+          python -I windows/tests/ui_walkthrough.py $setup "$PWD/Tests/rangeserver.py" --out "$PWD/ui-screenshots" ${{ matrix.flags }}
       - name: Keep the screenshots
         if: always()
         uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.artifact }}
           path: ui-screenshots
+          retention-days: 14
+          if-no-files-found: warn
+
+  extension-setup:
+    # Follows Haul's own steps in the real Chrome and Edge, folder picker included; screenshots + "Findings" in summary.md.
+    name: Browser extension setup (real Chrome and Edge)
+    needs: installer
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Install pywinauto (CI only)
+        run: python -m pip install --disable-pip-version-check "pywinauto==0.6.9"
+      - uses: actions/download-artifact@v8
+        with:
+          name: haul-setup
+          path: setup
+      - name: Set up the extension like a person would
+        shell: pwsh
+        run: |
+          $setup = (Get-ChildItem setup/Haul-Setup-*.exe | Select-Object -First 1).FullName
+          python -I windows/tests/extension_setup_e2e.py $setup --out "$PWD/extension-screenshots" --set-resolution 1920x1080 --prepare-browsers
+      - name: Keep the screenshots
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: extension-screenshots
+          path: extension-screenshots
+          retention-days: 14
+          if-no-files-found: warn
+
+  lookup-speed:
+    # Click on a video link -> quality list -> first byte, in the released 0.1.1 and in this build; cold and warm.
+    name: Video lookup speed, before and after (${{ matrix.os }})
+    needs: installer
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, optional: false }
+          - { os: windows-11-arm, optional: true }   # first-login screen may cover the desktop, see ui-walkthrough
+    runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ matrix.optional }}
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: python -m pip install --disable-pip-version-check "pywinauto==0.6.9"
+      - uses: actions/download-artifact@v8
+        with:
+          name: haul-setup
+          path: setup
+      - name: Measure
+        shell: pwsh
+        run: |
+          $setup = (Get-ChildItem setup/Haul-Setup-*.exe | Select-Object -First 1).FullName
+          New-Item -ItemType Directory old | Out-Null
+          Invoke-WebRequest "https://github.com/abhinashgiri/haul/releases/download/windows-v0.1.1/Haul-Setup-0.1.1.exe" -OutFile old/Haul-Setup-0.1.1.exe
+          python -I windows/tests/lookup_speed.py --setup "old=$PWD/old/Haul-Setup-0.1.1.exe" --setup "new=$setup" --runs 3 --youtube "https://www.youtube.com/watch?v=aqz-KE-bpKQ" --out "$PWD/lookup-speed.json" --check new
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: lookup-speed-${{ matrix.os }}
+          path: lookup-speed.json
+          retention-days: 14
+          if-no-files-found: warn
+
+  blocked-files:
+    # Lists every program file and its signature, then really blocks one helper at a time (App Control policy).
+    # Reports only, until it has proved itself on this machine.
+    name: Unsigned and blocked files (report)
+    needs: installer
+    runs-on: windows-latest
+    continue-on-error: true
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - uses: actions/download-artifact@v8
+        with:
+          name: haul-setup
+          path: setup
+      - name: Block one helper at a time
+        shell: pwsh
+        run: |
+          $setup = (Get-ChildItem setup/Haul-Setup-*.exe | Select-Object -First 1).FullName
+          python -I windows/tests/blocked_helpers_e2e.py $setup "$PWD/Tests/rangeserver.py" --require-policy
+      - name: Signatures of every file in an installed Haul
+        if: always()
+        shell: pwsh
+        run: |
+          $setup = (Get-ChildItem setup/Haul-Setup-*.exe | Select-Object -First 1).FullName
+          Start-Process $setup -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART" -Wait
+          New-Item -ItemType Directory -Force signatures | Out-Null
+          & windows/scripts/signature-audit.ps1 -InstallDir "$env:LOCALAPPDATA\Programs\Haul" -Out signatures -Setup $setup -Events
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: signatures
+          path: signatures
           retention-days: 14
           if-no-files-found: warn

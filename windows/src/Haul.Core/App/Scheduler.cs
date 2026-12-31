@@ -49,7 +49,7 @@ public sealed class QueueScheduler : IDisposable
                 if (!s.Enabled) continue;
                 foreach (var at in Occurrences(s.StartTime, s, _last, now)) events.Add((at, q.Id, true));
                 if (s.StopTime is { } stop)
-                    foreach (var at in Occurrences(stop, s, _last, now)) events.Add((at, q.Id, false));
+                    foreach (var at in Occurrences(stop, s, _last, now, dayOffset: stop <= s.StartTime ? 1 : 0)) events.Add((at, q.Id, false));
             }
             _last = now;
         }
@@ -61,13 +61,16 @@ public sealed class QueueScheduler : IDisposable
         }
     }
 
-    /// <summary>Times of day falling in (after, upTo] on allowed days.</summary>
-    static IEnumerable<DateTimeOffset> Occurrences(TimeOnly time, QueueSchedule s, DateTimeOffset after, DateTimeOffset upTo)
+    /// <summary>
+    /// Times of day falling in (after, upTo] on allowed days. <paramref name="dayOffset"/> 1 = the time belongs to the day
+    /// before: "Fridays 23:00 to 07:00" stops on Saturday morning.
+    /// </summary>
+    static IEnumerable<DateTimeOffset> Occurrences(TimeOnly time, QueueSchedule s, DateTimeOffset after, DateTimeOffset upTo, int dayOffset = 0)
     {
         for (var day = after.Date; day <= upTo.Date; day = day.AddDays(1))
         {
             var at = new DateTimeOffset(day.Add(time.ToTimeSpan()), upTo.Offset);
-            if (at > after && at <= upTo && s.AppliesTo(day.DayOfWeek)) yield return at;
+            if (at > after && at <= upTo && s.AppliesTo(day.AddDays(-dayOffset).DayOfWeek)) yield return at;
         }
     }
 

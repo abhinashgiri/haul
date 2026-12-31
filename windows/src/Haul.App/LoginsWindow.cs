@@ -13,9 +13,12 @@ namespace Haul.App;
 public sealed class LoginsWindow : Window
 {
     readonly NetworkSettingsStore _store;
-    readonly ListView _list = new() { MinHeight = 180 };
+    readonly ListView _list = new() { MinHeight = 110 };
 
-    sealed record Row(string Site, string UserName, string Connections);
+    sealed record Row(string Site, string UserName, string Connections)
+    {
+        public override string ToString() => $"{Site}, {UserName}";   // for screen readers
+    }
 
     readonly TextBox _windowsSites = new() { AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, MinHeight = 48, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
 
@@ -27,7 +30,7 @@ public sealed class LoginsWindow : Window
         Width = 620;
         Height = 560;
         MinWidth = 420;
-        MinHeight = 300;
+        MinHeight = 470;
         WindowStartupLocation = WindowStartupLocation.CenterOwner;
 
         var grid = new GridView();

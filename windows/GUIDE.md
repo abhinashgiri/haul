@@ -34,14 +34,15 @@ This step lets Haul catch the downloads you click in your browser. You only do i
 The first time Haul starts, a window called **"Catch downloads from your browser"** opens. If you closed it, open
 Haul, go to **Settings › Browser** and click **Set up browser extension…**.
 
-1. Click **Open in Edge** or **Open in Chrome**. Haul opens the browser's extensions page, opens a folder window,
-   and copies the folder's location for you.
-2. On the extensions page, turn on **Developer mode**. In Chrome it's a switch at the top right; in Edge it's at
-   the bottom left.
-3. Click **Load unpacked**. In the window that opens, click the address bar at the top, press **Ctrl+V** to paste
-   the location, press **Enter**, then click **Select Folder**.
-4. **Haul** now appears in the list of extensions. Back in Haul's window, the status turns green and says
-   **Connected**.
+1. Click your browser. Haul copies the location of the extension folder and opens the browser.
+2. Go to the browser's extensions page: click the address bar, type `chrome://extensions` and press **Enter** (in
+   Edge: `edge://extensions`). Skip this if the page is already open.
+3. Turn on **"Developer mode"**. In Chrome the switch is at the top right; in Edge it's on the left, near the bottom.
+4. Click **"Load unpacked"**. In the window that opens, click the **"Folder:"** box at the bottom, press **Ctrl+A**,
+   then **Ctrl+V**, and click **"Select Folder"**.
+
+**Haul Download Manager** now appears in the list of extensions. Back in Haul's window, the status turns green and says
+**Connected**.
 
 Good to know:
 - When the browser starts, it may show a note about **"developer mode extensions"**. That's expected. Close the
@@ -82,6 +83,10 @@ Go to **Windows Settings › Apps › Installed apps › Haul › Uninstall**. Y
 |---|---|
 | The browser still downloads files itself | Check that Haul is running (the icon near the clock) and that the Haul extension is turned on in the extensions page. |
 | No **↓ Download** button on YouTube | Reload the YouTube page. The button appears when you move the mouse over the video. |
+| "No items match your search" | The location went into the Search box at the top right. Click **Cancel**, click **"Load unpacked"** again, and use the **"Folder:"** box at the bottom. |
+| "Manifest file is missing or unreadable" | A different folder was picked. Click **"Copy location"** in Haul, then do step 4 again. |
+| The folder window looks empty | That's normal: it lists only folders, not files. |
+| Haul says "The extension isn't ready yet" | The window says why. Fix that, then click **Try again**. |
 | "Connected" never turns green | Restart the browser, then open the setup window again (**Settings › Browser › Set up browser extension…**). |
 | A download is slow | Some websites limit speed. Haul adds connections only when they actually make it faster. |
 

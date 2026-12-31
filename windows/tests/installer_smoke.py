@@ -227,9 +227,9 @@ clean_env = dict(os.environ, DOTNET_ROOT=r"C:\does-not-exist")
 
 # 1. Install -----------------------------------------------------------------------------------------------------
 check(run_setup(target, os.path.join(logs, "install.log")) == 0, "silent per-user install succeeded")
-helpers = ["yt-dlp.exe", "qjs.exe", "ffmpeg.exe", "ffprobe.exe"]
+helpers = [r"yt-dlp\yt-dlp.exe", "qjs.exe", "ffmpeg.exe", "ffprobe.exe"]
 for rel in ["Haul.exe", "haul-cli.exe", "unins000.exe", "LICENSES.txt", r"BrowserExtension\manifest.json",
-            r"tools\LICENSE-ffmpeg.txt", r"tools\LICENSE-lame.txt", r"tools\LICENSE-quickjs.txt", r"tools\BUILDINFO.txt"] \
+            r"tools\yt-dlp\VERSION.txt", r"tools\yt-dlp\_internal\base_library.zip", r"tools\LICENSE-ffmpeg.txt", r"tools\LICENSE-lame.txt", r"tools\LICENSE-quickjs.txt", r"tools\BUILDINFO.txt"] \
         + [rf"tools\{h}" for h in helpers]:
     check(os.path.isfile(os.path.join(target, rel)), f"installed {rel}")
 for rel in ["Haul.exe", "haul-cli.exe"] + [rf"tools\{h}" for h in helpers]:
@@ -275,11 +275,18 @@ app, pong = start_haul(haul_exe, os.path.join(work, "data-upgrade"))
 check(pong is not None, f"installed Haul runs before the upgrade ({pong})")
 if args.version:
     check(pong is not None and args.version in pong, f"it reports version {args.version}")
+# What Haul 0.1.1 had: a slow one-file yt-dlp.exe in tools and a copy in bin. The upgrade must remove both.
+old_files = [os.path.join(tools, "yt-dlp.exe"), os.path.join(DATA, "bin", "yt-dlp.exe")]
+for path in old_files:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as f:
+        f.write(b"MZ old one-file yt-dlp")
 check(run_setup(target, os.path.join(logs, "upgrade.log")) == 0, "upgrade over a running Haul succeeded")
+check(not any(os.path.exists(p) for p in old_files), "the old one-file yt-dlp.exe is gone after the upgrade")
 check(wait_for(lambda: app.poll() is not None, 30) is not None, "the running Haul was closed for the upgrade")
 stop(app)
 check(os.path.isfile(haul_exe) and pe_arch(haul_exe) == expected, "Haul.exe still installed after the upgrade")
-check(os.path.isfile(os.path.join(tools, "yt-dlp.exe")), "helpers still installed after the upgrade")
+check(os.path.isfile(os.path.join(tools, "yt-dlp", "yt-dlp.exe")), "helpers still installed after the upgrade")
 app, pong = start_haul(haul_exe, os.path.join(work, "data-after"))
 check(pong is not None, "Haul starts after the upgrade")
 stop(app)

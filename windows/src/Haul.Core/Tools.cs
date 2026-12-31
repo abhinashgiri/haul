@@ -10,6 +10,7 @@ namespace Haul.Core;
 /// Search order: <c>HAUL_TOOLS_DIR</c> (tests), Haul's own updatable copy in <c>%LOCALAPPDATA%\Haul\bin</c>, the
 /// <c>tools</c> folder installed next to haul.exe / Haul.exe, then the system PATH (skipped when
 /// <c>HAUL_BUNDLED_ONLY=1</c>, which simulates a PC that has only Haul installed).
+/// yt-dlp is different: the newest of the shipped and the updated unpacked ones, see <see cref="YtdlpInstall"/>.
 /// </summary>
 public static class Tools
 {
@@ -40,6 +41,7 @@ public static class Tools
     /// <summary>Full path of a helper ("yt-dlp", "ffmpeg", …), or null. ".exe" is added on Windows.</summary>
     public static string? Find(string name)
     {
+        if (name == "yt-dlp" && FindYtdlp() is { } ytdlp) return ytdlp;
         string file = OperatingSystem.IsWindows() ? name + ".exe" : name;
         foreach (string dir in SearchDirectories())
         {
@@ -49,8 +51,27 @@ public static class Tools
         return null;
     }
 
-    public static string Require(string name) =>
-        Find(name) ?? throw HaulException.Tool($"{name} was not found. Reinstall Haul to restore its helpers.");
+    /// <summary>
+    /// The unpacked yt-dlp. A one-file yt-dlp.exe (what Haul 0.1.1 left in <see cref="BinDirectory"/>) is slow to start,
+    /// so it is used only when there is no unpacked one; except in HAUL_TOOLS_DIR, which always decides.
+    /// </summary>
+    static string? FindYtdlp()
+    {
+        if (Environment.GetEnvironmentVariable("HAUL_TOOLS_DIR") is { Length: > 0 } custom)
+        {
+            if (YtdlpInstall.Unpacked(custom) is { } chosen) return chosen;
+            if (File.Exists(Path.Combine(custom, YtdlpInstall.ExeName))) return null;   // found by the usual search
+        }
+        return YtdlpInstall.Newest(YtdlpInstall.UpdatesDirectory, YtdlpInstall.BundledFolder);
+    }
+
+    public static string Require(string name)
+    {
+        if (Find(name) is { } path) return path;
+        var problem = new HelperProblem(name, HelperCause.Missing);
+        HelperMonitor.Shared.Report(null, problem);
+        throw problem.ToException();
+    }
 
     /// <summary>
     /// Options every yt-dlp run gets. YouTube needs a JavaScript engine: yt-dlp prefers Deno, but Haul ships
@@ -95,11 +116,17 @@ public sealed class ChildProcess
 
     readonly ProcessStartInfo _start;
     readonly object _lock = new();
+    readonly string? _input;
     Process? _process;
     bool _terminated;
 
-    public ChildProcess(string executable, IEnumerable<string> arguments)
+    /// <summary>Trying out a new version: a failure is the updater's business, not a problem to show.</summary>
+    internal bool IsTrial { get; init; }
+
+    /// <param name="input">Text for the program's standard input (for what must not be on a command line or disk).</param>
+    public ChildProcess(string executable, IEnumerable<string> arguments, string? input = null)
     {
+        _input = input;
         _start = new ProcessStartInfo(executable)
         {
             UseShellExecute = false,
@@ -107,6 +134,7 @@ public sealed class ChildProcess
             RedirectStandardInput = true,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
+            StandardInputEncoding = new UTF8Encoding(false),
             StandardOutputEncoding = new UTF8Encoding(false),
             StandardErrorEncoding = new UTF8Encoding(false),
         };
@@ -126,10 +154,14 @@ public sealed class ChildProcess
         }
     }
 
-    /// <summary><paramref name="onLine"/> receives stdout line by line, for progress parsing.</summary>
+    /// <summary>
+    /// <paramref name="onLine"/> receives stdout line by line, for progress parsing. Throws a <see cref="HaulException"/>
+    /// with a <see cref="HelperProblem"/> when Windows, an antivirus or a missing file kept the helper from running.
+    /// </summary>
     public async Task<Result> RunAsync(Action<string>? onLine = null, CancellationToken cancellationToken = default)
     {
         var process = new Process { StartInfo = _start };
+        using var inUse = !IsTrial && YtdlpInstall.IsYtdlp(_start.FileName) ? YtdlpInstall.Enter() : null;
         try
         {
             lock (_lock)
@@ -142,10 +174,19 @@ public sealed class ChildProcess
         }
         catch (System.ComponentModel.Win32Exception e)
         {
-            throw HaulException.Tool($"Could not start {Path.GetFileName(_start.FileName)}: {e.Message}");
+            throw Problem(HelperProblem.FromStartError(_start.FileName, e.NativeErrorCode, new System.ComponentModel.Win32Exception(e.NativeErrorCode).Message));
         }
-        process.StandardInput.Close();
         using var registration = cancellationToken.Register(Terminate);
+        // Written while the output is read, so neither side can block the other.
+        var stdinTask = Task.Run(async () =>
+        {
+            try
+            {
+                if (_input is not null) await process.StandardInput.WriteAsync(_input).ConfigureAwait(false);
+                process.StandardInput.Close();
+            }
+            catch (Exception e) when (e is IOException or ObjectDisposedException or InvalidOperationException) { /* it ended without reading */ }
+        }, CancellationToken.None);
 
         var stdout = new StringBuilder();
         var stderrTask = process.StandardError.ReadToEndAsync(CancellationToken.None);
@@ -170,10 +211,21 @@ public sealed class ChildProcess
         if (onLine is not null && line.Length > 0) onLine(line.ToString());
         string stderr = await stderrTask.ConfigureAwait(false);
         await process.WaitForExitAsync(CancellationToken.None).ConfigureAwait(false);
+        await stdinTask.ConfigureAwait(false);
         lock (_lock) _process = null;
-        int code = process.ExitCode;
+        var result = new Result(process.ExitCode, stdout.ToString(), stderr);
         process.Dispose();
-        return new Result(code, stdout.ToString(), stderr);
+        bool stopped;
+        lock (_lock) stopped = _terminated;
+        if (!stopped && HelperProblem.FromRun(_start.FileName, result) is { } problem) throw Problem(problem);
+        if (!stopped && !IsTrial && result.ExitCode == 0) HelperMonitor.Shared.ReportWorking(_start.FileName);
+        return result;
+    }
+
+    HaulException Problem(HelperProblem problem)
+    {
+        if (!IsTrial) HelperMonitor.Shared.Report(_start.FileName, problem);
+        return problem.ToException();
     }
 }
 

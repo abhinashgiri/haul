@@ -130,7 +130,9 @@ public partial class App : Application
         Task.Run(() =>
         {
             WindowsIntegration.InstallBundledTools();
+            YtdlpInstall.CleanUp();
             try { ExtensionSetup.Sync(); } catch (Exception) { }
+            _ = CheckHelpersAsync();
         });
         // The window comes last: catching browser downloads and the queue must work even if it fails to load.
         _main = new MainWindow();

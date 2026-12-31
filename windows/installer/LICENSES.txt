@@ -50,14 +50,15 @@ Configuration: --disable-shared --enable-static --disable-frontend CFLAGS="-O2 -
 Build change: the line "lame_init_old" is removed from include/libmp3lame.sym (a known LAME 3.100 build bug).
 
 
-3. yt-dlp 2026.12.06 (yt-dlp.exe)
----------------------------------
+3. yt-dlp 2026.12.12 (tools\yt-dlp)
+----------------------------------
 Licence: The Unlicense (public domain dedication): https://unlicense.org/
-Official release file, unchanged (yt-dlp.exe, yt-dlp_arm64.exe or yt-dlp_x86.exe, installed as yt-dlp.exe):
-  https://github.com/yt-dlp/yt-dlp/releases/tag/2026.12.06
-The yt-dlp program file also contains Python and other libraries under their own licences; they are listed
-in the THIRD_PARTY_LICENSES file published with that yt-dlp release (link above).
-Haul lets yt-dlp update itself in %LOCALAPPDATA%\Haul\bin.
+Official release files, unchanged (unpacked from yt-dlp_win.zip, yt-dlp_win_arm64.zip or yt-dlp_win_x86.zip; the program
+itself is renamed to yt-dlp.exe):
+  https://github.com/yt-dlp/yt-dlp/releases/tag/2026.12.12
+The folder also contains Python and other libraries under their own licences; they are listed in
+tools\yt-dlp\_internal\THIRD_PARTY_LICENSES.txt.
+Haul downloads newer official yt-dlp releases to %LOCALAPPDATA%\Haul\bin\ytdlp and checks them against the published checksums.
 
 
 4. QuickJS-ng 0.18.0 (qjs.exe)

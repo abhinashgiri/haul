@@ -330,7 +330,7 @@ public sealed class DownloadStore : IDisposable
 
     public void PauseAll() => Run(() =>
     {
-        foreach (var i in _items.Where(i => i.State is DownloadState.Running or DownloadState.Queued).ToList()) Pause(i.Id);
+        foreach (var i in _items.Where(i => i.State is DownloadState.Running or DownloadState.Queued || i.WaitingToRetry).ToList()) Pause(i.Id);
     });
 
     public void ResumeAll() => Run(() =>
@@ -458,7 +458,7 @@ public sealed class DownloadStore : IDisposable
     /// <summary>Pauses every unfinished download of a playlist group.</summary>
     public void PauseGroup(string groupId) => Run(() =>
     {
-        foreach (var i in _items.Where(i => i.GroupId == groupId && i.State is DownloadState.Running or DownloadState.Queued or DownloadState.Scheduled).ToList()) Pause(i.Id);
+        foreach (var i in _items.Where(i => i.GroupId == groupId && (i.State is DownloadState.Running or DownloadState.Queued or DownloadState.Scheduled || i.WaitingToRetry)).ToList()) Pause(i.Id);
     });
 
     /// <summary>Resumes every paused, failed or waiting download of a playlist group.</summary>
@@ -565,7 +565,8 @@ public sealed class DownloadStore : IDisposable
         {
             foreach (var (id, job) in _jobs)
             {
-                if (Find(id) is { } item) item.State = DownloadState.Queued;
+                // Only what is really running: one the user paused or stopped a moment ago may still be winding down.
+                if (Find(id) is { State: DownloadState.Running } item) item.State = DownloadState.Queued;
                 job.Cts.Cancel();
             }
             _started = false;   // nothing new starts
@@ -1047,6 +1048,14 @@ public sealed class DownloadStore : IDisposable
     void OnSettingsChanged(object? sender, EventArgs e) => Run(() =>
     {
         ApplyLimits();
+        // Downloads of a queue that was removed move to the main queue (otherwise no queue button or list shows them).
+        var known = _settings.Current.Queues.Select(q => q.Id).ToHashSet();
+        foreach (var item in _items.Where(i => !known.Contains(i.QueueId)).ToList())
+        {
+            item.QueueId = QueueSettings.MainId;
+            Emit(Event.Changed, item);
+            MarkDirty();
+        }
         Pump(false);
     });
 

@@ -45,7 +45,7 @@ public static class WindowsIntegration
     }
 
     /// <summary>
-    /// Copies the helpers shipped next to Haul.exe (tools\yt-dlp.exe, ffmpeg.exe, qjs.exe…) to %LOCALAPPDATA%\Haul\bin
+    /// Copies the helpers shipped next to Haul.exe (tools\ffmpeg.exe, qjs.exe…; not yt-dlp, see YtdlpInstall) to %LOCALAPPDATA%\Haul\bin
     /// when missing or older there, so yt-dlp can update itself in a folder Haul may write to.
     /// </summary>
     public static int InstallBundledTools()

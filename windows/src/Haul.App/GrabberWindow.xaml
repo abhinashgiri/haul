@@ -1,7 +1,7 @@
 <Window x:Class="Haul.App.GrabberWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Grab files from a site" Width="820" Height="680" MinWidth="600" MinHeight="520"
+        Title="Grab files from a site" Width="820" Height="680" MinWidth="600" MinHeight="460"
         ResizeMode="CanResize" WindowStartupLocation="CenterOwner">
   <Grid Margin="20">
     <Grid.RowDefinitions>
@@ -23,7 +23,7 @@
               <Button Content="Rename…" Padding="10,2" Margin="6,0,0,0" Click="ProjectRename_Click" />
               <Button Content="Delete" Padding="10,2" Margin="6,0,0,0" Click="ProjectDelete_Click" />
             </StackPanel>
-            <ComboBox x:Name="ProjectBox" DisplayMemberPath="Label" SelectionChanged="ProjectBox_SelectionChanged"
+            <ComboBox x:Name="ProjectBox" AutomationProperties.Name="Project" DisplayMemberPath="Label" SelectionChanged="ProjectBox_SelectionChanged"
                       ToolTip="Open a saved grabber project" />
           </DockPanel>
           <TextBlock x:Name="ProjectInfo" Foreground="{DynamicResource SubtleFg}" FontSize="12" Margin="0,4,0,0" TextWrapping="Wrap" />
@@ -37,9 +37,9 @@
     <ScrollViewer Grid.Row="1" x:Name="Step1" VerticalScrollBarVisibility="Auto">
       <StackPanel>
         <TextBlock Text="Start page" FontWeight="SemiBold" />
-        <TextBox x:Name="UrlBox" Margin="0,4,0,0" />
+        <TextBox x:Name="UrlBox" AutomationProperties.Name="Start page" Margin="0,4,0,0" />
         <TextBlock Text="How deep" FontWeight="SemiBold" Margin="0,14,0,0" />
-        <ComboBox x:Name="DepthBox" Margin="0,4,0,0" Width="360" HorizontalAlignment="Left" />
+        <ComboBox x:Name="DepthBox" AutomationProperties.Name="How deep" Margin="0,4,0,0" Width="360" HorizontalAlignment="Left" />
         <TextBlock Text="Which pages" FontWeight="SemiBold" Margin="0,14,0,0" />
         <RadioButton x:Name="SameSiteBox" Content="Pages on this site" IsChecked="True" Margin="0,4,0,0" />
         <RadioButton x:Name="SameFolderBox" Content="Only pages in the start page's folder and below it" Margin="0,4,0,0" />
@@ -88,7 +88,7 @@
         </WrapPanel>
         <DockPanel Margin="0,6,0,0">
           <TextBlock Text="Other extensions" VerticalAlignment="Center" Margin="0,0,8,0" />
-          <TextBox x:Name="CustomExtBox" ToolTip="For example: torrent, srt, psd" />
+          <TextBox x:Name="CustomExtBox" AutomationProperties.Name="Other extensions" ToolTip="For example: torrent, srt, psd" />
         </DockPanel>
         <TextBlock Foreground="{DynamicResource SubtleFg}" FontSize="12" Margin="0,4,0,0" TextWrapping="Wrap"
                    Text="Tick nothing and leave the box empty to list every file that isn't a web page." />
@@ -153,7 +153,7 @@
           <Button Content="Select none" Padding="8,2" Margin="6,0,0,0" Click="SelectNone_Click" />
         </StackPanel>
         <TextBlock Text="Show" VerticalAlignment="Center" Margin="0,0,6,0" />
-        <TextBox x:Name="FilterBox" Width="220" HorizontalAlignment="Left" TextChanged="FilterBox_TextChanged"
+        <TextBox x:Name="FilterBox" AutomationProperties.Name="Show" Width="220" HorizontalAlignment="Left" TextChanged="FilterBox_TextChanged"
                  ToolTip="Type part of a name or address to show only those files. Select all/none act on what is shown." />
       </DockPanel>
       <ListView Grid.Row="1" x:Name="ResultList" Margin="0,8,0,0" VirtualizingPanel.IsVirtualizing="True">
@@ -193,12 +193,12 @@
         <TextBlock Text="Save to" VerticalAlignment="Center" Margin="0,0,10,0" />
         <DockPanel Grid.Column="1" Grid.ColumnSpan="3">
           <Button DockPanel.Dock="Right" Content="Browse…" Margin="6,0,0,0" Padding="10,3" Click="Browse_Click" />
-          <TextBox x:Name="FolderBox" ToolTip="Leave empty to use Haul's download folder (sorted by category if that's on in Settings)." />
+          <TextBox x:Name="FolderBox" AutomationProperties.Name="Save to" ToolTip="Leave empty to use Haul's download folder (sorted by category if that's on in Settings)." />
         </DockPanel>
         <TextBlock Grid.Row="1" Text="Category" VerticalAlignment="Center" Margin="0,8,10,0" />
-        <ComboBox Grid.Row="1" Grid.Column="1" x:Name="CategoryBox" Margin="0,8,12,0" />
+        <ComboBox Grid.Row="1" Grid.Column="1" x:Name="CategoryBox" AutomationProperties.Name="Category" Margin="0,8,12,0" />
         <TextBlock Grid.Row="1" Grid.Column="2" Text="Queue" VerticalAlignment="Center" Margin="0,8,10,0" />
-        <ComboBox Grid.Row="1" Grid.Column="3" x:Name="QueueBox" Margin="0,8,0,0" DisplayMemberPath="Name" />
+        <ComboBox Grid.Row="1" Grid.Column="3" x:Name="QueueBox" AutomationProperties.Name="Queue" Margin="0,8,0,0" DisplayMemberPath="Name" />
       </Grid>
     </Grid>
 

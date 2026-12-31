@@ -46,7 +46,7 @@ public sealed record BrowserLookup(Func<string, string?> AppPath, Func<string, b
 /// <c>%LOCALAPPDATA%\Haul\Browser Extension</c>, and refreshes its files from the copy next to Haul.exe on every
 /// launch: the extension updates whenever Haul does (after a browser restart).
 /// </summary>
-public static class ExtensionSetup
+public static partial class ExtensionSetup
 {
     /// <summary>The fixed folder the user picks in "Load unpacked". Show it and copy it to the clipboard.</summary>
     public static string Folder =>
@@ -64,32 +64,55 @@ public static class ExtensionSetup
     /// the repository's extension folder are skipped. Never deletes anything: files the user (or an older Haul) left
     /// in the target stay. Returns the number of files copied; 0 when the source is missing or everything is current.
     /// </summary>
-    public static int Sync(string source, string target)
+    public static int Sync(string source, string target) => Sync(source, target, null);
+
+    // Start-up and the setup window may both sync at the same moment; they share the temporary file names.
+    static readonly Lock SyncLock = new();
+
+    /// <param name="failed">Told about each file that couldn't be copied, and why.</param>
+    static int Sync(string source, string target, Action<string, Exception>? failed)
     {
         if (!Directory.Exists(source)) return 0;
-        int copied = 0;
-        Directory.CreateDirectory(target);
-        foreach (string dir in Directory.EnumerateDirectories(source, "*", SearchOption.AllDirectories))
-            if (IsPartOfExtension(Path.GetRelativePath(source, dir), isDirectory: true))
-                Directory.CreateDirectory(Path.Combine(target, Path.GetRelativePath(source, dir)));
-        foreach (string file in Directory.EnumerateFiles(source, "*", SearchOption.AllDirectories))
+        lock (SyncLock)
         {
-            if (!IsPartOfExtension(Path.GetRelativePath(source, file), isDirectory: false)) continue;
-            string destination = Path.Combine(target, Path.GetRelativePath(source, file));
-            try
+            int copied = 0;
+            Directory.CreateDirectory(target);
+            foreach (string file in ExtensionFiles(source))
             {
-                if (SameContent(file, destination)) continue;
+                string destination = Path.Combine(target, file);
                 string temp = destination + ".haul-new";
-                File.Copy(file, temp, overwrite: true);
-                File.Move(temp, destination, overwrite: true);
-                copied++;
+                try
+                {
+                    if (SameContent(Path.Combine(source, file), destination)) continue;
+                    Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+                    ClearReadOnly(temp);
+                    File.Copy(Path.Combine(source, file), temp, overwrite: true);
+                    ClearReadOnly(temp);          // File.Copy copies the attribute too
+                    ClearReadOnly(destination);   // Windows refuses to replace a read-only file
+                    File.Move(temp, destination, overwrite: true);
+                    copied++;
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+                {
+                    /* a browser may hold a file open: the next launch (or the setup window's check) tries again */
+                    failed?.Invoke(file, e);
+                    try { File.Delete(temp); } catch (Exception d) when (d is IOException or UnauthorizedAccessException) { }
+                }
             }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-            {
-                /* a browser may hold a file open: the next launch tries again */
-            }
+            return copied;
         }
-        return copied;
+    }
+
+    /// <summary>The extension's own files in a folder, as relative paths.</summary>
+    static IEnumerable<string> ExtensionFiles(string folder) =>
+        Directory.EnumerateFiles(folder, "*", SearchOption.AllDirectories)
+            .Select(f => Path.GetRelativePath(folder, f))
+            .Where(f => IsPartOfExtension(f, isDirectory: false));
+
+    static void ClearReadOnly(string file)
+    {
+        var info = new FileInfo(file);
+        if (info.Exists && info.IsReadOnly) info.IsReadOnly = false;
     }
 
     /// <summary>Folders and files of the extension folder that are not part of the extension a browser loads.</summary>
@@ -110,7 +133,16 @@ public static class ExtensionSetup
     {
         if (!File.Exists(b)) return false;
         if (new FileInfo(a).Length != new FileInfo(b).Length) return false;
-        return File.ReadAllBytes(a).AsSpan().SequenceEqual(File.ReadAllBytes(b));
+        return ReadShared(a).AsSpan().SequenceEqual(ReadShared(b));
+    }
+
+    /// <summary>Reads a file even while a browser or a virus scanner has it open.</summary>
+    static byte[] ReadShared(string path)
+    {
+        using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        using var content = new MemoryStream();
+        file.CopyTo(content);
+        return content.ToArray();
     }
 
     // Name, exe, extensions page, and where each installs when App Paths doesn't say (per machine and per user).
@@ -190,7 +222,11 @@ public static class ExtensionSetup
         return string.IsNullOrEmpty(value) ? null : value.TrimEnd('\\') + pattern[(end + 1)..];
     }
 
-    /// <summary>Starts the browser at its extensions page. False if it couldn't be started.</summary>
+    /// <summary>
+    /// Starts the browser and asks for its extensions page. False if it couldn't be started. True doesn't mean the
+    /// page shows: Chromium ignores chrome:// addresses on its command line (ValidateLaunchUrlWebUnsafe in
+    /// chrome/browser/ui/startup/url_util.cc) and opens an empty tab, so the setup steps also say how to get there.
+    /// </summary>
     public static bool OpenExtensionsPage(ChromiumBrowser browser)
     {
         try
@@ -206,18 +242,13 @@ public static class ExtensionSetup
         }
     }
 
-    /// <summary>Opens an Explorer window with the extension folder selected (after making sure it is current).</summary>
+    /// <summary>Opens the extension folder itself in Explorer (its files, not the folder above it).</summary>
     public static bool RevealFolder()
     {
-        if (!OperatingSystem.IsWindows()) return false;
-        Sync();
-        string folder = Folder;
-        Directory.CreateDirectory(folder);
+        if (!OperatingSystem.IsWindows() || !Directory.Exists(Folder)) return false;
         try
         {
-            // explorer.exe wants exactly: /select,"C:\path with spaces" (one argument, quotes around the path only).
-            var info = new ProcessStartInfo("explorer.exe", $"/select,\"{folder}\"") { UseShellExecute = false };
-            using var process = Process.Start(info);
+            using var process = Process.Start(new ProcessStartInfo("explorer.exe", $"\"{Folder}\"") { UseShellExecute = false });
             return process is not null;
         }
         catch (Exception e) when (e is System.ComponentModel.Win32Exception or InvalidOperationException)

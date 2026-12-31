@@ -78,6 +78,7 @@ public sealed class DownloadRow : INotifyPropertyChanged
     int MaxTries => (App.Current.Settings.Current.Queue(Item.QueueId) ?? App.Current.Settings.Current.MainQueue).RetryCount;
 
     public string ToolTip => $"{Item.Url}\n{Item.Folder}" + (Item.QualityLabel is { } q ? $"\nQuality: {q}" : "")
+        + (Item.State == DownloadState.Failed && Item.Error is { } error ? $"\n{error}" : "")
         + (Item.Description is { } d ? $"\n{d}" : "")
         + (Item.Sync is { Enabled: true } sync ? $"\nKept up to date" + (sync.LastChecked is { } at ? $", last checked {at.LocalDateTime:g}: {sync.LastResult}" : "") : "");
 }

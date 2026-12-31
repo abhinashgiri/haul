@@ -76,6 +76,9 @@
       </WrapPanel>
     </Border>
 
+    <!-- Shown only while Windows or an antivirus keeps a helper program from running -->
+    <local:HelperNotice DockPanel.Dock="Top" />
+
     <!-- Status bar -->
     <Border DockPanel.Dock="Bottom" BorderThickness="0,1,0,0" BorderBrush="{DynamicResource Line}" Background="{DynamicResource PanelBg}">
       <DockPanel Margin="10,4">
@@ -156,7 +159,7 @@
           </GroupStyle>
         </ListView.GroupStyle>
         <ListView.View>
-          <GridView x:Name="Columns">
+          <GridView x:Name="Columns" AllowsColumnReorder="True">
             <GridViewColumn x:Name="ColName" Header="Name" Width="300">
               <GridViewColumn.CellTemplate>
                 <DataTemplate><TextBlock Text="{Binding Name}" TextTrimming="CharacterEllipsis" /></DataTemplate>
@@ -199,13 +202,13 @@
             <MenuItem x:Name="MenuOpenWith" Header="Open with…" Click="OpenWith_Click" />
             <MenuItem x:Name="MenuOpenFolder" Header="Open folder" Click="OpenFolder_Click" />
             <Separator />
-            <MenuItem x:Name="MenuResume" Header="Resume" Click="Resume_Click" />
-            <MenuItem x:Name="MenuPause" Header="Pause" Click="Pause_Click" />
+            <MenuItem x:Name="MenuResume" AutomationProperties.AutomationId="MenuItemResume" Header="Resume" Click="Resume_Click" />
+            <MenuItem x:Name="MenuPause" AutomationProperties.AutomationId="MenuItemPause" Header="Pause" Click="Pause_Click" />
             <MenuItem x:Name="MenuStartNow" Header="Start now (skip the queue)" Click="StartNow_Click" />
-            <MenuItem x:Name="MenuRedownload" Header="Redownload" Click="Redownload_Click" />
+            <MenuItem x:Name="MenuRedownload" AutomationProperties.AutomationId="MenuItemRedownload" Header="Redownload" Click="Redownload_Click" />
             <MenuItem x:Name="MenuZipPreview" Header="Preview contents…" Click="ZipPreview_Click" ToolTip="See the files inside this ZIP on the server" />
             <MenuItem x:Name="MenuRefresh" Header="Refresh download address…" Click="Refresh_Click" />
-            <MenuItem Header="Copy link" Click="CopyLink_Click" />
+            <MenuItem AutomationProperties.AutomationId="MenuItemCopyLink" Header="Copy link" Click="CopyLink_Click" />
             <Separator />
             <MenuItem x:Name="MenuSync" Header="Keep this file up to date" IsCheckable="True" Click="KeepInSync_Click" />
             <MenuItem x:Name="MenuSyncNow" Header="Check for a new version now" Click="CheckNow_Click" />

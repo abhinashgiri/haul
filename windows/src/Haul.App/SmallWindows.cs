@@ -13,7 +13,8 @@ public sealed class CompleteWindow : Window
 {
     public CompleteWindow(DownloadItem item)
     {
-        Theme.Attach(this);
+        Theme.Attach(this, fit: false);
+        WindowFitter.AttachAt(this, WindowFitter.Corner.BottomRight, 16, 16);
         Title = "Download complete";
         SizeToContent = SizeToContent.Height;
         Width = 520;
@@ -21,8 +22,6 @@ public sealed class CompleteWindow : Window
         Topmost = true;
         ShowActivated = false;
         WindowStartupLocation = WindowStartupLocation.Manual;
-        var area = SystemParameters.WorkArea;
-        Loaded += (_, _) => { Left = area.Right - ActualWidth - 16; Top = area.Bottom - ActualHeight - 16; };
 
         string path = item.SavedPath ?? Path.Combine(item.Folder, item.DisplayName);
         var panel = new StackPanel { Margin = new Thickness(20) };
@@ -113,7 +112,6 @@ public sealed class PropertiesWindow : Window
         Title = "Properties — " + item.DisplayName;
         Width = 600;
         SizeToContent = SizeToContent.Height;
-        MaxHeight = SystemParameters.WorkArea.Height - 40;
         ResizeMode = ResizeMode.CanResize;
         WindowStartupLocation = WindowStartupLocation.CenterOwner;
 
@@ -219,7 +217,6 @@ public sealed class PropertiesWindow : Window
             AddRow("Synchronization", sync);
         }
 
-        var panel = new DockPanel { Margin = new Thickness(20) };
         var buttons = Shell.ButtonRow(
             Shell.Button("OK", () =>
             {
@@ -245,9 +242,8 @@ public sealed class PropertiesWindow : Window
                 Close();
             }, isDefault: true),
             Shell.Button("Cancel", Close, isCancel: true));
-        DockPanel.SetDock(buttons, Dock.Bottom);
-        panel.Children.Add(buttons);
-        panel.Children.Add(new ScrollViewer { Content = grid, VerticalScrollBarVisibility = ScrollBarVisibility.Auto });
+        var panel = Shell.AboveButtons(new ScrollViewer { Content = grid, Focusable = false, VerticalScrollBarVisibility = ScrollBarVisibility.Auto }, buttons);
+        panel.Margin = new Thickness(20);
         Content = panel;
     }
 }
@@ -355,9 +351,8 @@ public sealed class DropTargetWindow : Window
         AllowDrop = true;
         AllowsTransparency = true;
         Background = Brushes.Transparent;
-        var area = SystemParameters.WorkArea;
-        Left = area.Right - Width - 24;
-        Top = area.Top + 120;
+        WindowStartupLocation = WindowStartupLocation.Manual;
+        WindowFitter.AttachAt(this, WindowFitter.Corner.TopRight, 24, 120);
 
         var border = new Border
         {
@@ -418,7 +413,10 @@ public static class DropLinks
 /// <summary>"Preview contents": the files inside a ZIP on the server, read without downloading it (ZipPreview).</summary>
 public sealed class ZipPreviewWindow : Window
 {
-    public sealed record Row(string Name, string Size, string Modified, string Note);
+    public sealed record Row(string Name, string Size, string Modified, string Note)
+    {
+        public override string ToString() => Name;   // for screen readers
+    }
 
     readonly CancellationTokenSource _cts = new();
 

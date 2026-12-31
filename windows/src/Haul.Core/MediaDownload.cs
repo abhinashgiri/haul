@@ -21,8 +21,8 @@ public sealed partial class MediaDownload
         public TimeSpan? Eta => Total is { } t && BytesPerSecond > 1 ? TimeSpan.FromSeconds(Math.Max(0, t - Received) / BytesPerSecond) : null;
     }
 
-    public MediaInfo Info { get; }
-    public QualityOption Option { get; }
+    public MediaInfo Info { get; private set; }
+    public QualityOption Option { get; private set; }
     public string Directory { get; }
     public int Connections { get; }
     /// <summary>Connection count to start each stream at (learned from earlier downloads from the same site).</summary>
@@ -37,6 +37,10 @@ public sealed partial class MediaDownload
     public ConnectionGate? ConnectionGate { get; set; }
     public Action<Progress>? OnProgress { get; set; }
 
+    /// <summary>Looks the page up again, given the result whose links the site no longer accepts.</summary>
+    public Func<MediaInfo, CancellationToken, Task<MediaInfo>>? Refresh { get; set; }
+
+    readonly CancellationTokenSource _stopping = new();
     readonly object _lock = new();
     readonly List<SegmentedDownload> _engines = [];
     readonly Dictionary<int, DownloadProgress> _streamProgress = [];
@@ -53,19 +57,34 @@ public sealed partial class MediaDownload
 
     // Looking up a page
 
-    /// <summary>Asks yt-dlp what is on a page. Throws if the page has no video yt-dlp understands.</summary>
-    public static async Task<MediaInfo> FetchInfoAsync(Uri url, string? cookiesFromBrowser = null, CancellationToken cancellationToken = default)
+    /// <summary>The yt-dlp arguments of a lookup. May hold the proxy password: never log them.</summary>
+    internal static List<string> LookupArguments(Uri url, string? cookiesFromBrowser)
     {
-        string ytdlp = Tools.Require("yt-dlp");
         var args = Tools.YtdlpBaseArguments();
         args.AddRange(["--dump-json", "--no-playlist", "--no-warnings", "--no-progress"]);
         if (cookiesFromBrowser is not null) args.AddRange(["--cookies-from-browser", cookiesFromBrowser]);
         args.Add(url.AbsoluteUri);
-        var result = await new ChildProcess(ytdlp, args).RunAsync(cancellationToken: cancellationToken).ConfigureAwait(false);
+        return args;
+    }
+
+    /// <summary>
+    /// Asks yt-dlp what is on a page. Throws if the page has no video yt-dlp understands. Always a new lookup, which takes
+    /// seconds: use <see cref="MediaLookups"/> unless that is the point.
+    /// </summary>
+    public static async Task<MediaInfo> FetchInfoAsync(Uri url, string? cookiesFromBrowser = null, CancellationToken cancellationToken = default)
+    {
+        string ytdlp = Tools.Require("yt-dlp");
+        var result = await new ChildProcess(ytdlp, LookupArguments(url, cookiesFromBrowser)).RunAsync(cancellationToken: cancellationToken).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
         string? line = result.Stdout.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).FirstOrDefault();
         if (result.ExitCode != 0 || line is null)
-            throw HaulException.Tool(CleanError(result.Stderr) ?? "No video found on this page.");
-        try { return MediaInfo.Parse(line); }
+            throw await HelperMonitor.Shared.ExplainAsync(CleanError(result.Stderr) ?? "No video found on this page.", JsHelpers(url)).ConfigureAwait(false);
+        try
+        {
+            var info = MediaInfo.Parse(line);
+            info.Raw = line;
+            return info;
+        }
         catch (JsonException e) { throw HaulException.Tool($"Could not read the video details: {e.Message}"); }
     }
 
@@ -102,6 +121,13 @@ public sealed partial class MediaDownload
         }
     }
 
+    /// <summary>YouTube needs a JavaScript engine; yt-dlp doesn't say when Haul's can't run.</summary>
+    internal static string[] JsHelpers(Uri page) => NeedsJavaScript(page) && Tools.Find("deno") is null ? ["qjs"] : [];
+
+    /// <summary>YouTube pages, the only ones that need the qjs helper.</summary>
+    public static bool NeedsJavaScript(Uri page) =>
+        page.Host is "youtu.be" or "youtube.com" || page.Host.EndsWith(".youtube.com", StringComparison.OrdinalIgnoreCase);
+
     /// <summary>The last "ERROR:" line from yt-dlp, without its "[youtube] id:" prefix.</summary>
     internal static string? CleanError(string stderr)
     {
@@ -127,6 +153,7 @@ public sealed partial class MediaDownload
             engines = [.. _engines];
             child = _child;
         }
+        _stopping.Cancel();
         foreach (var e in engines) e.Pause();
         child?.Terminate();
     }
@@ -146,14 +173,16 @@ public sealed partial class MediaDownload
         {
             try { produced = await RunDirectAsync(streams, work).ConfigureAwait(false); }
             catch (HaulException e) when (e.Kind is HaulErrorKind.Paused or HaulErrorKind.Cancelled) { throw; }
-            catch (HaulException) when (!IsPaused)
+            // A blocked or missing ffmpeg would stop yt-dlp too, after downloading everything again.
+            catch (HaulException e) when (!IsPaused && HelperProblem.In(e) is null)
             {
-                // The direct links were refused (expired, or the site wants extra checks).
-                // yt-dlp knows the site's tricks, so let it try.
-                produced = await RunWithYtdlpAsync(work).ConfigureAwait(false);
+                // Expired links: look the page up once more and continue where the streams stopped. Otherwise (the site
+                // wants extra checks) yt-dlp knows the site's tricks, so let it try.
+                produced = (IsRefused(e) ? await RetryWithNewLinksAsync(work).ConfigureAwait(false) : null)
+                    ?? await RunWithYtdlpAsync(work, reuseLookup: false).ConfigureAwait(false);
             }
         }
-        else produced = await RunWithYtdlpAsync(work).ConfigureAwait(false);
+        else produced = await RunWithYtdlpAsync(work, reuseLookup: true).ConfigureAwait(false);
 
         string target = FileNames.Unique(Path.Combine(Directory, FinalName()));
         await FileSystem.MoveWithRetryAsync(produced, target).ConfigureAwait(false);
@@ -169,8 +198,34 @@ public sealed partial class MediaDownload
 
     bool IsPaused { get { lock (_lock) return _paused; } }
 
+    static bool IsRefused(HaulException e) => e is { Kind: HaulErrorKind.BadStatus, StatusCode: 403 or 410 };
+
+    /// <summary>One more lookup, then the same quality again. Null if that didn't help either.</summary>
+    async Task<string?> RetryWithNewLinksAsync(string work)
+    {
+        if (Refresh is null) return null;
+        MediaInfo info;
+        try { info = await Refresh(Info, _stopping.Token).ConfigureAwait(false); }
+        catch (OperationCanceledException) { throw HaulException.Paused(); }
+        catch (HaulException e) when (HelperProblem.In(e) is null) { return null; }
+        if (info.Id != Info.Id || QualityPicker.Options(info).FirstOrDefault(o => o.Id == Option.Id) is not { } option) return null;
+        var streams = new[] { option.Video, option.Audio }.OfType<MediaFormat>().ToList();
+        if (streams.Count == 0 || !streams.All(s => s.IsDirectHttp)) return null;
+        lock (_lock)
+        {
+            if (_paused) throw HaulException.Paused();
+            _engines.Clear();
+            _streamProgress.Clear();
+        }
+        (Info, Option) = (info, option);
+        try { return await RunDirectAsync(streams, work).ConfigureAwait(false); }
+        catch (HaulException e) when (IsRefused(e) && !IsPaused) { return null; }
+    }
+
     async Task<string> RunDirectAsync(List<MediaFormat> streams, string work)
     {
+        // Every direct download ends with ffmpeg: say so now if it can't run, not after gigabytes.
+        await HelperMonitor.Shared.RequireAsync("ffmpeg").ConfigureAwait(false);
         var tasks = new List<Task<string>>();
         for (int index = 0; index < streams.Count; index++)
         {
@@ -278,10 +333,15 @@ public sealed partial class MediaDownload
         return output;
     }
 
-    async Task<string> RunWithYtdlpAsync(string work)
+    /// <param name="reuseLookup">
+    /// Give yt-dlp its own answer from the lookup back (through its standard input: signed links belong neither on a command
+    /// line nor on disk), so it starts downloading at once. If the links have expired it looks the page up itself.
+    /// </param>
+    async Task<string> RunWithYtdlpAsync(string work, bool reuseLookup)
     {
         string ytdlp = Tools.Require("yt-dlp");
-        string page = Info.WebpageUrl ?? throw HaulException.Tool("No page address to give yt-dlp.");
+        string? answer = reuseLookup ? Info.Raw : null;
+        string page = Info.WebpageUrl ?? (answer is not null ? "" : throw HaulException.Tool("No page address to give yt-dlp."));
         // yt-dlp can't share our limiters, so it gets the strictest limit as it stands now. Its --limit-rate
         // applies to each parallel fragment download separately, so with a limit it fetches one fragment at a time.
         long? limit = Limiters.Select(l => l.BytesPerSecond).Where(r => r > 0).Select(r => (long?)r).Min();
@@ -305,9 +365,10 @@ public sealed partial class MediaDownload
                 break;
         }
         if (limit is { } l) args.AddRange(["--limit-rate", l.ToString(CultureInfo.InvariantCulture)]);
-        args.Add(page);
+        if (answer is not null) args.AddRange(["--load-info-json", "-"]);
+        else args.Add(page);
 
-        var result = await RunChildAsync(ytdlp, args, line =>
+        var result = await RunChildAsync(ytdlp, args, input: answer, onLine: line =>
         {
             if (!line.StartsWith("HAUL ", StringComparison.Ordinal)) return;
             string[] parts = line.Split(' ');
@@ -316,7 +377,9 @@ public sealed partial class MediaDownload
             long? total = (long?)(Number(parts[2]) ?? Number(parts[3]));
             OnProgress?.Invoke(new Progress(Phase.Downloading, received, total, Number(parts[4]) ?? 0, parallel));
         }).ConfigureAwait(false);
-        if (result.ExitCode != 0) throw HaulException.Tool(CleanError(result.Stderr) ?? "yt-dlp failed.");
+        if (result.ExitCode != 0)
+            throw await HelperMonitor.Shared.ExplainAsync(CleanError(result.Stderr) ?? "yt-dlp failed.",
+                Option.Kind == QualityKind.Video ? ["ffmpeg"] : ["ffmpeg", "ffprobe"]).ConfigureAwait(false);
         string? made = System.IO.Directory.EnumerateFiles(work, "output.*")
             .FirstOrDefault(f => !f.EndsWith(".part", StringComparison.OrdinalIgnoreCase) && !f.EndsWith(".ytdl", StringComparison.OrdinalIgnoreCase));
         return made ?? throw HaulException.Tool("yt-dlp finished but no file was produced.");
@@ -325,9 +388,9 @@ public sealed partial class MediaDownload
     static double? Number(string s) =>
         double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out double d) ? d : null;
 
-    async Task<ChildProcess.Result> RunChildAsync(string exe, List<string> args, Action<string>? onLine = null)
+    async Task<ChildProcess.Result> RunChildAsync(string exe, List<string> args, Action<string>? onLine = null, string? input = null)
     {
-        var child = new ChildProcess(exe, args);
+        var child = new ChildProcess(exe, args, input);
         lock (_lock)
         {
             if (_paused) throw HaulException.Paused();

@@ -23,6 +23,9 @@ public sealed class SingleInstance : IDisposable
     /// <summary>Sends the arguments to the running Haul. Returns false if it could not be reached.</summary>
     public static bool Forward(string[] args)
     {
+        // Windows lets only the program the user just started come to the front; hand that right to the running Haul,
+        // otherwise its window stays behind the others and only its taskbar button flashes.
+        try { AllowSetForegroundWindow(-1); } catch (Exception) { }
         for (int attempt = 0; attempt < 5; attempt++)
         {
             try
@@ -38,6 +41,9 @@ public sealed class SingleInstance : IDisposable
         }
         return false;
     }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    static extern int AllowSetForegroundWindow(int processId);
 
     /// <summary>Listens for forwarded command lines; <paramref name="received"/> runs on a background thread.</summary>
     public void Listen(Action<string[]> received)

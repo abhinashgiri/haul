@@ -56,8 +56,11 @@ public interface IDownloadRunner
 }
 
 /// <summary>The real runner: <see cref="SegmentedDownload"/> for files, <see cref="MediaDownload"/> for videos.</summary>
-public sealed class EngineRunner : IDownloadRunner
+public sealed class EngineRunner(MediaLookups? lookups = null) : IDownloadRunner
 {
+    /// <summary>Shared with the Add dialog, so the video it just looked up isn't looked up again.</summary>
+    readonly MediaLookups _lookups = lookups ?? MediaLookups.Shared;
+
     public async Task<DownloadResult> RunAsync(DownloadJob job, CancellationToken stop)
     {
         var item = job.Item;
@@ -117,12 +120,12 @@ public sealed class EngineRunner : IDownloadRunner
         catch (Exception) { return string.Equals(a, b, StringComparison.OrdinalIgnoreCase); }
     }
 
-    static async Task<DownloadResult> RunVideoAsync(DownloadJob job, Uri url, CancellationToken stop)
+    async Task<DownloadResult> RunVideoAsync(DownloadJob job, Uri url, CancellationToken stop)
     {
         var item = job.Item;
         job.Report(new RunnerUpdate { Phase = DownloadPhase.LookingUp, Note = "Looking up the video…" });
         MediaInfo info;
-        try { info = await MediaDownload.FetchInfoAsync(url, cancellationToken: stop).ConfigureAwait(false); }
+        try { info = await _lookups.GetAsync(url, cancellationToken: stop).ConfigureAwait(false); }
         catch (OperationCanceledException) { throw HaulException.Paused(); }
         stop.ThrowIfCancellationRequested();
         var choices = QualityPicker.Options(info);
@@ -146,6 +149,7 @@ public sealed class EngineRunner : IDownloadRunner
             Adaptive = job.Adaptive,
             Limiters = [.. job.Limiters],
             ConnectionGate = job.Gate,
+            Refresh = (refused, token) => _lookups.RefreshAsync(url, refused, cancellationToken: token),
             StartConnections = job.RememberedConnections(streamUrl ?? url),
             OnProgress = p => job.Report(p.Phase switch
             {
@@ -161,8 +165,12 @@ public sealed class EngineRunner : IDownloadRunner
                 _ => new RunnerUpdate { Phase = DownloadPhase.Converting, Note = "Converting to MP3…" },
             }),
         };
-        string saved = await media.RunAsync(stop).ConfigureAwait(false);
-        return new DownloadResult(saved);
+        try { return new DownloadResult(await media.RunAsync(stop).ConfigureAwait(false)); }
+        catch (HaulException e) when (e.Kind is not (HaulErrorKind.Paused or HaulErrorKind.Cancelled))
+        {
+            _lookups.Forget(media.Info);   // "Try again" starts with a new lookup
+            throw;
+        }
     }
 
     public void DeletePartialFiles(DownloadItem item)

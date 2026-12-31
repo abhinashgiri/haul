@@ -18,7 +18,7 @@ Per user, no admin password, nothing else to install. Installs to `%LOCALAPPDATA
 ```
 Haul.exe            the app
 haul-cli.exe        the command-line tool (haul.exe would clash with Haul.exe: Windows ignores letter case)
-tools\              yt-dlp.exe, qjs.exe, ffmpeg.exe, ffprobe.exe, their licences, BUILDINFO.txt
+tools\              yt-dlp\ (yt-dlp.exe + _internal), qjs.exe, ffmpeg.exe, ffprobe.exe, their licences, BUILDINFO.txt
 BrowserExtension\   the browser extension (Haul copies it to %LOCALAPPDATA%\Haul\Browser Extension)
 LICENSES.txt        third-party notices
 ```

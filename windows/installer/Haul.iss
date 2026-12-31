@@ -24,7 +24,7 @@
 #endif
 
 #ifndef Version
-  #define Version "0.1.1"
+  #define Version "0.1.2"
 #endif
 #ifndef AppBuild
   #define AppBuild "..\stage"
@@ -89,6 +89,8 @@ Name: "desktopicon"; Description: "Put a Haul icon on the &desktop"; GroupDescri
 ; Fresh copies on every install/upgrade, so no stale files are left behind.
 Type: filesandordirs; Name: "{app}\BrowserExtension"
 Type: filesandordirs; Name: "{app}\tools"
+; Haul 0.1.1 kept a one-file yt-dlp.exe here, which starts slowly. Now yt-dlp comes unpacked in tools\yt-dlp.
+Type: files; Name: "{localappdata}\Haul\bin\yt-dlp.exe"
 
 [Files]
 ; --- Every PC ---
@@ -99,15 +101,15 @@ Source: "LICENSES.txt"; DestDir: "{app}"; Flags: ignoreversion
 ; Haul.exe and haul.exe would be the same file name on Windows (names ignore case), so the command-line tool is
 ; installed as haul-cli.exe. Same folder, so it finds the helpers in tools\ next to it like Haul.exe does.
 Source: "{#AppBuild}\win-arm64\*"; DestDir: "{app}"; Excludes: "*.pdb,\BrowserExtension"; Flags: ignoreversion recursesubdirs createallsubdirs solidbreak; Check: InstallArm64
-Source: "{#ToolsBuild}\win-arm64\*"; DestDir: "{app}\tools"; Flags: ignoreversion; Check: InstallArm64
+Source: "{#ToolsBuild}\win-arm64\*"; DestDir: "{app}\tools"; Flags: ignoreversion recursesubdirs createallsubdirs; Check: InstallArm64
 
 ; --- 64-bit Intel/AMD: x64 build ---
 Source: "{#AppBuild}\win-x64\*"; DestDir: "{app}"; Excludes: "*.pdb,\BrowserExtension"; Flags: ignoreversion recursesubdirs createallsubdirs solidbreak; Check: InstallX64
-Source: "{#ToolsBuild}\win-x64\*"; DestDir: "{app}\tools"; Flags: ignoreversion; Check: InstallX64
+Source: "{#ToolsBuild}\win-x64\*"; DestDir: "{app}\tools"; Flags: ignoreversion recursesubdirs createallsubdirs; Check: InstallX64
 
 ; --- 32-bit Windows and Windows 10 on ARM: x86 build ---
 Source: "{#AppBuild}\win-x86\*"; DestDir: "{app}"; Excludes: "*.pdb,\BrowserExtension"; Flags: ignoreversion recursesubdirs createallsubdirs solidbreak; Check: InstallX86
-Source: "{#ToolsBuild}\win-x86\*"; DestDir: "{app}\tools"; Flags: ignoreversion; Check: InstallX86
+Source: "{#ToolsBuild}\win-x86\*"; DestDir: "{app}\tools"; Flags: ignoreversion recursesubdirs createallsubdirs; Check: InstallX86
 
 [Icons]
 Name: "{autoprograms}\Haul"; Filename: "{app}\Haul.exe"; Comment: "Download files and videos"

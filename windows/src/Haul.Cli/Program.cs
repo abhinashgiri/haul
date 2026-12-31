@@ -16,6 +16,7 @@ usage: haul [options] <url>              (http, https, ftp or ftps)
   -q, --quiet           no progress bar
       --info            only show what the server reports, then exit
       --fixed           use all connections at once instead of ramping up
+      --check-helpers   show whether Haul's helper programs can run on this PC, then exit
 
 video pages (YouTube and ~1000 other sites, via yt-dlp):
   -f, --quality Q       1080, 720p60, 4k, best, audio (M4A) or mp3 (default: best up to 1080p)
@@ -70,6 +71,7 @@ while (queue.Count > 0)
         case "--list": listOnly = true; break;
         case "--video": forceVideo = true; break;
         case "--bridge": bridgeMode = true; break;
+        case "--check-helpers": return await CheckHelpers();
         case "-h" or "--help" or "/?": Console.WriteLine(Usage); return 0;
         default:
             if (arg.StartsWith('-')) throw Die($"unknown option {arg}\n\n{Usage}", 2);
@@ -124,6 +126,21 @@ catch (Exception e) when (e is HaulException or CliError)
     throw Die((lastLineLength > 0 ? "\n" : "") + "error: " + Haul.Core.App.LinkCredentials.Redact(e.Message));
 }
 
+// haul --check-helpers: exit code 0 if every helper runs, 1 if one is blocked, missing or broken.
+static async Task<int> CheckHelpers()
+{
+    var monitor = HelperMonitor.Shared;
+    await monitor.CheckAllAsync(force: true);
+    foreach (var s in monitor.Statuses)
+        Console.WriteLine($"{s.Name,-8} " + s.State switch
+        {
+            HelperState.Working => $"works{(s.Version is { } v ? $" ({v})" : "")}  {s.Path}",
+            HelperState.Unsure => $"no answer in time  {s.Path}",
+            _ => $"PROBLEM ({s.Problem!.Cause}, code {s.Problem.Code})  {s.Problem.Message}",
+        });
+    return monitor.Problems.Count == 0 ? 0 : 1;
+}
+
 // Downloads one link the normal way: video pages through yt-dlp, everything else with our engine.
 // Returns the saved file, or null after --info/--list. Throws HaulException or CliError.
 async Task<string?> FetchAsync(Uri link, SegmentedDownload.Options settings, string? filename, bool showProgress)
@@ -171,7 +188,10 @@ async Task<string?> FetchAsync(Uri link, SegmentedDownload.Options settings, str
 async Task<string?> FetchVideoAsync(Uri link, SegmentedDownload.Options settings, bool showProgress)
 {
     if (showProgress) Console.Error.WriteLine("looking up the video…");
-    MediaInfo media = await MediaDownload.FetchInfoAsync(link, cancellationToken: stopping.Token);
+    MediaInfo media = await MediaLookups.Shared.GetAsync(link, cancellationToken: stopping.Token);
+    // yt-dlp quietly leaves qualities out when the JavaScript helper can't run.
+    if (MediaDownload.NeedsJavaScript(link) && (await HelperMonitor.Shared.CheckAsync("qjs")).Problem is { } blocked)
+        Console.Error.WriteLine("note: " + blocked.Message);
     var choices = QualityPicker.Options(media);
     if (choices.Count == 0) throw new CliError("no downloadable formats on this page");
     if (listOnly)
@@ -186,6 +206,7 @@ async Task<string?> FetchVideoAsync(Uri link, SegmentedDownload.Options settings
     var job = new MediaDownload(media, choice, outputPath is not null ? Path.GetDirectoryName(Path.GetFullPath(outputPath))! : directory, settings.Connections)
     {
         Adaptive = settings.Adaptive,
+        Refresh = (refused, token) => MediaLookups.Shared.RefreshAsync(link, refused, cancellationToken: token),
         // One limit for the whole video: its video and audio streams share it.
         Limiters = settings.SpeedLimit is { } limit ? [new SpeedLimiter(limit)] : [],
     };

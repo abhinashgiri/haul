@@ -167,7 +167,7 @@ Windows specifics:
 
 | Helper | Version | File | sha256 | Notes |
 |---|---|---|---|---|
-| yt-dlp | 2026.12.06 (same as Mac) | `yt-dlp.exe` (23.6 MB) | `ac8abef21e2c2a6a341cff7969b05497aad40390b22beb5ab1bd1cdcf8792df5` | Also verify against the release's `SHA2-256SUMS`. ARM64: `yt-dlp_arm64.exe` `c573b573…f6c82`. Windows 10+. |
+| yt-dlp | 2026.12.12 | `yt-dlp_win.zip` (24.0 MB), unpacked into `tools\yt-dlp` | `838224680e56894d2873fad6441c29a6f52641d96f7ecfd03dd3c799be53a9d7` | Unpacked since 2026-12-31: the one-file `yt-dlp.exe` unpacks itself on every start (1–1.6 s slower). ARM64 and x86 hashes: `scripts/fetch-tools.py`. Windows 10+. |
 | QuickJS-ng | 0.18.0 (same as Mac) | `qjs-windows-x86_64.exe` (1.9 MB) | `ff03398d74ea6e6bd3a8e58058f7003225abcac229d7d57775b7aaae812a49c7` | No Windows ARM64 build exists (x64 runs emulated). First CI job checks its DLL imports (`dumpbin /dependents`) and that yt-dlp accepts it (`--js-runtimes quickjs:<path>`) and stays ~10 s per lookup. |
 | ffmpeg + ffprobe | **8.0, built by us** (same minimal LGPL config as Mac + LAME 3.100), cross-compiled with MinGW in CI | — | recorded when built | Matches the Mac build and stays small (a few MB). Ready-made LGPL builds are 170 MB zips with far more than we need. |
 | ffmpeg (prototype only) | BtbN pinned `autobuild-2026-12-09-12-43`, n8.1.4 | `ffmpeg-n8.1.4-6-gb017be31ff-win64-lgpl-8.1.zip` (171 MB) | `4969ec834ae09d175e339f8fa08c8a22ef789016a949c05dfaee7182d4d286e7` | Only to unblock M2 testing. Never use BtbN's `latest` tag: its files change daily, so checksums can't be pinned. |

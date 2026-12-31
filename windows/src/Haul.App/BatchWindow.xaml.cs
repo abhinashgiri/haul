@@ -13,6 +13,7 @@ public sealed class BatchPick(LinkEntry entry, string? text = null) : INotifyPro
 {
     public event PropertyChangedEventHandler? PropertyChanged;
     public LinkEntry Entry { get; } = entry;
+    public override string ToString() => Label;   // for screen readers
     public string Label { get; } =
         (entry.FileName is { Length: > 0 } name ? $"{entry.Url}   →  {name}" : entry.Url) + (text is { Length: > 0 } t ? $"   ({t})" : "");
     public string Extension { get; } = Haul.Core.Grabber.FileTypes.ExtensionOf(
@@ -71,16 +72,17 @@ public partial class BatchWindow : Window
         foreach (var (label, list) in TypeFilters) TypeFilterBox.Items.Add(new Choice(label, list));
         TypeFilterBox.SelectedIndex = 0;
 
+        WindowFitter.FillHeight(PageScroll, Page, PreviewList, 120);
         _debounce.Tick += (_, _) => { _debounce.Stop(); Refresh(); };
         _ready = true;
 
         if (importFile is not null || listTab) Tabs.SelectedIndex = 1;
-        if (importFile is not null) LoadFile(importFile);
-        else if (!listTab) PatternBox.Text = ClipboardLink() is { } link ? link : "";
+        if (importFile is null && !listTab) PatternBox.Text = ClipboardLink() is { } link ? link : "";
         Loaded += (_, _) =>
         {
             if (Tabs.SelectedIndex == 0) { PatternBox.Focus(); PatternBox.CaretIndex = PatternBox.Text.Length; }
             else ListBoxText.Focus();
+            if (importFile is not null) LoadFile(importFile);   // now, so a "couldn't read it" box belongs to this window
             Refresh();
         };
         Closed += (_, _) => _debounce.Stop();
@@ -123,6 +125,12 @@ public partial class BatchWindow : Window
         Refresh();
     }
 
+    static string Links(long n) => n == 1 ? "1 link" : $"{Count(n)} links";
+
+    string _message = "";
+    bool _bad;
+
+    /// <summary>Reads the pattern or list again and shows its links, all ticked.</summary>
     void Refresh()
     {
         _picks.Clear();
@@ -147,7 +155,7 @@ public partial class BatchWindow : Window
                 message = $"This makes {Count(result.Total)} links. Haul adds at most {Batch.DefaultLimit:N0} at a time — make the range smaller, or add it in parts. The first {Batch.DefaultLimit:N0} are shown.";
                 bad = true;
             }
-            else message = $"{Count(result.Total)} links. Untick any you don't want.";
+            else message = $"{Links(result.Total)}. Untick any you don't want.";
             if (bad && result.Error is not null) _picks.Clear();
         }
         else
@@ -156,10 +164,18 @@ public partial class BatchWindow : Window
             foreach (var l in import.Links) _picks.Add(new BatchPick(l, _linkTexts.GetValueOrDefault(l.Url)));
             message = import.Links.Count == 0
                 ? (ListBoxText.Text.Trim().Length == 0 ? "Paste links above or open a list file." : "No links found. Links must start with http://, https://, ftp:// or ftps://.")
-                : $"{Count(import.Links.Count)} links{(_fileName is not null ? " from " + _fileName : "")}.";
+                : $"{Links(import.Links.Count)}{(_fileName is not null ? " from " + _fileName : "")}.";
             if (import.Warnings.Count > 0)
                 message += "\n" + string.Join("\n", import.Warnings.Take(4)) + (import.Warnings.Count > 4 ? $"\n…and {import.Warnings.Count - 4} more notes." : "");
         }
+        (_message, _bad) = (message, bad);
+        ShowFiltered();
+    }
+
+    /// <summary>Applies the filter to the links as they are: ticks the user removed stay removed.</summary>
+    void ShowFiltered()
+    {
+        (string message, bool bad) = (_message, _bad);
         _view?.Refresh();
         int shown = _picks.Count(Shown);
         if (shown < _picks.Count) message += $" {shown:N0} shown by the filter; only those are added.";
@@ -273,7 +289,7 @@ public partial class BatchWindow : Window
     void Filter_Changed(object sender, RoutedEventArgs e)
     {
         if (!_ready) return;
-        Refresh();
+        ShowFiltered();
     }
 
     void Browse_Click(object sender, RoutedEventArgs e)
@@ -300,8 +316,7 @@ public partial class BatchWindow : Window
         string? folder = FolderBox.Text.Trim() is { Length: > 0 } f ? f : null;
         if (folder is not null)
         {
-            try { Directory.CreateDirectory(folder); }
-            catch (Exception)
+            if (!Shell.UsableFolder(folder))
             {
                 MessageBox.Show(this, "Haul can't save to that folder. Please choose another one.", "Haul", MessageBoxButton.OK, MessageBoxImage.Warning);
                 return;

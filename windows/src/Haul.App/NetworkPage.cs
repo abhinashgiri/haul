@@ -47,6 +47,8 @@ public sealed class NetworkPage : StackPanel
 
         _host.Text = _s.ProxyHost;
         _port.Text = _s.ProxyPort.ToString(CultureInfo.InvariantCulture);
+        System.Windows.Automation.AutomationProperties.SetName(_port, "Port");
+        System.Windows.Automation.AutomationProperties.SetName(_host, "Address");
         var address = new DockPanel();
         DockPanel.SetDock(_port, Dock.Right);
         address.Children.Add(_port);
@@ -168,6 +170,7 @@ public sealed class NetworkPage : StackPanel
         g.Children.Add(new TextBlock { Text = label, VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.Wrap });
         Grid.SetColumn((FrameworkElement)control, 1);
         g.Children.Add(control);
+        Shell.NameAfterLabel(control, label);
         return g;
     }
 }

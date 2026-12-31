@@ -19,6 +19,9 @@ public sealed class MediaInfo
     [JsonPropertyName("ext")] public string? Ext { get; set; }
     [JsonPropertyName("http_headers")] public Dictionary<string, string>? HttpHeaders { get; set; }
 
+    /// <summary>yt-dlp's whole answer, to hand back to it (see MediaDownload). Holds signed links: never save or log it.</summary>
+    [JsonIgnore] internal string? Raw { get; set; }
+
     [JsonIgnore]
     public IReadOnlyList<MediaFormat> AllFormats =>
         Formats is { Count: > 0 } ? Formats

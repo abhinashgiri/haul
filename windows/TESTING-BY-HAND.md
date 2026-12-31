@@ -12,7 +12,16 @@ person on a real Windows 10 or 11 PC. Tick each box; note anything confusing, sl
 - [ ] Haul opens; the tray icon appears; the "Catch downloads in your browser" window shows.
 
 ## 2. Browser (10 min)
-- [ ] Chrome or Edge: follow the setup window (Developer mode › Load unpacked). Haul shows **Connected**.
+- [ ] Chrome or Edge: follow the setup window, doing exactly what it says:
+  1. Click your browser. Haul copies the location of the extension folder and opens the browser.
+  2. Go to the browser's extensions page: click the address bar, type `chrome://extensions` and press Enter (in
+     Edge: `edge://extensions`). Skip this if the page is already open.
+  3. Turn on "Developer mode". In Chrome the switch is at the top right; in Edge it's on the left, near the bottom.
+  4. Click "Load unpacked". In the window that opens, click the "Folder:" box at the bottom, press Ctrl+A, then Ctrl+V,
+     and click "Select Folder".
+
+  Haul's window shows **✓ Copied** after step 1 and **Connected** at the end. Note anything that looked different from
+  the words or the small drawing, and whether the extensions page opened by itself in step 1.
 - [ ] Click any download link (a large file): Haul takes it; the browser doesn't also download it.
 - [ ] Alt-click a link: the browser downloads it instead. Ctrl-click a link on a site in your exceptions: Haul takes it.
 - [ ] YouTube (e.g. Big Buck Bunny): hover the video › **↓ Download** › 1080p, then MP3. Both play.

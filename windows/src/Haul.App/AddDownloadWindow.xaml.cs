@@ -20,6 +20,7 @@ public sealed class PlaylistPick(MediaDownload.PlaylistEntry entry, int number) 
     public event PropertyChangedEventHandler? PropertyChanged;
     public MediaDownload.PlaylistEntry Entry { get; } = entry;
     public string Label { get; } = $"{number}. {entry.Title}";
+    public override string ToString() => Label;   // for screen readers
     bool _selected = true;
     public bool Selected { get => _selected; set { _selected = value; PropertyChanged?.Invoke(this, new(nameof(Selected))); } }
 }
@@ -118,6 +119,7 @@ public partial class AddDownloadWindow : Window
     {
         if (_mode == Mode.None || UrlBox.Text.Trim() == _checkedUrl) return;
         _check?.Cancel();
+        LookupBar.Visibility = Visibility.Collapsed;
         ShowMode(Mode.None);
         StatusText.Text = "Click Check to look at the new link.";
     }
@@ -135,12 +137,13 @@ public partial class AddDownloadWindow : Window
             return;
         }
         StatusText.Text = "Checking the link…";
+        LookupBar.Visibility = Visibility.Visible;
         try
         {
             if (VideoSites.IsPlaylist(url))
             {
                 StatusText.Text = "Reading the playlist…";
-                var (title, entries) = await MediaDownload.FetchPlaylistAsync(url, cts.Token);
+                var (title, entries) = await Task.Run(() => MediaDownload.FetchPlaylistAsync(url, cts.Token));   // starting a program can take a moment: not on this thread
                 if (cts.IsCancellationRequested) return;
                 _playlist.Clear();
                 for (int i = 0; i < entries.Count; i++) _playlist.Add(new PlaylistPick(entries[i], i + 1));
@@ -148,6 +151,7 @@ public partial class AddDownloadWindow : Window
                 PlaylistTitle.Text = $"{title} — {entries.Count} videos";
                 _playlistTitle = title;
                 ShowMode(entries.Count > 0 ? Mode.Playlist : Mode.None);
+                PlaylistQuality_Changed(this, null!);
                 if (entries.Count == 0) StatusText.Text = "This playlist has no videos Haul can download.";
                 return;
             }
@@ -162,7 +166,11 @@ public partial class AddDownloadWindow : Window
                 // A web page: look for a video on it, otherwise offer to save the page itself.
                 StatusText.Text = "This is a web page. Looking for a video on it…";
                 try { await LoadMedia(url, cts.Token); return; }
-                catch (Exception) when (!cts.IsCancellationRequested) { }
+                catch (Exception e) when (!cts.IsCancellationRequested)
+                {
+                    // No video found is normal here; a helper that can't run is not, so say it.
+                    if (HelperProblem.In(e) is { } problem) { ReasonText.Text = "Couldn't look for a video: " + problem.Message; ReasonText.Visibility = Visibility.Visible; }
+                }
             }
             ShowFile(info);
         }
@@ -171,12 +179,19 @@ public partial class AddDownloadWindow : Window
         {
             StatusText.Text = "Couldn't use this link: " + ex.Message;
         }
+        finally
+        {
+            if (ReferenceEquals(_check, cts)) LookupBar.Visibility = Visibility.Collapsed;   // not if a newer check runs
+        }
     }
 
     async Task LoadMedia(Uri url, CancellationToken token)
     {
-        StatusText.Text = "Looking up the video (this can take about 10 seconds)…";
-        var info = await MediaDownload.FetchInfoAsync(url, cancellationToken: token);
+        string what = _pending is { PageTitle: { Length: > 0 } title } && _pending.Url == url ? $"“{title}”" : "the video";
+        StatusText.Text = $"Looking up {what}. This can take a few seconds; you can already choose the folder and queue below.";
+        // Kept for a few minutes: the download that starts from here uses this result instead of looking the page up again.
+        // Closing the window cancels it, and yt-dlp stops with everything it started.
+        var info = await MediaLookups.Shared.GetAsync(url, cancellationToken: token);
         if (token.IsCancellationRequested) return;
         var options = QualityPicker.Options(info);
         if (options.Count == 0) throw HaulException.Tool("No downloadable video on this page.");
@@ -238,6 +253,14 @@ public partial class AddDownloadWindow : Window
 
     // MARK: Folder and category
 
+    /// <summary>Where a playlist goes: shown before it is added, and following the quality (music or video).</summary>
+    void PlaylistQuality_Changed(object sender, SelectionChangedEventArgs e)
+    {
+        if (_mode == Mode.Playlist && !_folderTouched) SetFolder(_app.Settings.Current.SuggestedFolder(PlaylistCategory));
+    }
+
+    string PlaylistCategory => (PlaylistQualityBox.SelectedItem as Choice)?.Value is "audio" or "mp3" ? "Music" : "Video";
+
     void SetFolder(string folder)
     {
         _settingFolder = true;
@@ -284,15 +307,13 @@ public partial class AddDownloadWindow : Window
     void Add(bool start)
     {
         if (LinkDetection.AsWebLink(UrlBox.Text) is not { } url) return;
-        string? folder = _folderTouched ? FolderBox.Text.Trim() : null;
-        if (folder is not null)
+        // Always the folder the dialog shows. (It suggests the folder last used for the category; that used to be shown
+        // but ignored unless the user touched the box, so files landed in the download folder instead.)
+        string folder = FolderBox.Text.Trim();
+        if (!Shell.UsableFolder(folder))
         {
-            try { Directory.CreateDirectory(folder); }
-            catch (Exception)
-            {
-                MessageBox.Show(this, "Haul can't save to that folder. Please choose another one.", "Haul", MessageBoxButton.OK, MessageBoxImage.Warning);
-                return;
-            }
+            MessageBox.Show(this, "Haul can't save to that folder. Please choose another one.", "Haul", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
         }
         int? connections = (ConnectionsBox.SelectedItem as Choice)?.Value as int?;
         int? speed = (SpeedBox.SelectedItem as Choice)?.Value as int?;
@@ -307,8 +328,7 @@ public partial class AddDownloadWindow : Window
                     string name = NameBox.Text.Trim();
                     if (name.Length == 0) { NameBox.Focus(); return; }
                     // Already in the list, or a file with this name already there: overwrite, new name, or skip.
-                    string where = folder ?? s.FolderFor(ChosenCategory ?? s.CategoryFor(FileNames.Sanitize(name)).Name);
-                    var dup = _app.Store.FindDuplicates(url.AbsoluteUri, where, name);
+                    var dup = _app.Store.FindDuplicates(url.AbsoluteUri, folder, name);
                     bool overwrite = false;
                     if (dup.Any)
                     {
@@ -327,7 +347,7 @@ public partial class AddDownloadWindow : Window
                     break;
                 case Mode.Video when _media is { } info && QualityBox.SelectedItem is Choice { Value: QualityOption o }:
                     string pageUrl = Uri.TryCreate(info.WebpageUrl, UriKind.Absolute, out var page) ? page.AbsoluteUri : url.AbsoluteUri;
-                    if (_app.Store.FindDuplicates(pageUrl, folder ?? s.DownloadFolder, null).SameLink is { } same)
+                    if (_app.Store.FindDuplicates(pageUrl, folder, null).SameLink is { } same)
                     {
                         var ask = new FileExistsWindow(new DuplicateCheck(same, false, "")) { Owner = this };
                         ask.ShowDialog();
@@ -368,11 +388,12 @@ public partial class AddDownloadWindow : Window
             return;
         }
         // Remember a folder the user chose: offered first next time (recent folders, and per category).
-        if (folder is not null)
+        if (_folderTouched)
         {
             string category = ChosenCategory ?? (_mode switch
             {
                 Mode.File => s.CategoryFor(NameBox.Text.Trim(), url.Host).Name,
+                Mode.Playlist => PlaylistCategory,
                 _ => (QualityBox.SelectedItem as Choice)?.Value is QualityOption { Kind: not QualityKind.Video } ? "Music" : "Video",
             });
             _app.Settings.Update(x => x.RememberFolder(category, folder));

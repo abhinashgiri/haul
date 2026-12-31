@@ -16,6 +16,8 @@ public sealed class SettingsWindow : Window
 {
     readonly App _app = App.Current;
     readonly AppSettings _s;
+    /// <summary>The settings as they were when this window opened, to tell what was changed here.</summary>
+    readonly AppSettings _opened;
     readonly TabControl _tabs = new() { Margin = new Thickness(12, 12, 12, 0) };
     readonly Dictionary<string, TabItem> _tabByKey = [];
     readonly List<Func<string?>> _validators = [];
@@ -30,7 +32,8 @@ public sealed class SettingsWindow : Window
         MinWidth = 560;
         MinHeight = 460;
         WindowStartupLocation = WindowStartupLocation.CenterOwner;
-        _s = _app.Settings.Current.Clone();
+        _opened = _app.Settings.Current.Clone();
+        _s = _opened.Clone();
 
         AddTab("general", "General", General());
         AddTab("connections", "Connections", Connections());
@@ -44,13 +47,9 @@ public sealed class SettingsWindow : Window
         AddTab("network", "Network", Extensions.NetworkTab(context));
         AddTab("logins", "Site logins", Extensions.LoginsTab(context));
 
-        var root = new DockPanel();
         var buttons = Shell.ButtonRow(Shell.Button("Save", Save, isDefault: true), Shell.Button("Cancel", Close, isCancel: true));
         buttons.Margin = new Thickness(12);
-        DockPanel.SetDock(buttons, Dock.Bottom);
-        root.Children.Add(buttons);
-        root.Children.Add(_tabs);
-        Content = root;
+        Content = Shell.AboveButtons(_tabs, buttons);
     }
 
     public void SelectTab(string? key)
@@ -70,7 +69,9 @@ public sealed class SettingsWindow : Window
     {
         foreach (var v in _validators)
             if (v() is { } problem) { MessageBox.Show(this, problem, "Haul", MessageBoxButton.OK, MessageBoxImage.Warning); return; }
-        _app.Settings.Replace(_s);
+        // A new download folder counts from now on: the Add dialog must not keep suggesting the folders used before it.
+        if (_s.DownloadFolder != _opened.DownloadFolder || _s.SortIntoFolders != _opened.SortIntoFolders) _s.LastFolders.Clear();
+        _app.Settings.Apply(_opened, _s);   // only what was changed here; Haul saves things of its own meanwhile
         foreach (var after in _afterSave)
         {
             try { after(); } catch (Exception e) { MessageBox.Show(this, e.Message, "Haul", MessageBoxButton.OK, MessageBoxImage.Warning); }
@@ -101,9 +102,7 @@ public sealed class SettingsWindow : Window
         g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         var t = new TextBlock { Text = label, VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.Wrap };
         g.Children.Add(t);
-        // Screen readers (and UI tests) name the control after its label.
-        if (string.IsNullOrEmpty(System.Windows.Automation.AutomationProperties.GetName(control)))
-            System.Windows.Automation.AutomationProperties.SetName(control, label);
+        Shell.NameAfterLabel(control, label);
         Grid.SetColumn((FrameworkElement)control, 1);
         g.Children.Add(control);
         return g;
@@ -145,8 +144,7 @@ public sealed class SettingsWindow : Window
         p.Children.Add(Row("Download folder", folderRow));
         _validators.Add(() =>
         {
-            try { Directory.CreateDirectory(_s.DownloadFolder); return null; }
-            catch (Exception) { return "Haul can't save to the download folder you chose. Please pick another one."; }
+            return Shell.UsableFolder(_s.DownloadFolder) ? null : "Haul can't save to the download folder you chose. Please pick another one.";
         });
         p.Children.Add(Check("Sort files into category folders (Video, Music, Programs…)", _s.SortIntoFolders, v => _s.SortIntoFolders = v));
         p.Children.Add(Note("Folders for each category can be changed on the Categories tab."));
@@ -169,8 +167,7 @@ public sealed class SettingsWindow : Window
         _validators.Add(() =>
         {
             if (_s.TempFolder is null) return null;
-            try { Directory.CreateDirectory(_s.TempFolder); return null; }
-            catch (Exception) { return "Haul can't use the temporary folder you chose. Pick another one, or leave it empty."; }
+            return Shell.UsableFolder(_s.TempFolder) ? null : "Haul can't use the temporary folder you chose. Pick another one, or leave it empty.";
         });
 
         p.Children.Add(Heading("Starting"));
@@ -221,6 +218,7 @@ public sealed class SettingsWindow : Window
         p.Children.Add(Check("Download at most a set amount, then wait", _s.Quota.Enabled, v => _s.Quota.Enabled = v));
         var mb = new TextBox { Width = 80, Text = _s.Quota.MegaBytes.ToString(CultureInfo.InvariantCulture) };
         var minutes = new TextBox { Width = 60, Text = _s.Quota.Minutes.ToString(CultureInfo.InvariantCulture) };
+        System.Windows.Automation.AutomationProperties.SetName(minutes, "Minutes");
         var quotaRow = new StackPanel { Orientation = Orientation.Horizontal };
         quotaRow.Children.Add(mb);
         quotaRow.Children.Add(new TextBlock { Text = " MB every ", VerticalAlignment = VerticalAlignment.Center });
@@ -250,6 +248,9 @@ public sealed class SettingsWindow : Window
         }, _s.DefaultQuality, v => _s.DefaultQuality = v)));
         p.Children.Add(Note("Preselected in the Add dialog. Up to 1080p, Haul picks files that play in Windows' own Media Player. Higher qualities may need Microsoft's free AV1/VP9 video extensions or VLC."));
         p.Children.Add(Note("Only public videos can be downloaded. Haul never gets around copy protection (DRM)."));
+        p.Children.Add(Heading("Helper programs"));
+        p.Children.Add(Note("Videos need these programs, which come with Haul. Normal file downloads don't use them."));
+        p.Children.Add(new HelperStatusPanel());
         return p;
     }
 
@@ -280,6 +281,7 @@ public sealed class SettingsWindow : Window
         p.Children.Add(Row("File types (e.g. jpg, gif)", types));
         p.Children.Add(Heading("Sites Haul never catches from"));
         var sites = new TextBox { Text = string.Join("\n", _s.Skip.SiteExceptions), AcceptsReturn = true, MinHeight = 90, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+        System.Windows.Automation.AutomationProperties.SetName(sites, "Sites Haul never catches from");
         sites.TextChanged += (_, _) => _s.Skip.SiteExceptions = SplitList(sites.Text);
         p.Children.Add(sites);
         p.Children.Add(Note("One site per line, like example.com (also covers its subdomains)."));
@@ -332,6 +334,8 @@ public sealed class SettingsWindow : Window
         var p = Page();
         var queues = new ObservableCollection<QueueSettings>(_s.Queues);
         var list = new ListBox { ItemsSource = queues, DisplayMemberPath = nameof(QueueSettings.Name), Height = 120 };
+        System.Windows.Automation.AutomationProperties.SetAutomationId(list, "QueueList");
+        System.Windows.Automation.AutomationProperties.SetName(list, "Queues");
         var name = new TextBox();
         var max = Combo(new[] { ("Share “files at a time”", 0) }.Concat(Enumerable.Range(1, 10).Select(n => (n.ToString(), n))), 0, _ => { });
         var enabled = new CheckBox { Content = "Start this queue by itself at a set time", Margin = new Thickness(0, 8, 0, 4) };
@@ -521,6 +525,7 @@ public sealed class SettingsWindow : Window
                 Sounds.Play(new AppSettings { PlaySound = true }, v, fallback);
         });
         play.MinWidth = 36;
+        System.Windows.Automation.AutomationProperties.SetName(play, "Play: " + label);
         var row = new StackPanel { Orientation = Orientation.Horizontal };
         row.Children.Add(box);
         row.Children.Add(play);
@@ -537,6 +542,7 @@ public sealed class SettingsWindow : Window
         var useInterval = new RadioButton { Content = "Every", GroupName = "synchow", IsChecked = !_s.Sync.UseSchedule, VerticalAlignment = VerticalAlignment.Center };
         var interval = SyncIntervals.Combo(_s.Sync.IntervalMinutes, withDefault: false);
         interval.SelectionChanged += (_, _) => { if (SyncIntervals.Selected(interval) is int m) _s.Sync.IntervalMinutes = m; };
+        System.Windows.Automation.AutomationProperties.SetName(interval, "Check every");
         var intervalRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 8, 0, 0) };
         intervalRow.Children.Add(useInterval);
         intervalRow.Children.Add(new Border { Width = 8 });

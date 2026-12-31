@@ -8,7 +8,10 @@ using Haul.Core.Grabber;
 namespace Haul.App;
 
 /// <summary>An entry in the project drop-down.</summary>
-public sealed record GrabberProjectChoice(string Label, GrabberProject? Project);
+public sealed record GrabberProjectChoice(string Label, GrabberProject? Project)
+{
+    public override string ToString() => Label;   // for screen readers
+}
 
 /// <summary>Saved grabber projects in the Grabber window: open, save, save as, rename, delete, schedule.</summary>
 public partial class GrabberWindow

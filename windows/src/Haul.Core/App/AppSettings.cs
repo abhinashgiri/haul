@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 
 namespace Haul.Core.App;
@@ -35,6 +36,9 @@ public sealed class QueueSettings
     /// <summary>For <see cref="WhenDoneAction.RunProgram"/>: the program and its arguments.</summary>
     public string? WhenDoneProgram { get; set; }
     public string? WhenDoneArguments { get; set; }
+
+    /// <summary>What screen readers say for the queue in a list.</summary>
+    public override string ToString() => Name;
 }
 
 /// <summary>IDM's download quota: at most <see cref="MegaBytes"/> in each <see cref="Minutes"/>; then wait.</summary>
@@ -125,6 +129,8 @@ public sealed class WindowBounds
     public double Width { get; set; }
     public double Height { get; set; }
     public bool Maximized { get; set; }
+    /// <summary>The scaling of the monitor it was on (1.5 = 150%); the other values are in its DIPs. 0 = not known (older Haul).</summary>
+    public double Scale { get; set; }
 }
 
 /// <summary>
@@ -188,6 +194,8 @@ public sealed class AppSettings
     public WindowBounds? MainWindowBounds { get; set; }
     /// <summary>Download list column widths by column key.</summary>
     public Dictionary<string, double> ColumnWidths { get; set; } = [];
+    /// <summary>Column keys in the order the user dragged them to; empty = the usual order.</summary>
+    public List<string> ColumnOrder { get; set; } = [];
     /// <summary>Column key the list is sorted by; null = queue order.</summary>
     public string? SortColumn { get; set; }
     public bool SortDescending { get; set; }
@@ -327,6 +335,7 @@ public sealed class AppSettings
         LastTotalSpeedLimitKB = LastTotalSpeedLimitKB > 0 ? LastTotalSpeedLimitKB : 1000;
         ColumnWidths ??= [];
         HiddenColumns ??= [];
+        ColumnOrder ??= [];
         Quota ??= new QuotaSettings();
         Quota.MegaBytes = Math.Clamp(Quota.MegaBytes, 1, 10_000_000);
         Quota.Minutes = Math.Clamp(Quota.Minutes, 1, 60 * 24 * 31);
@@ -341,6 +350,27 @@ public sealed class AppSettings
 
     public AppSettings Clone() =>
         JsonSerializer.Deserialize(JsonSerializer.SerializeToUtf8Bytes(this, AppJson.Default.AppSettings), AppJson.Default.AppSettings)!;
+
+    /// <summary>
+    /// What Save in the Settings window writes: the settings the user changed there (<paramref name="edited"/> differs from
+    /// <paramref name="opened"/>, the copy from when the window opened), everything else as it is now. While the window is
+    /// open Haul keeps saving things of its own (recent folders, the extension's check-in, the tray's speed limiter, the
+    /// window layout); those must not be undone.
+    /// </summary>
+    public static AppSettings Merge(AppSettings opened, AppSettings edited, AppSettings now)
+    {
+        static JsonObject Json(AppSettings s) => JsonSerializer.SerializeToNode(s, AppJson.Default.AppSettings)!.AsObject();
+        JsonObject before = Json(opened), mine = Json(edited), result = Json(now);
+        foreach (string key in before.Select(p => p.Key).Union(mine.Select(p => p.Key)).ToList())
+        {
+            before.TryGetPropertyValue(key, out var was);
+            mine.TryGetPropertyValue(key, out var value);   // left out of the JSON = null
+            if (JsonNode.DeepEquals(was, value)) continue;
+            result.Remove(key);
+            if (value is not null) result[key] = value.DeepClone();
+        }
+        return result.Deserialize(AppJson.Default.AppSettings)!;
+    }
 }
 
 /// <summary>Where Haul keeps its data. <c>HAUL_DATA_DIR</c> overrides it (tests never touch real settings).</summary>
@@ -418,6 +448,20 @@ public sealed class SettingsStore
         {
             settings.Normalize();
             _current = settings;
+            Save(_current);
+        }
+        Changed?.Invoke(this, EventArgs.Empty);
+    }
+
+    /// <summary>Saves what the Settings window changed, keeping what Haul saved meanwhile (<see cref="AppSettings.Merge"/>).</summary>
+    public void Apply(AppSettings opened, AppSettings edited)
+    {
+        lock (_lock)
+        {
+            edited.Normalize();
+            var merged = AppSettings.Merge(opened, edited, _current);
+            merged.Normalize();
+            _current = merged;
             Save(_current);
         }
         Changed?.Invoke(this, EventArgs.Empty);

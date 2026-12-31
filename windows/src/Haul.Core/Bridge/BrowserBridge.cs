@@ -41,7 +41,8 @@ public sealed record BridgeLinksRequest(IReadOnlyList<BridgeLink> Links, string?
 /// <item>A plain <see cref="TcpListener"/> and a small HTTP/1.1 parser: HttpListener (http.sys) would need an
 /// admin URL reservation, and listening on loopback only never triggers a Windows Firewall prompt.</item>
 /// <item>One request per connection (Connection: close), size limits and a read timeout, so a stuck or
-/// hostile client can't hold anything up.</item>
+/// hostile client can't hold anything up. A request refused early is still read to its end, within limits
+/// (<see cref="DrainAsync"/>), so the client gets to see the answer.</item>
 /// </list>
 /// </summary>
 public sealed class BrowserBridge : IDisposable
@@ -55,6 +56,9 @@ public sealed class BrowserBridge : IDisposable
     const int MaxLinkText = 300;
     internal const int MaxConnections = 64;
     internal static readonly TimeSpan ReadTimeout = TimeSpan.FromSeconds(10);
+    /// <summary>After refusing a request early: how long, and how much, of the rest of it is still read (and thrown away).</summary>
+    internal static readonly TimeSpan DrainTimeout = TimeSpan.FromSeconds(3);
+    internal const int MaxDrainBytes = 8 * 1024 * 1024;
     static readonly string[] ExtensionOrigins = ["chrome-extension://", "moz-extension://", "safari-web-extension://"];
 
     readonly string _version;
@@ -177,17 +181,43 @@ public sealed class BrowserBridge : IDisposable
             catch (OperationCanceledException) when (!token.IsCancellationRequested)
             {
                 await WriteAsync(stream, new Response(408, Error("request timed out")), null, token);
+                await DrainAsync(client.Client, token);
                 return;
             }
             catch (BadRequest e)
             {
                 await WriteAsync(stream, new Response(e.Status, Error(e.Message)), null, token);
+                await DrainAsync(client.Client, token);
                 return;
             }
         }
         if (request is null) return; // closed before sending anything
         var response = await RespondAsync(request);
         await WriteAsync(stream, response, response.AllowOrigin, token);
+    }
+
+    /// <summary>
+    /// For an answer sent before the whole request was read: says "that's all" (FIN), then reads and drops what the
+    /// client is still sending, until it closes. Closing a socket with unread data resets the connection instead, and
+    /// Windows then throws away an answer the client hasn't read yet: the browser would report a network error, not
+    /// our 413. Bounded in time and bytes, so a client that never stops can't keep its slot.
+    /// </summary>
+    static async Task DrainAsync(Socket socket, CancellationToken token)
+    {
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(token);
+        limit.CancelAfter(DrainTimeout);
+        try
+        {
+            socket.Shutdown(SocketShutdown.Send);
+            var scrap = new byte[64 * 1024];
+            for (long total = 0; total < MaxDrainBytes;)
+            {
+                int read = await socket.ReceiveAsync(scrap.AsMemory(), SocketFlags.None, limit.Token);
+                if (read == 0) return;
+                total += read;
+            }
+        }
+        catch (Exception e) when (e is SocketException or OperationCanceledException or ObjectDisposedException) { /* client left, or took too long */ }
     }
 
     async Task<Response> RespondAsync(HttpRequest request)

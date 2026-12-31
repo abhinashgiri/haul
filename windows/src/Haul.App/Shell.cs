@@ -89,6 +89,40 @@ public static partial class Shell
         catch (Exception) { }
     }
 
+    /// <summary>
+    /// Makes sure a folder the user typed exists. False when it can't be used, also for "Downloads" without a drive: that
+    /// would end up inside Haul's own program folder.
+    /// </summary>
+    public static bool UsableFolder(string? folder)
+    {
+        try
+        {
+            if (string.IsNullOrWhiteSpace(folder) || !Path.IsPathFullyQualified(folder.Trim())) return false;
+            Directory.CreateDirectory(folder.Trim());
+            return true;
+        }
+        catch (Exception) { return false; }
+    }
+
+    /// <summary>A name for a menu item or button: "_" would otherwise be taken as the access key and disappear.</summary>
+    public static string MenuText(string name) => name.Replace("_", "__");
+
+    /// <summary>
+    /// Names a control after the label next to it, for screen readers (and UI tests). For a row of controls, its first
+    /// text box or drop-down gets the name.
+    /// </summary>
+    public static void NameAfterLabel(UIElement control, string label)
+    {
+        var target = control;
+        if (control is Panel panel)
+        {
+            target = panel.Children.OfType<UIElement>().FirstOrDefault(c => c is TextBox or ComboBox or PasswordBox);
+            // "Amount: [500] MB every [60] minutes": the second box needs a name of its own (set by the caller).
+        }
+        if (target is not null && string.IsNullOrEmpty(System.Windows.Automation.AutomationProperties.GetName(target)))
+            System.Windows.Automation.AutomationProperties.SetName(target, label);
+    }
+
     public static Button Button(string text, Action click, bool isDefault = false, bool isCancel = false)
     {
         var b = new Button { Content = text, MinWidth = 90, Padding = new Thickness(12, 4, 12, 4), Margin = new Thickness(6, 0, 0, 0), IsDefault = isDefault, IsCancel = isCancel };
@@ -101,6 +135,41 @@ public static partial class Shell
         var t = new TextBlock { Text = text, FontSize = size, TextWrapping = TextWrapping.Wrap, FontWeight = bold ? FontWeights.SemiBold : FontWeights.Normal };
         if (subtle) t.SetResourceReference(TextBlock.ForegroundProperty, "SubtleFg");
         return t;
+    }
+
+    /// <summary>
+    /// A window's content with its buttons below, which always show: when the screen is too low, the content gets less
+    /// room (put it in a ScrollViewer). The buttons come last so Tab goes through the fields first.
+    /// </summary>
+    public static Grid AboveButtons(UIElement content, UIElement buttons)
+    {
+        var grid = new Grid();
+        grid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+        grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        Grid.SetRow(buttons, 1);
+        grid.Children.Add(content);
+        grid.Children.Add(buttons);
+        return grid;
+    }
+
+    /// <summary>
+    /// The dialogs built as one column with a <see cref="ButtonRow"/> at the end: makes everything above the buttons
+    /// scroll when the window can't be as high as its content. Looks the same otherwise.
+    /// </summary>
+    public static void ScrollAboveButtons(Window window)
+    {
+        if (window.SizeToContent == SizeToContent.Manual || window.Content is not StackPanel { Children.Count: > 1 } panel) return;
+        if (panel.Children[^1] is not StackPanel { Orientation: Orientation.Horizontal } buttons || !buttons.Children.OfType<Button>().Any()) return;
+        window.Content = null;
+        panel.Children.Remove(buttons);
+        var m = panel.Margin;
+        panel.Margin = new Thickness(m.Left, m.Top, m.Right, 0);
+        buttons.Margin = new Thickness(m.Left, buttons.Margin.Top, m.Right, m.Bottom);
+        window.Content = AboveButtons(new ScrollViewer
+        {
+            Content = panel, Focusable = false,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+        }, buttons);
     }
 
     public static StackPanel ButtonRow(params Button[] buttons)

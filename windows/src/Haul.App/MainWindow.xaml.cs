@@ -24,6 +24,8 @@ public sealed class SidebarEntry : INotifyPropertyChanged
     int _count;
     public int Count { get => _count; set { if (_count != value) { _count = value; PropertyChanged?.Invoke(this, new(nameof(CountText))); } } }
     public string CountText => Count > 0 ? Count.ToString() : "";
+    /// <summary>What screen readers say for the row (without it: the type's name).</summary>
+    public override string ToString() => Label.Trim();
 }
 
 public partial class MainWindow : Window
@@ -100,8 +102,18 @@ public partial class MainWindow : Window
         store.ListChanged += (_, _) => Dispatcher.BeginInvoke(Reload);
         _app.SettingsChanged += OnSettingsChanged;
 
-        _columnOrder = [.. Columns.Columns];
+        // The order the user dragged the columns to, if any.
+        var usual = Columns.Columns.Select(c => KeyOf(c)!).ToList();
+        _columnOrder = WindowPlacement.RestoreOrder(usual, _app.Settings.Current.ColumnOrder).Select(k => _columns[k].Column).ToList();
         RestoreLayout();
+        Columns.Columns.CollectionChanged += (_, e) =>
+        {
+            // Dragging a header is a Move; showing and hiding (ApplyHiddenColumns) clears and adds.
+            if (e.Action != System.Collections.Specialized.NotifyCollectionChangedAction.Move) return;
+            var order = WindowPlacement.MergeOrder(_columnOrder.Select(c => KeyOf(c)!).ToList(), Columns.Columns.Select(c => KeyOf(c)!).ToList());
+            _columnOrder = order.Select(k => _columns[k].Column).ToList();
+            Dispatcher.BeginInvoke(() => _app.Settings.Update(s => s.ColumnOrder = order));
+        };
         SetUpColumnMenu();
         SetUpFileDrag();
         BuildSidebar();
@@ -167,16 +179,24 @@ public partial class MainWindow : Window
     void RestoreLayout()
     {
         var s = _app.Settings.Current;
-        if (s.MainWindowBounds is { Width: >= 400, Height: >= 250 } b &&
-            b.Left + b.Width > SystemParameters.VirtualScreenLeft + 50 && b.Left < SystemParameters.VirtualScreenLeft + SystemParameters.VirtualScreenWidth - 50 &&
-            b.Top >= SystemParameters.VirtualScreenTop - 10 && b.Top < SystemParameters.VirtualScreenTop + SystemParameters.VirtualScreenHeight - 50)
+        // Older Haul didn't save the scaling; its values were in units of the primary screen's.
+        var monitors = WindowFitter.Monitors();
+        double systemScale = monitors.FirstOrDefault(m => m.Primary) is { Scale: > 0 } primary ? primary.Scale : 1;
+        if (WindowPlacement.Restore(s.MainWindowBounds, s.MainWindowBounds?.Scale is > 0 and var saved ? saved : systemScale, monitors) is { } place)
         {
             WindowStartupLocation = WindowStartupLocation.Manual;
-            Left = b.Left;
-            Top = b.Top;
-            Width = b.Width;
-            Height = b.Height;
-            if (b.Maximized) WindowState = WindowState.Maximized;
+            Left = place.Pixels.Left / systemScale;
+            Top = place.Pixels.Top / systemScale;
+            Width = place.Pixels.Width / place.Monitor.Scale;
+            Height = place.Pixels.Height / place.Monitor.Scale;
+            if (s.MainWindowBounds!.Maximized) WindowState = WindowState.Maximized;
+            // Exactly there, also on a monitor with another scaling than the primary one (then WPF may have resized it).
+            else SourceInitialized += (_, _) =>
+            {
+                WindowFitter.MoveTo(new System.Windows.Interop.WindowInteropHelper(this).Handle, place.Pixels.Left, place.Pixels.Top);
+                Width = place.Pixels.Width / place.Monitor.Scale;
+                Height = place.Pixels.Height / place.Monitor.Scale;
+            };
         }
         foreach (var (key, (column, _, _)) in _columns)
             if (s.ColumnWidths.TryGetValue(key, out double w) && w is >= 20 and <= 2000) column.Width = w;
@@ -191,11 +211,12 @@ public partial class MainWindow : Window
         if (!IsLoaded) return;
         var r = WindowState == WindowState.Normal ? new Rect(Left, Top, ActualWidth, ActualHeight) : RestoreBounds;
         if (r.IsEmpty || r.Width < 100) return;
-        var bounds = new WindowBounds { Left = r.Left, Top = r.Top, Width = r.Width, Height = r.Height, Maximized = WindowState == WindowState.Maximized };
+        var bounds = new WindowBounds { Left = r.Left, Top = r.Top, Width = r.Width, Height = r.Height, Maximized = WindowState == WindowState.Maximized,
+            Scale = VisualTreeHelper.GetDpi(this).DpiScaleX };
         var widths = _columns.ToDictionary(c => c.Key, c => Math.Round(double.IsNaN(c.Value.Column.Width) ? c.Value.Column.ActualWidth : c.Value.Column.Width));
         var s = _app.Settings.Current;
         bool same = s.MainWindowBounds is { } old && old.Left == bounds.Left && old.Top == bounds.Top && old.Width == bounds.Width
-            && old.Height == bounds.Height && old.Maximized == bounds.Maximized
+            && old.Height == bounds.Height && old.Maximized == bounds.Maximized && old.Scale == bounds.Scale
             && widths.All(w => s.ColumnWidths.TryGetValue(w.Key, out var v) && v == w.Value);
         if (same) return;
         try { _app.Settings.Update(st => { st.MainWindowBounds = bounds; st.ColumnWidths = widths; }); } catch (Exception) { }
@@ -374,7 +395,7 @@ public partial class MainWindow : Window
         int running = _rows.Count(r => r.Item.State == DownloadState.Running);
         int waiting = _rows.Count(r => r.Item.State is DownloadState.Queued or DownloadState.Scheduled);
         int selected = List.SelectedItems.Count;
-        StatusText.Text = $"{_rows.Count} downloads  ·  {running} downloading  ·  {waiting} waiting"
+        StatusText.Text = $"{_rows.Count} download{(_rows.Count == 1 ? "" : "s")}  ·  {running} downloading  ·  {waiting} waiting"
             + (selected > 1 ? $"  ·  {selected} selected" : "");
         double speed = _app.Store.TotalSpeed;
         SpeedText.Text = speed > 0 ? "Total speed: " + Format.Speed(speed) : "";
@@ -437,7 +458,7 @@ public partial class MainWindow : Window
         }
         else if (_current?.QueueId is { } id)
         {
-            string name = _app.Settings.Current.Queue(id)?.Name ?? "queue";
+            string name = Shell.MenuText(_app.Settings.Current.Queue(id)?.Name ?? "queue");
             StartQueueButton.Content = $"Start {name}";
             StopQueueButton.Content = $"Stop {name}";
             StartQueueButton.ToolTip = "Start this queue's waiting, paused and failed downloads";
@@ -455,6 +476,12 @@ public partial class MainWindow : Window
     // MARK: Selection helpers
 
     List<Guid> SelectedIds() => List.SelectedItems.OfType<DownloadRow>().Select(r => r.Id).ToList();
+    /// <summary>In queue order (not the order they were clicked), so moving several together keeps them together.</summary>
+    List<Guid> SelectedInListOrder()
+    {
+        var selected = SelectedIds().ToHashSet();
+        return _app.Store.Items.Where(i => selected.Contains(i.Id)).Select(i => i.Id).ToList();
+    }
     List<DownloadItem> SelectedItems() => List.SelectedItems.OfType<DownloadRow>().Select(r => r.Item).ToList();
 
     /// <summary>What "Export list…" saves: the selection, else the open queue's downloads, else all of them.</summary>
@@ -542,7 +569,7 @@ public partial class MainWindow : Window
             int count = _rows.Count(r => r.Item.QueueId == id && (start
                 ? r.Item.State is DownloadState.Scheduled or DownloadState.Paused or DownloadState.Failed
                 : r.Item.State is DownloadState.Running or DownloadState.Queued));
-            var mi = new MenuItem { Header = $"{(start ? "Start" : "Stop")} {q.Name}" + (count > 0 ? $"  ({count})" : ""), IsEnabled = count > 0 };
+            var mi = new MenuItem { Header = $"{(start ? "Start" : "Stop")} {Shell.MenuText(q.Name)}" + (count > 0 ? $"  ({count})" : ""), IsEnabled = count > 0 };
             mi.Click += (_, _) => { if (start) _app.Store.StartQueue(id); else _app.Store.StopQueue(id); };
             menu.Items.Add(mi);
         }
@@ -556,7 +583,7 @@ public partial class MainWindow : Window
         foreach (var q in _app.Settings.Current.Queues)
         {
             string id = q.Id;
-            var sub = new MenuItem { Header = q.Name };
+            var sub = new MenuItem { Header = Shell.MenuText(q.Name) };
             var startItem = new MenuItem { Header = "Start" };
             startItem.Click += (_, _) => _app.Store.StartQueue(id);
             var stopItem = new MenuItem { Header = "Stop" };
@@ -625,7 +652,7 @@ public partial class MainWindow : Window
         // Resume/Pause/Start now act on every selected download: enable them when any of those can take it.
         var selectedItems = SelectedItems();
         MenuResume.IsEnabled = selectedItems.Any(i => i.State is DownloadState.Paused or DownloadState.Failed or DownloadState.Scheduled);
-        MenuPause.IsEnabled = selectedItems.Any(i => i.State is DownloadState.Running or DownloadState.Queued);
+        MenuPause.IsEnabled = selectedItems.Any(i => i.State is DownloadState.Running or DownloadState.Queued || i.WaitingToRetry);
         MenuStartNow.IsEnabled = selectedItems.Any(i => i.State != DownloadState.Done && i.State != DownloadState.Running);
         MenuRefresh.IsEnabled = state != DownloadState.Done && item.Kind == DownloadKind.File;
         MenuSync.IsEnabled = files.Count > 0;
@@ -637,7 +664,7 @@ public partial class MainWindow : Window
         MenuQueue.Items.Clear();
         foreach (var q in _app.Settings.Current.Queues)
         {
-            var mi = new MenuItem { Header = q.Name, IsCheckable = true, IsChecked = item.QueueId == q.Id };
+            var mi = new MenuItem { Header = Shell.MenuText(q.Name), IsCheckable = true, IsChecked = item.QueueId == q.Id };
             string id = q.Id;
             mi.Click += (_, _) => { foreach (var sel in SelectedIds()) _app.Store.MoveToQueue(sel, id); };
             MenuQueue.Items.Add(mi);
@@ -747,8 +774,8 @@ public partial class MainWindow : Window
     void PauseGroupHeader_Click(object sender, RoutedEventArgs e) { if (GroupOf(sender) is { } g) _app.Store.PauseGroup(g); e.Handled = true; }
     void ResumeGroupHeader_Click(object sender, RoutedEventArgs e) { if (GroupOf(sender) is { } g) _app.Store.ResumeGroup(g); e.Handled = true; }
 
-    void MoveUp_Click(object sender, RoutedEventArgs e) { foreach (var id in SelectedIds()) _app.Store.MoveUp(id); }
-    void MoveDown_Click(object sender, RoutedEventArgs e) { foreach (var id in Enumerable.Reverse(SelectedIds())) _app.Store.MoveDown(id); }
+    void MoveUp_Click(object sender, RoutedEventArgs e) { foreach (var id in SelectedInListOrder()) _app.Store.MoveUp(id); }
+    void MoveDown_Click(object sender, RoutedEventArgs e) { foreach (var id in Enumerable.Reverse(SelectedInListOrder())) _app.Store.MoveDown(id); }
 
     void Priority_Click(object sender, RoutedEventArgs e)
     {

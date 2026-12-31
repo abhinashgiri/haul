@@ -71,5 +71,7 @@ haul --list https://www.youtube.com/watch?v=…     # qualities on a video page
 haul -f 1080 https://www.youtube.com/watch?v=…    # or 720p60, 4k, best, audio (M4A), mp3
 ```
 haul.exe looks for helpers in `%LOCALAPPDATA%\Haul\bin`, then the `tools` folder next to it, then PATH
-(`HAUL_TOOLS_DIR` overrides; `HAUL_BUNDLED_ONLY=1` skips PATH).
+(`HAUL_TOOLS_DIR` overrides; `HAUL_BUNDLED_ONLY=1` skips PATH). `haul --check-helpers` shows whether each can run.
+yt-dlp is a folder (`yt-dlp\yt-dlp.exe` + `_internal`): the newest of `tools\yt-dlp` and the daily updates in
+`%LOCALAPPDATA%\Haul\bin\ytdlp\VERSION` is used (`YtdlpInstall.cs`, `YtdlpUpdater.cs`).
 Ctrl+C pauses; run the same command again to resume.

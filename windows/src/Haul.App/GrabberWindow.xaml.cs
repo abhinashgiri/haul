@@ -15,6 +15,7 @@ public sealed class GrabberPick(GrabbedFile file) : INotifyPropertyChanged
 {
     public event PropertyChangedEventHandler? PropertyChanged;
     public GrabbedFile File { get; } = file;
+    public override string ToString() => Name;   // for screen readers
     public string Name => File.FileName;
     public string Url => File.Url.AbsoluteUri;
     public string Type => File.Extension.ToUpperInvariant();
@@ -137,7 +138,11 @@ public partial class GrabberWindow : Window
 
     GrabberOptions? BuildOptions()
     {
-        if (LinkDetection.AsWebLink(UrlBox.Text) is not { } start) { ShowStep(1); return null; }
+        if (LinkDetection.AsWebLink(UrlBox.Text) is not { } start)
+        {
+            ShowStep(1);   // also from "Save" with an empty start page: say why nothing was saved
+            return Invalid(UrlBox, "Type the address of a web page, starting with http:// or https://.");
+        }
         var extensions = FileTypes.ParseList(CustomExtBox.Text);
         void Preset(CheckBox box, string[] list) { if (box.IsChecked == true) extensions.UnionWith(list); }
         Preset(ImagesBox, FileTypes.Images);
@@ -280,8 +285,7 @@ public partial class GrabberWindow : Window
         string? folder = FolderBox.Text.Trim() is { Length: > 0 } f ? f : null;
         if (folder is not null)
         {
-            try { Directory.CreateDirectory(folder); }
-            catch (Exception)
+            if (!Shell.UsableFolder(folder))
             {
                 MessageBox.Show(this, "Haul can't save to that folder. Please choose another one.", "Haul", MessageBoxButton.OK, MessageBoxImage.Warning);
                 return;

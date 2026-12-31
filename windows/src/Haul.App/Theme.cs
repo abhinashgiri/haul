@@ -15,6 +15,8 @@ public static partial class Theme
 {
     public static bool IsDark { get; private set; }
     static ResourceDictionary? _colors;
+    static string? _choice;
+    static bool _watching;
 
     /// <summary>Reads Windows' "apps use light theme" switch (missing on old Windows 10 = light).</summary>
     public static bool WindowsPrefersDark()
@@ -30,6 +32,8 @@ public static partial class Theme
     /// <param name="choice">"system", "light" or "dark".</param>
     public static void Apply(string? choice)
     {
+        _choice = choice;
+        Watch();
         bool dark = choice switch { "dark" => true, "light" => false, _ => WindowsPrefersDark() };
         IsDark = dark;
 #pragma warning disable WPF0001 // Fluent theme is marked experimental, but is what .NET ships for Windows 11 looks.
@@ -63,12 +67,29 @@ public static partial class Theme
         foreach (Window w in Application.Current.Windows) SetTitleBar(w);
     }
 
-    /// <summary>Call from every window: dark title bar in dark mode (Windows 10 20H1+ / 11).</summary>
-    public static void Attach(Window window)
+    /// <summary>"Same as Windows" follows Windows' switch while Haul runs, not only at the next start.</summary>
+    static void Watch()
+    {
+        if (_watching) return;
+        _watching = true;
+        var dispatcher = Application.Current.Dispatcher;
+        SystemEvents.UserPreferenceChanged += (_, e) =>
+        {
+            if (e.Category != UserPreferenceCategory.General) return;
+            dispatcher.BeginInvoke(() =>
+            {
+                if (_choice is not ("light" or "dark") && WindowsPrefersDark() != IsDark) Apply(_choice);
+            });
+        };
+    }
+
+    /// <summary>Call from every window: dark title bar in dark mode (Windows 10 20H1+ / 11), and always inside the screen.</summary>
+    public static void Attach(Window window, bool fit = true)
     {
         window.SetResourceReference(Window.BackgroundProperty, "Bg");
         window.SetResourceReference(Window.ForegroundProperty, "Fg");
         window.SourceInitialized += (_, _) => SetTitleBar(window);
+        if (fit) WindowFitter.Attach(window);
     }
 
     static void SetTitleBar(Window window)
