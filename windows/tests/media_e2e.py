@@ -175,15 +175,20 @@ try:
     # 7. The speed limit, as bytes per second at the server. (Total time says little: it includes yt-dlp's start, and the
     # last read of a stream isn't waited for, which is half of a tiny file.)
     # HLS versions of the long video for yt-dlp: one big piece, and many small ones (--limit-rate counts per piece).
-    ts = os.path.join(served, "long.ts")
+    # Fragmented MP4, not MPEG-TS: Haul's own small ffmpeg can't write MPEG-TS.
+    fmp4 = os.path.join(served, "long-frag.mp4")
     subprocess.run([ffmpeg, "-v", "error", "-y", "-i", os.path.join(served, "long360.mp4"), "-i", os.path.join(served, "longa.m4a"),
-                    "-c", "copy", "-f", "mpegts", ts], check=True)
-    size = os.path.getsize(ts)
-    for name, piece in (("one", size), ("many", 188 * 100)):
-        lines = ["#EXTM3U", "#EXT-X-VERSION:4", "#EXT-X-TARGETDURATION:160", "#EXT-X-MEDIA-SEQUENCE:0"]
-        for at in range(0, size, piece):
+                    "-c", "copy", "-movflags", "+frag_keyframe+empty_moov+default_base_moof", "-f", "mp4", fmp4], check=True)
+    with open(fmp4, "rb") as f:
+        head = f.read(1_000_000)
+    start = head.index(b"moof") - 4   # everything before the first fragment is the header (EXT-X-MAP)
+    size = os.path.getsize(fmp4)
+    for name, piece in (("one", size), ("many", 20_000)):
+        lines = ["#EXTM3U", "#EXT-X-VERSION:7", "#EXT-X-TARGETDURATION:160", "#EXT-X-MEDIA-SEQUENCE:0",
+                 f'#EXT-X-MAP:URI="long-frag.mp4",BYTERANGE="{start}@0"']
+        for at in range(start, size, piece):
             n = min(piece, size - at)
-            lines += [f"#EXTINF:{160 * n / size:.3f},", f"#EXT-X-BYTERANGE:{n}@{at}", "long.ts"]
+            lines += [f"#EXTINF:{160 * n / size:.3f},", f"#EXT-X-BYTERANGE:{n}@{at}", "long-frag.mp4"]
         with open(os.path.join(served, f"{name}-media.m3u8"), "w", encoding="utf-8") as f:
             f.write("\n".join(lines + ["#EXT-X-ENDLIST", ""]))
         with open(os.path.join(served, f"{name}.m3u8"), "w", encoding="utf-8") as f:
@@ -196,20 +201,22 @@ try:
             bytes_sent()
             proc = subprocess.Popen([haul, "-q", "-c", "2", "--fixed", "-l", "300K", "-f", "360", "-o", target, f"{base}/{page}"],
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
-            total, samples, deadline = 0, [], time.monotonic() + 180
+            total, first, deadline = 0, None, time.monotonic() + 180
             while proc.poll() is None and time.monotonic() < deadline:
                 sent = bytes_sent()
                 total += sent
-                if sent > 10_000:   # not the page and the playlists
-                    samples.append((time.monotonic(), total))
+                if first is None and sent > 10_000:   # not the page and the playlists
+                    first = time.monotonic()
                 time.sleep(0.2)
+            ended = time.monotonic()
             if proc.poll() is None:
                 proc.kill()
             proc.wait()
-            # The steady part: at the start the network buffers fill at full speed.
-            steady = samples[len(samples) * 2 // 5:]
-            rate = (steady[-1][1] - steady[0][1]) / (steady[-1][0] - steady[0][0]) if len(steady) > 5 else 0
-            check(proc.returncode == 0 and os.path.exists(target) and total > 4_000_000 and 0.4 * limit < rate < 1.15 * limit,
+            total += bytes_sent()
+            # The whole transfer: yt-dlp reads a big piece in bursts, so a part of it can look too fast or too slow.
+            # A bit over the limit is normal: the last read isn't waited for, and it can be large.
+            rate = total / (ended - first) if first else 0
+            check(proc.returncode == 0 and os.path.exists(target) and total > 4_000_000 and 0.4 * limit < rate < 1.4 * limit,
                   f"speed limit 300 KB/s ({what}): {rate / 1000:.0f} KB/s at the server, {total:,} bytes")
     finally:
         fast.kill()

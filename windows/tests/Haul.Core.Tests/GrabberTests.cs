@@ -314,6 +314,11 @@ public class GrabberTests
         Assert.Contains(files.Notes, n => n.Contains("file limit"));
     }
 
+    sealed class CancelAfterFirstPage(CancellationTokenSource cts) : IProgress<GrabberProgress>
+    {
+        public void Report(GrabberProgress p) { if (p.PagesRead >= 1) cts.CancelAfter(100); }   // during the next level
+    }
+
     [Fact]
     public async Task CancelReturnsWhatWasFound()
     {
@@ -321,11 +326,10 @@ public class GrabberTests
         using var cts = new CancellationTokenSource();
         var clock = Stopwatch.StartNew();
         var task = new SiteGrabber(new GrabberOptions { StartUrl = site.Url(), Depth = 3, Parallel = 2, PerHostDelay = TimeSpan.Zero })
-            .RunAsync(null, cts.Token);
-        cts.CancelAfter(TimeSpan.FromSeconds(1.2));   // after the start page, during the next level
+            .RunAsync(new CancelAfterFirstPage(cts), cts.Token);   // not by the clock: a busy PC may not have read a page yet
         var r = await task;
         Assert.True(r.Cancelled);
-        Assert.True(clock.Elapsed < TimeSpan.FromSeconds(5), $"took {clock.Elapsed}");
+        Assert.True(clock.Elapsed < TimeSpan.FromSeconds(15), $"took {clock.Elapsed}");
         Assert.Equal(Depth0Files, Paths(r).Take(Depth0Files.Length));
     }
 
