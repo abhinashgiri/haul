@@ -172,13 +172,47 @@ try:
           f"resume continued instead of starting over ({resumed_bytes:,} bytes vs {full_bytes:,} in one go)")
     check(not os.path.exists(os.path.join(crash, ".haul-media")), "work folder removed after resuming")
 
-    # 7. Speed limit covers video + audio together: 116 KB at 20 KB/s takes ~6 s.
-    t0 = time.monotonic()
-    r = run("-q", "-l", "20K", "-f", "360", "-o", os.path.join(out, "limited.mp4"), f"{base}/test.mpd")
-    seconds = time.monotonic() - t0
-    show(r)
-    check(r.returncode == 0 and os.path.exists(os.path.join(out, "limited.mp4")) and seconds > 4.5,
-          f"speed limit 20K on video + audio took {seconds:.1f} s")
+    # 7. The speed limit, as bytes per second at the server. (Total time says little: it includes yt-dlp's start, and the
+    # last read of a stream isn't waited for, which is half of a tiny file.)
+    # HLS versions of the long video for yt-dlp: one big piece, and many small ones (--limit-rate counts per piece).
+    ts = os.path.join(served, "long.ts")
+    subprocess.run([ffmpeg, "-v", "error", "-y", "-i", os.path.join(served, "long360.mp4"), "-i", os.path.join(served, "longa.m4a"),
+                    "-c", "copy", "-f", "mpegts", ts], check=True)
+    size = os.path.getsize(ts)
+    for name, piece in (("one", size), ("many", 188 * 100)):
+        lines = ["#EXTM3U", "#EXT-X-VERSION:4", "#EXT-X-TARGETDURATION:160", "#EXT-X-MEDIA-SEQUENCE:0"]
+        for at in range(0, size, piece):
+            n = min(piece, size - at)
+            lines += [f"#EXTINF:{160 * n / size:.3f},", f"#EXT-X-BYTERANGE:{n}@{at}", "long.ts"]
+        with open(os.path.join(served, f"{name}-media.m3u8"), "w", encoding="utf-8") as f:
+            f.write("\n".join(lines + ["#EXT-X-ENDLIST", ""]))
+        with open(os.path.join(served, f"{name}.m3u8"), "w", encoding="utf-8") as f:
+            f.write('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=300000,RESOLUTION=640x360,CODECS="avc1.4d401e,mp4a.40.2"\n' + f"{name}-media.m3u8\n")
+    limit = 300_000
+    fast, base = serve()
+    try:
+        for page, what in (("long.mpd", "Haul's engine, video + audio"), ("one.m3u8", "yt-dlp, one big piece"), ("many.m3u8", "yt-dlp, many small pieces")):
+            target = os.path.join(out, f"limited-{page}.mp4")
+            bytes_sent()
+            proc = subprocess.Popen([haul, "-q", "-c", "2", "--fixed", "-l", "300K", "-f", "360", "-o", target, f"{base}/{page}"],
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
+            total, samples, deadline = 0, [], time.monotonic() + 180
+            while proc.poll() is None and time.monotonic() < deadline:
+                sent = bytes_sent()
+                total += sent
+                if sent > 10_000:   # not the page and the playlists
+                    samples.append((time.monotonic(), total))
+                time.sleep(0.2)
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+            # The steady part: at the start the network buffers fill at full speed.
+            steady = samples[len(samples) * 2 // 5:]
+            rate = (steady[-1][1] - steady[0][1]) / (steady[-1][0] - steady[0][0]) if len(steady) > 5 else 0
+            check(proc.returncode == 0 and os.path.exists(target) and total > 4_000_000 and 0.4 * limit < rate < 1.15 * limit,
+                  f"speed limit 300 KB/s ({what}): {rate / 1000:.0f} KB/s at the server, {total:,} bytes")
+    finally:
+        fast.kill()
 
     # 8. Windows: helpers die with haul.exe (job object), even when haul.exe is killed.
     if os.name == "nt":

@@ -13,7 +13,7 @@ public sealed partial class MediaLookups
     public static MediaLookups Shared { get; } = new();
 
     /// <summary>Enough to pick a quality and folder; a site's links live longer, and refused ones are looked up again.</summary>
-    public static readonly TimeSpan DefaultLifetime = TimeSpan.FromMinutes(10);
+    public static TimeSpan DefaultLifetime => TimeSpan.FromMinutes(10);   // not a field: Shared is made first and would see 0
     const int MaxKept = 16;
 
     readonly Func<Uri, string?, CancellationToken, Task<MediaInfo>> _fetch;

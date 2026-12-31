@@ -37,7 +37,8 @@ public sealed class SignedLinkTests : IDisposable
         public volatile bool Slow = true;
         public readonly byte[] Big = new byte[3_000_000];
         public readonly ConcurrentBag<string> Gets = [];
-        public readonly ConcurrentBag<(string Path, long From, long Count)> Sent = [];
+        /// <summary>Replaced, not emptied, by a test that counts afresh: requests of a paused download may still be writing.</summary>
+        public volatile ConcurrentBag<(string Path, long From, long Count)> Sent = [];
 
         public Site()
         {
@@ -67,6 +68,8 @@ public sealed class SignedLinkTests : IDisposable
         {
             try
             {
+                var sent = Sent;
+                bool slow = Slow;
                 string path = c.Request.Url!.AbsolutePath;
                 bool get = c.Request.HttpMethod == "GET";
                 if (Refuse(path) is { } code) { c.Response.StatusCode = code; c.Response.Close(); return; }
@@ -99,9 +102,9 @@ public sealed class SignedLinkTests : IDisposable
                     {
                         int count = (int)Math.Min(50_000, to - at + 1);
                         c.Response.OutputStream.Write(data, (int)at, count);
-                        Sent.Add((path, at, count));
+                        sent.Add((path, at, count));
                         at += count;
-                        if (data == Big && Slow) Thread.Sleep(50);
+                        if (data == Big && slow) Thread.Sleep(50);
                     }
                 c.Response.Close();
             }
@@ -160,11 +163,11 @@ public sealed class SignedLinkTests : IDisposable
     public async Task DashPageChosenInTheAddWindowIsLookedUpOnce(string typed)
     {
         if (!HaveTools) return;
-        var lookups = new MediaLookups();
-        var info = await lookups.GetAsync(new Uri(_site.Url(typed)));
+        // The app's own shared one, not a new one: it once forgot everything at once (its lifetime was still 0 when it was made).
+        var info = await MediaLookups.Shared.GetAsync(new Uri(_site.Url(typed)));
         var option = QualityPicker.Options(info).First(o => o.Id == "360p");
         Assert.True(option.Video!.IsDirectHttp);
-        using var store = new App.DownloadStore(new App.SettingsStore(Path.Combine(_dir, "settings.json")), new App.EngineRunner(lookups), Path.Combine(_dir, "downloads.json"));
+        using var store = new App.DownloadStore(new App.SettingsStore(Path.Combine(_dir, "settings.json")), new App.EngineRunner(), Path.Combine(_dir, "downloads.json"));
         var item = store.Add(new App.AddRequest
         {
             Url = new Uri(info.WebpageUrl!).AbsoluteUri, Kind = App.DownloadKind.Video, Title = info.DisplayTitle, QualityId = option.Id,
@@ -316,12 +319,20 @@ public sealed class SignedLinkTests : IDisposable
 
     async Task Finish(string url, long expectedToFetch, string key = "vid-18")
     {
-        _site.Sent.Clear();
+        _site.Sent = [];
         _site.Slow = false;
         await Engine(url, key).RunAsync();
         Assert.Equal(_site.Big, File.ReadAllBytes(Target));
         // The probe asks for at most a byte or so.
-        Assert.InRange(_site.Sent.Sum(s => s.Count), expectedToFetch, expectedToFetch + 60_000);
+        // Each byte once: a free connection takes over half of what another still has to get, and the server had already
+        // put some of that on its way.
+        long sent = 0, end = 0;
+        foreach (var (_, from, count) in _site.Sent.OrderBy(s => s.From))
+        {
+            sent += Math.Max(0, from + count - Math.Max(from, end));
+            end = Math.Max(end, from + count);
+        }
+        Assert.InRange(sent, expectedToFetch, expectedToFetch + 60_000);
         Assert.False(File.Exists(StateFile));
     }
 

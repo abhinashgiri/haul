@@ -725,7 +725,11 @@ def folder_box(dialog):
 
 
 def texts_like(dialog, pattern):
-    return [e.window_text() for e in elements(dialog, pattern)]
+    """Texts a person can see: Edge keeps a hidden, 0x0 "Failed to load extension" box in its page all the time."""
+    def visible(e):
+        r = e.rectangle()
+        return r.right > r.left and r.bottom > r.top
+    return [e.window_text() for e in elements(dialog, pattern) if visible(e)]
 
 
 def close_picker(b):

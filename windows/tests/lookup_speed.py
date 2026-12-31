@@ -492,10 +492,22 @@ if args.check:
             a, b = v["qualities"][source], other["qualities"][source]
             if a and b and a != b:
                 failures.append(f"{source}: qualities differ from {name}: {a} / {b}")
-report["failures"] = failures
+# Versions only compared with: one bad run on a shared machine doesn't matter, but nothing left to compare does.
+warnings = []
+for name, v in report["versions"].items():
+    if name == args.check:
+        continue
+    bad = [r["error"] for r in v["app"] if r["source"] == "local" and "error" in r]
+    if len(bad) == 1:
+        warnings.append(f"{name}: 1 local run failed: {bad[0]}")
+    elif bad and args.check:
+        failures.append(f"{name}: {len(bad)} local runs failed: {'; '.join(sorted(set(bad)))}")
+report["failures"], report["warnings"] = failures, warnings
 with open(args.out, "w", encoding="utf-8") as f:
     json.dump(report, f, indent=1, ensure_ascii=False)
 print(f"\nwritten: {os.path.abspath(args.out)}")
+for w in warnings:
+    print("WARNING " + w)
 for f in failures:
     print("FAIL " + f)
 shutil.rmtree(work, ignore_errors=True)

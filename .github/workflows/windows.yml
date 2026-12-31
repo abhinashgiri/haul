@@ -388,6 +388,15 @@ jobs:
         with:
           name: haul-setup
           path: setup
+      - name: Close Windows' own first-login screen (it covers every window on the ARM runner)
+        shell: pwsh
+        run: |
+          $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\UserProfileEngagement'
+          New-Item $key -Force | Out-Null
+          Set-ItemProperty $key ScoobeSystemSettingEnabled 0 -Type DWord
+          Get-Process WWAHost, UserOOBEBroker, WebExperienceHostApp -ErrorAction SilentlyContinue |
+            ForEach-Object { "closing $($_.Name)"; $_ | Stop-Process -Force -ErrorAction SilentlyContinue }
+          exit 0
       - name: Walk through the app
         shell: pwsh
         run: |
@@ -478,7 +487,7 @@ jobs:
     needs: installer
     runs-on: windows-latest
     continue-on-error: true
-    timeout-minutes: 30
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7

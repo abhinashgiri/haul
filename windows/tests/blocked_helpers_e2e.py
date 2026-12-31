@@ -17,7 +17,7 @@ _internal next to the unpacked one); and helpers removed, as by an antivirus. Fo
 Then, for information only, what happens if Haul.Core.dll itself is blocked.
 Prints PASS/FAIL/INFO lines and exits non-zero if anything failed.
 """
-import argparse, ctypes, glob, hashlib, json, os, re, shutil, socket, subprocess, sys, tempfile, time
+import argparse, ctypes, glob, hashlib, json, os, re, shutil, socket, stat, subprocess, sys, tempfile, time
 
 ap = argparse.ArgumentParser()
 ap.add_argument("setup")
@@ -93,11 +93,11 @@ def program(tools, helper):
 
 # Blocking -------------------------------------------------------------------------------------------------------
 
-def powershell(script):
+def powershell(script, timeout=300):
     # Windows PowerShell 5.1: the ConfigCI module belongs to it.
     r = subprocess.run([os.path.join(WINDIR, r"System32\WindowsPowerShell\v1.0\powershell.exe"), "-NoProfile", "-NonInteractive",
                         "-ExecutionPolicy", "Bypass", "-Command", "$ErrorActionPreference='Stop'; " + script],
-                       capture_output=True, text=True, errors="replace", timeout=300,
+                       capture_output=True, text=True, errors="replace", timeout=timeout,
                        env={k: v for k, v in os.environ.items() if k.upper() != "PSMODULEPATH"})
     if r.returncode != 0:
         raise RuntimeError("PowerShell: " + (r.stderr or r.stdout).strip()[-1500:])
@@ -115,16 +115,26 @@ def citool(*arguments):
     return r.returncode == 0
 
 
+def allow_all():
+    """Our own writable copy of Microsoft's example: Merge-CIPolicy opens its input for writing, and the original is protected."""
+    copy = os.path.join(work, "AllowAll.xml")
+    if not os.path.exists(copy):
+        shutil.copyfile(ALLOW_ALL, copy)   # the contents only: neither its permissions nor "read-only"
+        os.chmod(copy, stat.S_IREAD | stat.S_IWRITE)
+    return copy
+
+
 def deny(name, path):
     """Switches on "everything may run, except this file"."""
+    base = allow_all()
     xml = os.path.join(work, f"deny-{name}.xml")
     powershell(
         f"$r = New-CIPolicyRule -DriverFilePath {quote(path)} -Level Hash -Deny; "
-        f"Merge-CIPolicy -PolicyPaths {quote(ALLOW_ALL)} -OutputFilePath {quote(xml)} -Rules $r | Out-Null; "
+        f"Merge-CIPolicy -PolicyPaths {quote(base)} -OutputFilePath {quote(xml)} -Rules $r | Out-Null; "
         f"Set-CIPolicyIdInfo -FilePath {quote(xml)} -PolicyName {quote('Haul test: deny ' + name)} -ResetPolicyID | Out-Null; "
         # 0 = also for ordinary programs, 6 = the policy itself is unsigned, 11 = leave scripts alone, 16 = no restart; not 3 = only audit
         f"foreach ($o in 0, 6, 11, 16) {{ Set-RuleOption -FilePath {quote(xml)} -Option $o }}; "
-        f"Set-RuleOption -FilePath {quote(xml)} -Option 3 -Delete")
+        f"Set-RuleOption -FilePath {quote(xml)} -Option 3 -Delete", timeout=900)   # the first use of these commands on a new PC can take minutes
     with open(xml, encoding="utf-8-sig") as f:
         policy = re.search(r"<PolicyID>(\{[0-9A-Fa-f-]+\})</PolicyID>", f.read())
     if policy is None:

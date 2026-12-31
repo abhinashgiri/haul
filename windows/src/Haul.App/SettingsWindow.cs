@@ -213,7 +213,7 @@ public sealed class SettingsWindow : Window
         p.Children.Add(Heading("Speed limits"));
         p.Children.Add(Row("Each download", Combo(SpeedChoices(), _s.SpeedLimitKB, v => _s.SpeedLimitKB = v)));
         p.Children.Add(Row("All downloads together", Combo(SpeedChoices(), _s.TotalSpeedLimitKB, v => _s.TotalSpeedLimitKB = v)));
-        p.Children.Add(Note("Leave some speed for others on your internet. Changes apply to running downloads at once, videos included. A download can have its own limit in the Add dialog."));
+        p.Children.Add(Note("Leave some speed for others on your internet. Changes apply to running downloads at once. Some streamed videos keep the limit they started with, and don't share the total limit with other downloads. A download can have its own limit in the Add dialog."));
 
         p.Children.Add(Heading("Download quota"));
         p.Children.Add(Check("Download at most a set amount, then wait", _s.Quota.Enabled, v => _s.Quota.Enabled = v));
