@@ -67,7 +67,8 @@ fetch() {
   local url="$1" sha="$2" dest="$CACHE/$3"
   if [ ! -f "$dest" ]; then
     echo "downloading $url"
-    curl -fsSL --retry 3 --retry-delay 5 -o "$dest.part" "$url"
+    # ffmpeg.org sometimes resets connections from GitHub's machines; plain --retry doesn't count that as temporary.
+    curl -fsSL --connect-timeout 20 --retry 12 --retry-all-errors --retry-delay 20 --retry-max-time 420 -o "$dest.part" "$url"
     mv "$dest.part" "$dest"
   fi
   if ! echo "$sha  $dest" | sha256sum -c --quiet - ; then
