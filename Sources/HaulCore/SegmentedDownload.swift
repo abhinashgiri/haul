@@ -133,10 +133,10 @@ public final class SegmentedDownload: NSObject, URLSessionDataDelegate, @uncheck
         }
         /// Has received data (the ramp measures a level once all its connections flow).
         var gotBytes = false
-        /// Data since this connection last broke off, and how often in a row it broke off before bringing much. A new
-        /// connection starts at 1: it has to prove itself first.
+        /// Data since this connection last broke off, and how often in a row it broke off before bringing much. One that
+        /// never brought anything counts double: most likely the server doesn't take it.
         var bytesSinceDrop: Int64 = 0
-        var shortDrops = 1
+        var shortDrops = 0
         /// Holds its range until the server takes requests again (see `waitForServer`).
         var waiting = false
         init(id: Int) { self.id = id }
@@ -613,10 +613,10 @@ public final class SegmentedDownload: NSObject, URLSessionDataDelegate, @uncheck
             if refusals > 0 { keepQuiet(retryAfter) }   // others wait already: don't send them right after this one
         } else if workers.count > 1, wasDropped(error) {
             // A good connection that broke off says nothing about the connection count: go on where it stopped. One
-            // that hardly brought anything may be the server closing what it finds too many.
+            // that hardly brought anything twice in a row, or nothing at all, may be one the server finds too many.
             let wentWell = worker.bytesSinceDrop >= options.minSegmentSize
             worker.bytesSinceDrop = 0
-            worker.shortDrops = wentWell ? 0 : worker.shortDrops + 1
+            worker.shortDrops = wentWell ? 0 : worker.shortDrops + (worker.gotBytes ? 1 : 2)
             if worker.shortDrops <= 1 { return sendAgain(worker, after: wentWell ? 0 : 0.5) }
         }
 

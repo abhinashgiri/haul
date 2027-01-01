@@ -169,8 +169,9 @@ How it beats single-connection downloaders, and matches aria2/IDM:
   backs off when the server errors. HostMemory is only updated by adaptive downloads.
 - `maxRequestSize`: caps each HTTP request (YouTube needs ~10 MB chunks or it throttles).
 - Retries with backoff (maxRetries 8), timeout 30 s. Options default: up to 8 connections.
-- **Dropped connections are not a limit**: a connection that brought ≥512 KB and broke off continues at once, one that
-  brought less counts as refused. (Before, every drop cost a connection for good: one drop every 3 s put a download
+- **Dropped connections are not a limit**: a connection that brought ≥512 KB and broke off continues at once. One
+  that brought less gets one more try after 0.5 s; twice in a row, or nothing at all, counts as refused. (Until Mac 0.2.2 /
+  Windows 0.1.3 a new connection's first early drop counted: with a drop every 1–2 s, 5 of 80 test downloads took 9 s or more instead of 6. Before, every drop cost a connection for good: one drop every 3 s put a download
   at 1 connection, 88 s instead of 13 s.)
 - **429/503** (`waitForServer`): a connection that worked until now keeps its range and nothing is asked until
   Retry-After (seconds or date, at most 120 s) is over, else a backoff; then one request goes ahead and the others follow
@@ -413,7 +414,7 @@ python3 -I Tests/rangeserver.py --port 8765 --per-conn 4M DIR   # throttles each
 .build/release/haul -c 8 -d /tmp/out http://127.0.0.1:8765/file.bin
 ```
 Options: `--drop P` (random disconnects), `--drop-every S` (one every S seconds, however many run), `--no-ranges`,
-`--reject-over N` (503 above N transfers), `--drop-over N[:SIZE]` (close them instead), `--rate-limit R/S`,
+`--reject-over N` (503 above N transfers), `--drop-over N[:SIZE]` (close them instead), `--cut-request N:SIZE` (break off one request), `--rate-limit R/S`,
 `--reject-first K` with `--reject-skip N`, `--busy A:B` (refuse from second A to B), `--reject-status 429`,
 `--retry-after 5|date:5|auto|none`, `--slow-over N` (punish >N connections), `GET /_connections` (count client ports),
 `GET /_stats` (requests, refused, sent before Retry-After was over, dropped, most at once).
@@ -514,8 +515,7 @@ and confused the ramp's measurements).
 
 ## 11. What's next (prioritized)
 0. **Next**: friend testing of Mac 0.2.2 and Windows 0.1.3 (real YouTube on Windows, Intel Macs), and Firefox add-on signing (item 5).
-   Before the next Windows version: `DroppedTransfersDoNotLowerTheConnectionCount` failed once on Windows on ARM (run
-   53121568569: file right, 2 connections instead of 4 or more; passed in two other runs of the same engine). Haul or timing?
+   Fixed in the code after both (not released yet): one early drop of a new connection no longer counts as a server limit (§5).
 1. **Real-world checks**: run the DMG on an Intel Mac and on macOS 13/14/15; test Gatekeeper "Open Anyway" flow
    from a downloaded DMG on a clean Mac.
 2. **Windows version** (owner asked for it after the Mac app). Recommended plan:

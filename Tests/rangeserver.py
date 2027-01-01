@@ -36,6 +36,7 @@ ap.add_argument("--reject-skip", type=int, default=0, help="let this many reques
 ap.add_argument("--busy", default="", metavar="A:B", help="refuse every request from A to B seconds after the first one")
 ap.add_argument("--drop-every", type=float, default=0.0, metavar="S",
                 help="drop one running transfer, picked at random, every S seconds however many run")
+ap.add_argument("--cut-request", default="", metavar="N:SIZE", help="break off the Nth request (1 = the first) after SIZE of data")
 args = ap.parse_args()
 RATE = parse_rate(args.per_conn)
 ports = set()
@@ -44,6 +45,7 @@ sent_total = 0
 lock = threading.Lock()
 RATE_LIMIT = tuple(float(x) for x in args.rate_limit.split("/")) if args.rate_limit else None
 DROP_OVER = (args.drop_over + ":0").split(":")[:2] if args.drop_over else None
+CUT_REQUEST = args.cut_request.split(":") if args.cut_request else None
 BUSY = tuple(float(x) for x in args.busy.split(":")) if args.busy else None
 running = {}                    # transfers now: id -> [asked to drop]
 recent = collections.deque()    # times of the requests let through (--rate-limit)
@@ -138,6 +140,8 @@ class Handler(BaseHTTPRequestHandler):
         self.cut_after = None
         with lock:
             ends = refusal(time.monotonic())
+            if CUT_REQUEST and stats["requests"] == int(CUT_REQUEST[0]):
+                self.cut_after = parse_rate(CUT_REQUEST[1])
             if DROP_OVER and not head and active >= int(DROP_OVER[0]):
                 self.cut_after = parse_rate(DROP_OVER[1])
                 stats["refused"] += 1

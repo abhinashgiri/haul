@@ -256,6 +256,31 @@ public class EngineTests : IDisposable
         Assert.True(d.BestConnections >= 4, $"only {d.BestConnections} connections");
     }
 
+    /// <summary>One early drop of a new connection was taken for a server limit: 10 s at one connection.</summary>
+    [Fact]
+    public async Task ANewConnectionThatBreaksOffOnceIsNotALimit()
+    {
+        string source = _files.Make("big.bin", 30_000_000);
+        // 1 = probe, 2 = the first connection, 3 = the second one.
+        using var server = new RangeServer(_files.Served, "--per-conn", "2M", "--cut-request", "3:128K");
+        var d = new SegmentedDownload(server.Url("big.bin"), Path.Combine(_files.Out, "big.bin"));
+        string saved = await d.RunAsync();
+        Assert.Equal(TestFiles.Sha(source), TestFiles.Sha(saved));
+        Assert.True(d.BestConnections >= 4, $"only {d.BestConnections} connections");
+    }
+
+    /// <summary>A server that closes what it finds too many, after a little data, is still understood.</summary>
+    [Fact]
+    public async Task ConnectionsClosedEarlyAgainAndAgainAreALimit()
+    {
+        string source = _files.Make("big.bin", 30_000_000);
+        using var server = new RangeServer(_files.Served, "--per-conn", "2M", "--drop-over", "2:128K");
+        var d = new SegmentedDownload(server.Url("big.bin"), Path.Combine(_files.Out, "big.bin"));
+        string saved = await d.RunAsync();
+        Assert.Equal(TestFiles.Sha(source), TestFiles.Sha(saved));
+        Assert.Equal(2, d.BestConnections);
+    }
+
     [Theory]
     [InlineData("429", "1")]
     [InlineData("503", "date:2")]

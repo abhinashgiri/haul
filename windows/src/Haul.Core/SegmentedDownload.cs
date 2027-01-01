@@ -121,11 +121,11 @@ public sealed partial class SegmentedDownload
         /// <summary>True once this connection has received file data (the ramp measures only flowing connections).</summary>
         public bool GotBytes;
         /// <summary>
-        /// Data since this connection last broke off, and how often in a row it broke off before bringing much. A new
-        /// connection starts at 1: it has to prove itself first.
+        /// Data since this connection last broke off, and how often in a row it broke off before bringing much. One that
+        /// never brought anything counts double: most likely the server doesn't take it.
         /// </summary>
         public long BytesSinceDrop;
-        public int ShortDrops = 1;
+        public int ShortDrops;
         /// <summary>A request or transfer is running.</summary>
         public bool Busy;
         public readonly CancellationTokenSource Cts = new();
@@ -616,10 +616,10 @@ public sealed partial class SegmentedDownload
         else if (_workers.Count > 1 && error.Kind is HaulErrorKind.Network or HaulErrorKind.PrematureEnd)
         {
             // A good connection that broke off says nothing about the connection count: go on where it stopped. One
-            // that hardly brought anything may be the server closing what it finds too many.
+            // that hardly brought anything twice in a row, or nothing at all, may be one the server finds too many.
             bool wentWell = w.BytesSinceDrop >= Settings.MinSegmentSize;
             w.BytesSinceDrop = 0;
-            w.ShortDrops = wentWell ? 0 : w.ShortDrops + 1;
+            w.ShortDrops = wentWell ? 0 : w.ShortDrops + (w.GotBytes ? 1 : 2);
             if (w.ShortDrops <= 1)
             {
                 delay = TimeSpan.FromSeconds(wentWell ? 0 : 0.5);
