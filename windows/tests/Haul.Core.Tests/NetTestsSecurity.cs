@@ -231,7 +231,8 @@ public sealed class NetTestsSecurity : NetTestBase
 
         Assert.Equal(["--user-agent", "Mozilla/5.0 Custom"], Http.YtdlpNetworkArguments());
         Configure(s => { s.UserAgent = "bad\r\nX-Injected: 1"; s.Mode = ProxyMode.None; });
-        Assert.Equal("Haul/0.1.0", Http.UserAgent);
+        Assert.Equal(Http.DefaultUserAgent, Http.UserAgent);
+        Assert.Matches(@"^Haul/\d+\.\d+\.\d+$", Http.UserAgent);
         Assert.Equal(["--proxy", ""], Http.YtdlpNetworkArguments());
         Assert.NotNull(Http.CurrentNetwork.ValidateUserAgent());
     }

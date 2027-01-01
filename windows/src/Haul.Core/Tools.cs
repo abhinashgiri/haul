@@ -74,14 +74,38 @@ public static class Tools
     }
 
     /// <summary>
-    /// Options every yt-dlp run gets. YouTube needs a JavaScript engine: yt-dlp prefers Deno, but Haul ships
-    /// the much smaller QuickJS, used whenever Deno is not installed. ffmpeg is the bundled one.
+    /// Haul's addition to yt-dlp (repo folder YtDlpPlugin), which remembers YouTube's prepared player script so that only
+    /// the first lookup after YouTube changes it is slow. HAUL_YTDLP_PLUGIN gives another folder (trying a build).
+    /// </summary>
+    internal static string? YtdlpPlugin
+    {
+        get
+        {
+            string folder = Environment.GetEnvironmentVariable("HAUL_YTDLP_PLUGIN") is { Length: > 0 } other
+                ? other : Path.Combine(AppContext.BaseDirectory, "YtDlpPlugin");
+            return Directory.Exists(Path.Combine(folder, "haul")) ? folder : null;
+        }
+    }
+
+    /// <summary>The prepared player scripts. In %LOCALAPPDATA%, which other users of the PC can't read or write.</summary>
+    internal static string PlayerCache => Path.Combine(SupportDirectory, "player-cache");
+
+    /// <summary>
+    /// Options every yt-dlp run gets. YouTube needs a JavaScript engine: Haul ships QuickJS, which its plugin uses.
+    /// Without the plugin Deno goes first when it is installed (yt-dlp's own preference); with it Deno is only the
+    /// reserve. ffmpeg is the bundled one.
     /// </summary>
     public static List<string> YtdlpBaseArguments()
     {
         var args = new List<string>();
-        if (Find("deno") is null && Find("qjs") is { } qjs)
-            args.AddRange(["--no-js-runtimes", "--js-runtimes", $"quickjs:{qjs}"]);
+        bool hasDeno = Find("deno") is not null;
+        if (Find("qjs") is { } qjs)
+        {
+            string? plugin = YtdlpPlugin;
+            if (!hasDeno) args.Add("--no-js-runtimes");
+            if (!hasDeno || plugin is not null) args.AddRange(["--js-runtimes", $"quickjs:{qjs}"]);
+            if (plugin is not null) args.AddRange(["--plugin-dirs", plugin]);
+        }
         if (Find("ffmpeg") is { } ffmpeg)
             args.AddRange(["--ffmpeg-location", Path.GetDirectoryName(ffmpeg)!]);
         // Proxy settings (Settings › Network), so video lookups go the same way as downloads.
@@ -101,6 +125,7 @@ public static class Tools
         else
             dirs.Add(Environment.GetEnvironmentVariable("PATH") ?? "");
         env["PATH"] = string.Join(Path.PathSeparator, dirs);
+        env["HAUL_PLAYER_CACHE"] = PlayerCache;
         env["PYTHONIOENCODING"] = "utf-8";
         env["PYTHONUTF8"] = "1";
     }

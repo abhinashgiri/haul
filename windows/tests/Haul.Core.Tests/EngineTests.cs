@@ -246,6 +246,52 @@ public class EngineTests : IDisposable
     }
 
     [Fact]
+    public async Task DroppedTransfersDoNotLowerTheConnectionCount()
+    {
+        string source = _files.Make("big.bin", 40_000_000);
+        using var server = new RangeServer(_files.Served, "--per-conn", "2M", "--drop-every", "2");
+        var d = new SegmentedDownload(server.Url("big.bin"), Path.Combine(_files.Out, "big.bin"));
+        string saved = await d.RunAsync();
+        Assert.Equal(TestFiles.Sha(source), TestFiles.Sha(saved));
+        Assert.True(d.BestConnections >= 4, $"only {d.BestConnections} connections");
+    }
+
+    [Theory]
+    [InlineData("429", "1")]
+    [InlineData("503", "date:2")]
+    [InlineData("429", "none")]
+    public async Task BusyServerIsAskedAgainLater(string status, string retryAfter)
+    {
+        string source = _files.Make("a.bin", 3_000_000);
+        using var server = new RangeServer(_files.Served, "--reject-first", "2", "--reject-status", status, "--retry-after", retryAfter);
+        Assert.Equal(TestFiles.Sha(source), TestFiles.Sha(await Download(server, "a.bin", new SegmentedDownload.Options())));
+    }
+
+    [Fact]
+    public async Task NothingIsAskedBeforeRetryAfterIsOver()
+    {
+        string source = _files.Make("a.bin", 12_000_000);
+        // 1 = probe; then the server is busy for the next requests, and says how long.
+        using var server = new RangeServer(_files.Served, "--reject-first", "1", "--reject-skip", "1", "--reject-status", "429", "--retry-after", "2");
+        Assert.Equal(TestFiles.Sha(source), TestFiles.Sha(await Download(server, "a.bin", new SegmentedDownload.Options())));
+        using var http = new HttpClient();
+        string stats = await http.GetStringAsync(server.Url("_stats"));
+        Assert.Contains("\"refused\": 1,", stats);
+        Assert.Contains("\"early\": 0,", stats);
+    }
+
+    [Fact]
+    public async Task ProbeDoesNotWaitLongerThanItsTimeout()
+    {
+        _files.Make("a.bin", 1000);
+        using var server = new RangeServer(_files.Served, "--reject-first", "9", "--retry-after", "600");
+        var clock = Stopwatch.StartNew();
+        var error = await Assert.ThrowsAsync<HaulException>(() => Prober.ProbeAsync(server.Url("a.bin"), timeout: TimeSpan.FromSeconds(10)));
+        Assert.Equal(503, error.StatusCode);
+        Assert.True(clock.Elapsed.TotalSeconds < 5);
+    }
+
+    [Fact]
     public async Task ServerPunishingManyConnectionsAdaptiveStaysLow()
     {
         string source = _files.Make("big.bin", 8_000_000);

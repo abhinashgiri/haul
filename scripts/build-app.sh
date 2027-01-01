@@ -13,11 +13,13 @@ if [ $UNIVERSAL = 1 ]; then
   swift build -c release --triple x86_64-apple-macosx13.0
   lipo -create .build/{arm64,x86_64}-apple-macosx/release/HaulApp -output "$APP/Contents/MacOS/Haul"
   lipo -create .build/{arm64,x86_64}-apple-macosx/release/haul -output "$APP/Contents/Helpers/haul"
+  lipo -create .build/{arm64,x86_64}-apple-macosx/release/haul-js -output "$APP/Contents/Helpers/haul-js"
 else
   swift build -c release
   cp .build/release/HaulApp "$APP/Contents/MacOS/Haul"
   # The file system ignores case, so the command-line tool cannot sit next to "Haul".
   cp .build/release/haul "$APP/Contents/Helpers/haul"
+  cp .build/release/haul-js "$APP/Contents/Helpers/haul-js"
 fi
 
 cp Resources/Info.plist "$APP/Contents/Info.plist"
@@ -26,6 +28,8 @@ if [ ! -f .build/AppIcon.icns ]; then
   iconutil -c icns .build/AppIcon.iconset -o .build/AppIcon.icns
 fi
 cp .build/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
+mkdir -p "$APP/Contents/Resources/YtDlpPlugin" && cp -R YtDlpPlugin/haul "$APP/Contents/Resources/YtDlpPlugin/"
+find "$APP/Contents/Resources/YtDlpPlugin" -name __pycache__ -prune -exec rm -rf {} +
 [ -d BrowserExtension ] && cp -R BrowserExtension "$APP/Contents/Resources/BrowserExtension"
 
 # Firefox needs its own manifest (BrowserExtension/FIREFOX.md): made by the extension's packaging script (Node).
@@ -69,5 +73,9 @@ if [ $TOOLS = 1 ]; then
 fi
 
 codesign --force --deep --sign - "$APP"
+# Without this permission macOS' JavaScript engine can't compile the script to machine code and is 5 times slower. After
+# --deep, which would take it away again; then the app's own signature once more.
+codesign --force --sign - --entitlements Resources/haul-js.entitlements "$APP/Contents/Helpers/haul-js"
+codesign --force --sign - "$APP"
 codesign --verify --deep --strict "$APP"
 echo "built $APP"

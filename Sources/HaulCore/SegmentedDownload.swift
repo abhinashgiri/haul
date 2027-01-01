@@ -88,6 +88,13 @@ public final class SegmentedDownload: NSObject, URLSessionDataDelegate, @uncheck
     private var nextWorkerID = 0
     private static var now: Double { Double(DispatchTime.now().uptimeNanoseconds) / 1e9 }
 
+    // The server asked to wait (429/503): no requests before quietUntil, then one goes ahead and the others follow
+    // once it is answered.
+    private var quietUntil = 0.0
+    private var refusals = 0              // waits in a row without an answer
+    private var refusedAt: Double?        // when the last such wait began after things went well
+    private weak var scout: Worker?
+
     // Speed limit (token buckets, see SpeedLimiter)
     private let limiters: [SpeedLimiter]
     private var throttled = false
@@ -126,6 +133,12 @@ public final class SegmentedDownload: NSObject, URLSessionDataDelegate, @uncheck
         }
         /// Has received data (the ramp measures a level once all its connections flow).
         var gotBytes = false
+        /// Data since this connection last broke off, and how often in a row it broke off before bringing much. A new
+        /// connection starts at 1: it has to prove itself first.
+        var bytesSinceDrop: Int64 = 0
+        var shortDrops = 1
+        /// Holds its range until the server takes requests again (see `waitForServer`).
+        var waiting = false
         init(id: Int) { self.id = id }
     }
 
@@ -276,8 +289,12 @@ public final class SegmentedDownload: NSObject, URLSessionDataDelegate, @uncheck
         guard let info else { return }
         if isFTP { return startFTP(worker, segment: index) }
         worker.segmentIndex = index
+        worker.waiting = refusals > 0 && (Self.now < quietUntil || (scout != nil && scout !== worker))
+        if worker.waiting { return }
+        if refusals > 0 { scout = worker }
         var request = URLRequest(url: info.finalURL)
         for (key, value) in options.headers { request.setValue(value, forHTTPHeaderField: key) }
+        if let ua = info.userAgent { request.setValue(ua, forHTTPHeaderField: "User-Agent") }
         options.network.prepare(&request)
         request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         if rangeMode {
@@ -336,6 +353,11 @@ public final class SegmentedDownload: NSObject, URLSessionDataDelegate, @uncheck
             return
         }
 
+        if http.statusCode == 429 || http.statusCode == 503 {
+            completionHandler(.cancel)
+            let wait = RetryAfter.seconds(http.value(forHTTPHeaderField: "Retry-After"))
+            return retry(worker, error: HaulError.badStatus(http.statusCode), refused: true, retryAfter: wait)
+        }
         if rangeMode {
             switch http.statusCode {
             case 206:
@@ -366,6 +388,11 @@ public final class SegmentedDownload: NSObject, URLSessionDataDelegate, @uncheck
             return retry(worker, error: HaulError.badStatus(http.statusCode))
         }
         completionHandler(.allow)
+        if refusals > 0 {
+            refusals = 0
+            scout = nil
+            sendWaiting()
+        }
     }
 
     public func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
@@ -386,12 +413,24 @@ public final class SegmentedDownload: NSObject, URLSessionDataDelegate, @uncheck
         segments[index].received += count
         worker.failures = 0
         worker.gotBytes = true
+        worker.bytesSinceDrop += count
         applySpeedLimit(adding: count)
 
         if rangeMode && segments[index].isDone {
             // This range is finished (possibly early, because another connection took its tail).
             worker.task = nil
             dataTask.cancel()
+            if segments[index].end < worker.requestEnd, ramp.wasPushedBack {
+                // The server was still sending. It counts connections, so let it notice that this one ended before
+                // the next one comes, or it refuses that as one too many.
+                worker.segmentIndex = nil
+                queue.asyncAfter(deadline: .now() + 0.1) { [weak self, weak worker] in
+                    guard let self, let worker, self.workers.contains(where: { $0 === worker }),
+                          !worker.busy, worker.segmentIndex == nil else { return }
+                    self.assignWork(worker)
+                }
+                return checkCompletion()
+            }
             assignWork(worker)
         }
     }
@@ -522,6 +561,7 @@ public final class SegmentedDownload: NSObject, URLSessionDataDelegate, @uncheck
             segments[index].received += count
             worker.failures = 0
             worker.gotBytes = true
+            worker.bytesSinceDrop += count
             applySpeedLimit(adding: count)
         }
         guard rangeMode, segments[index].isDone else { return .keepReading }
@@ -554,16 +594,36 @@ public final class SegmentedDownload: NSObject, URLSessionDataDelegate, @uncheck
 
     // MARK: - Errors and retries
 
-    private func retry(_ worker: Worker, error: Error) {
+    /// `refused`: the server answered 429 or 503, with `retryAfter` seconds to wait if it said so.
+    private func retry(_ worker: Worker, error: Error, refused: Bool = false, retryAfter: Double? = nil) {
         guard !finished else { return }
         lastError = error
         worker.cancelWork(closeFTP: false)
         worker.failures += 1
 
+        if refused {
+            let now = Self.now
+            let othersRun = workers.contains { $0 !== worker && $0.busy }
+            // A connection that worked until now: too many requests, or a bad moment. Wait, keep the connection. Not
+            // twice within 10 s while others run: then it is the connection count after all.
+            let firstTime = now < quietUntil || refusedAt.map { now - $0 > 10 } ?? true
+            if !othersRun || (worker.gotBytes && firstTime) {
+                return waitForServer(worker, error: error, retryAfter: retryAfter)
+            }
+            if refusals > 0 { keepQuiet(retryAfter) }   // others wait already: don't send them right after this one
+        } else if workers.count > 1, wasDropped(error) {
+            // A good connection that broke off says nothing about the connection count: go on where it stopped. One
+            // that hardly brought anything may be the server closing what it finds too many.
+            let wentWell = worker.bytesSinceDrop >= options.minSegmentSize
+            worker.bytesSinceDrop = 0
+            worker.shortDrops = wentWell ? 0 : worker.shortDrops + 1
+            if worker.shortDrops <= 1 { return sendAgain(worker, after: wentWell ? 0 : 0.5) }
+        }
+
         if workers.count > 1 {
             // Other connections are still working, so this is most likely the server limiting how
             // many connections it accepts. Drop this one and stop growing past what works.
-            ramp.serverPushedBack(now: Self.now, workers: workers.count)
+            ramp.serverPushedBack(now: Self.now, workers: workers.count, retryAfter: min(retryAfter ?? 0, RetryAfter.longest))
             level = min(level, ramp.maxLevel)
             retire(worker)
             return
@@ -575,17 +635,61 @@ public final class SegmentedDownload: NSObject, URLSessionDataDelegate, @uncheck
             return stop(with: .failure(error), keepPartial: true)
         }
 
-        let delay = min(30, 0.5 * pow(2, Double(worker.failures - 1)))
+        sendAgain(worker, after: Self.backoff(worker.failures))
+    }
+
+    private static func backoff(_ failures: Int) -> Double { min(30, 0.5 * pow(2, Double(max(0, failures - 1)))) }
+
+    /// The connection broke, rather than the server answering with an error.
+    private func wasDropped(_ error: Error) -> Bool {
+        switch error {
+        case HaulError.network, HaulError.prematureEnd: return true
+        default: return false
+        }
+    }
+
+    /// Nothing is asked from the server until the time it named (else a growing backoff) is over.
+    private func waitForServer(_ worker: Worker, error: Error, retryAfter: Double?) {
+        keepQuiet(retryAfter)
+        if refusals > options.maxRetries { return stop(with: .failure(error), keepPartial: true) }
+        if scout === worker { scout = nil }
+        worker.waiting = true
+    }
+
+    private func keepQuiet(_ retryAfter: Double?) {
+        let now = Self.now
+        if now >= quietUntil {
+            // Requests refused together count once.
+            if refusals == 0 { refusedAt = now }
+            refusals += 1
+        }
+        let wait = retryAfter.map { min($0, RetryAfter.longest) } ?? 0
+        quietUntil = max(quietUntil, now + (wait > 0 ? wait : Self.backoff(refusals)))
+        queue.asyncAfter(deadline: .now() + (quietUntil - now) + 0.01) { [weak self] in self?.sendWaiting() }
+    }
+
+    private func sendWaiting() {
+        for worker in workers where worker.waiting && !finished { resend(worker) }
+    }
+
+    /// Repeats the worker's request from where its range stands.
+    private func resend(_ worker: Worker) {
+        worker.waiting = false
+        guard let index = worker.segmentIndex else { return }
+        if !rangeMode {
+            // No range support: the only way to retry is from the beginning.
+            segments[index].received = 0
+            ftruncate(fd, 0)
+        }
+        if segments[index].isDone { assignWork(worker) } else { startRequest(worker, segment: index) }
+    }
+
+    private func sendAgain(_ worker: Worker, after delay: Double) {
         let index = worker.segmentIndex
         queue.asyncAfter(deadline: .now() + delay) { [weak self, weak worker] in
             guard let self, let worker, !self.finished, self.workers.contains(where: { $0 === worker }),
-                  !worker.busy, worker.segmentIndex == index, let index else { return }
-            if !self.rangeMode {
-                // No range support: the only way to retry is from the beginning.
-                self.segments[index].received = 0
-                ftruncate(self.fd, 0)
-            }
-            if self.segments[index].isDone { self.assignWork(worker) } else { self.startRequest(worker, segment: index) }
+                  !worker.busy, worker.segmentIndex == index else { return }
+            self.resend(worker)
         }
     }
 
@@ -644,12 +748,15 @@ public final class SegmentedDownload: NSObject, URLSessionDataDelegate, @uncheck
         worker.session?.invalidateAndCancel()
         releaseGateSlot(worker)
         workers.removeAll { $0 === worker }
+        if scout === worker {
+            scout = nil
+            sendWaiting()
+        }
         if workers.isEmpty, !finished, !segments.allSatisfy(\.isDone) {
             // Always keep at least one connection going.
             let fresh = addWorker(force: true)!
             fresh.failures = worker.failures
-            let delay = min(30, 0.5 * pow(2, Double(max(0, worker.failures - 1))))
-            queue.asyncAfter(deadline: .now() + delay) { [weak self] in
+            queue.asyncAfter(deadline: .now() + Self.backoff(worker.failures)) { [weak self] in
                 guard let self, !self.finished, !fresh.busy else { return }
                 self.assignWork(fresh)
             }
@@ -661,6 +768,7 @@ public final class SegmentedDownload: NSObject, URLSessionDataDelegate, @uncheck
     /// Doubles the connection count while that helps (decisions in `ConnectionRamp`).
     private func evaluateLevel() {
         guard options.adaptive, rangeMode, !throttled else { return }
+        if refusals > 0 { return ramp.limitedBySpeedLimit() }   // waiting for the server
         if let target = ramp.evaluate(now: Self.now, received: receivedBytes,
                                       allFlowing: workers.allSatisfy(\.gotBytes)) {
             setLevel(target)

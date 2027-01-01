@@ -100,6 +100,13 @@ public sealed partial class SegmentedDownload
     int _nextWorkerId;
     static double Now => Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency;
 
+    // The server asked to wait (429/503): no requests before _quietUntil, then one goes ahead and the others follow
+    // once it is answered.
+    double _quietUntil;
+    int _refusals;               // waits in a row without an answer
+    double? _refusedAt;          // when the last such wait began after things went well
+    Worker? _scout;
+
     // Speed limit
     long _throttledUntil;
     bool _waitingForGate;
@@ -113,6 +120,14 @@ public sealed partial class SegmentedDownload
         public Net.FtpSession? Ftp;
         /// <summary>True once this connection has received file data (the ramp measures only flowing connections).</summary>
         public bool GotBytes;
+        /// <summary>
+        /// Data since this connection last broke off, and how often in a row it broke off before bringing much. A new
+        /// connection starts at 1: it has to prove itself first.
+        /// </summary>
+        public long BytesSinceDrop;
+        public int ShortDrops = 1;
+        /// <summary>A request or transfer is running.</summary>
+        public bool Busy;
         public readonly CancellationTokenSource Cts = new();
         public int? SegmentIndex;
         public long RequestEnd;
@@ -325,17 +340,26 @@ public sealed partial class SegmentedDownload
                     validator = IgnoreModifiedTime ? Info.StrongETag : Info.IfRangeValidator;
                 }
 
+                if (await WaitForServer(w).ConfigureAwait(false)) continue;   // the range may have been split meanwhile
                 await WaitWhileThrottled(w).ConfigureAwait(false);
                 var outcome = await FetchAsync(w, target, index, start, end, validator, buffer).ConfigureAwait(false);
 
                 TimeSpan delay = TimeSpan.Zero;
                 lock (_lock)
                 {
+                    w.Busy = false;
                     if (_finished || w.Retired) return;
                     switch (outcome.Result)
                     {
                         case FetchResult.SegmentDone:
                             w.SegmentIndex = null;
+                            // The server was still sending. It counts connections, so let it notice that this one ended
+                            // before the next one comes, or it refuses that as one too many.
+                            if (!_isFtp && _segments[index].End < w.RequestEnd && _ramp.WasPushedBack)
+                            {
+                                CheckCompletion();
+                                delay = TimeSpan.FromSeconds(0.1);
+                            }
                             break;
                         case FetchResult.PieceDone:
                             break; // next piece of a capped range
@@ -362,15 +386,15 @@ public sealed partial class SegmentedDownload
                             }
                             break;
                         case FetchResult.Failed:
-                            if (!Retry(w, outcome.Error!, out delay)) return;
+                            if (!Retry(w, outcome.Error!, out delay, outcome.Refused, outcome.RetryAfter)) return;
                             break;
                         case FetchResult.Stopped:
                             return;
                     }
                 }
-                if (delay > TimeSpan.Zero)
+                if (delay > TimeSpan.Zero) await Task.Delay(delay, w.Cts.Token).ConfigureAwait(false);
+                if (outcome.Result is FetchResult.Failed or FetchResult.BodyEnded)
                 {
-                    await Task.Delay(delay, w.Cts.Token).ConfigureAwait(false);
                     lock (_lock)
                     {
                         if (_finished || w.Retired) return;
@@ -397,14 +421,15 @@ public sealed partial class SegmentedDownload
     }
 
     enum FetchResult { SegmentDone, PieceDone, BodyEnded, Failed, Stopped }
-    readonly record struct FetchOutcome(FetchResult Result, HaulException? Error = null);
+    /// <summary><c>Refused</c>: the server answered 429 or 503, with <c>RetryAfter</c> seconds to wait if it said so.</summary>
+    readonly record struct FetchOutcome(FetchResult Result, HaulException? Error = null, bool Refused = false, double? RetryAfter = null);
 
     async Task<FetchOutcome> FetchAsync(Worker w, Uri target, int index, long start, long end, string? validator, byte[] buffer)
     {
         if (_isFtp) return await FetchFtpAsync(w, target, index, start, buffer).ConfigureAwait(false);
         // Ranges go straight to the final URL found by the probe; if a redirect led to another site, the browser's
         // Cookie/Authorization must not go there (same rule as RedirectHandler).
-        using var request = Http.Request(target, Http.HeadersFor(Url, target, Settings.Headers));
+        using var request = Http.Request(target, Http.WithUserAgent(Http.HeadersFor(Url, target, Settings.Headers), Info?.UserAgent));
         if (_rangeMode)
         {
             request.Headers.Range = new System.Net.Http.Headers.RangeHeaderValue(start, end);
@@ -416,6 +441,8 @@ public sealed partial class SegmentedDownload
         {
             using var response = await w.Client!.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token).ConfigureAwait(false);
             int status = (int)response.StatusCode;
+            if (status is 429 or 503)
+                return new(FetchResult.Failed, HaulException.BadStatus(status), Refused: true, Http.RetryAfterSeconds(response));
             if (_rangeMode)
             {
                 if (status == 206)
@@ -443,6 +470,12 @@ public sealed partial class SegmentedDownload
                 return new(FetchResult.Failed, HaulException.BadStatus(status));
             }
 
+            lock (_lock)
+            {
+                // The server takes requests again: the waiting connections may follow.
+                _refusals = 0;
+                _scout = null;
+            }
             await using var body = await response.Content.ReadAsStreamAsync(timeout.Token).ConfigureAwait(false);
             while (true)
             {
@@ -482,6 +515,7 @@ public sealed partial class SegmentedDownload
                     segment.Received += count;
                     w.Failures = 0;
                     w.GotBytes = true;
+                    w.BytesSinceDrop += count;
                     ApplySpeedLimit(count);
                     segmentDone = _rangeMode && segment.IsDone;
                     pieceDone = _rangeMode && segment.Position > w.RequestEnd;
@@ -521,21 +555,83 @@ public sealed partial class SegmentedDownload
         }
     }
 
+    /// <summary>
+    /// Waits while the server doesn't want requests, and until the one sent ahead is answered. Returns true if it
+    /// waited; otherwise the worker may send its request now.
+    /// </summary>
+    async Task<bool> WaitForServer(Worker w)
+    {
+        bool waited = false;
+        while (true)
+        {
+            double wait;
+            lock (_lock)
+            {
+                if (_finished || w.Retired) throw new OperationCanceledException();
+                bool mayGo = _isFtp || _refusals == 0 || (Now >= _quietUntil && (_scout is null || _scout == w));
+                if (mayGo && waited) return true;
+                if (mayGo)
+                {
+                    if (_refusals > 0) _scout = w;
+                    w.Busy = true;
+                    return false;
+                }
+                wait = Math.Max(0.05, _quietUntil - Now);
+            }
+            waited = true;
+            await Task.Delay(TimeSpan.FromSeconds(wait), w.Cts.Token).ConfigureAwait(false);
+        }
+    }
+
     // MARK: Errors and retries (call with _lock held)
 
     /// <summary>Returns false when the worker must stop (retired or the download stopped), else the delay before retrying.</summary>
-    bool Retry(Worker w, HaulException error, out TimeSpan delay)
+    bool Retry(Worker w, HaulException error, out TimeSpan delay, bool refused = false, double? retryAfter = null)
     {
         delay = TimeSpan.Zero;
         if (_finished) return false;
         _lastError = error;
         w.Failures++;
 
+        if (refused)
+        {
+            double now = Now;
+            bool othersRun = _workers.Exists(o => o != w && o.Busy);
+            // A connection that worked until now: too many requests, or a bad moment. Wait, keep the connection. Not
+            // twice within 10 s while others run: then it is the connection count after all.
+            bool firstTime = now < _quietUntil || _refusedAt is not { } last || now - last > 10;
+            if (!othersRun || (w.GotBytes && firstTime))
+            {
+                KeepQuiet(retryAfter);
+                if (_refusals > Settings.MaxRetries)
+                {
+                    Stop(error, keepPartial: true);
+                    return false;
+                }
+                if (_scout == w) _scout = null;
+                return true;   // the loop waits in WaitForServer
+            }
+            if (_refusals > 0) KeepQuiet(retryAfter);   // others wait already: don't send them right after this one
+        }
+        else if (_workers.Count > 1 && error.Kind is HaulErrorKind.Network or HaulErrorKind.PrematureEnd)
+        {
+            // A good connection that broke off says nothing about the connection count: go on where it stopped. One
+            // that hardly brought anything may be the server closing what it finds too many.
+            bool wentWell = w.BytesSinceDrop >= Settings.MinSegmentSize;
+            w.BytesSinceDrop = 0;
+            w.ShortDrops = wentWell ? 0 : w.ShortDrops + 1;
+            if (w.ShortDrops <= 1)
+            {
+                delay = TimeSpan.FromSeconds(wentWell ? 0 : 0.5);
+                return true;
+            }
+        }
+
         if (_workers.Count > 1)
         {
             // Other connections are still working, so this is most likely the server limiting how many
             // connections it accepts. Drop this one and stop growing past what works.
-            _ramp.ServerPushedBack(Now, _workers.Count);
+            _ramp.ServerPushedBack(Now, _workers.Count, Math.Min(retryAfter ?? 0, LongestRetryAfter));
             _level = Math.Min(_level, _ramp.MaxLevel);
             Retire(w);
             return false;
@@ -549,6 +645,23 @@ public sealed partial class SegmentedDownload
         }
         delay = Backoff(w.Failures);
         return true;
+    }
+
+    /// <summary>The engine never waits longer than this for one answer, whatever the server asks.</summary>
+    const double LongestRetryAfter = 120;
+
+    /// <summary>Nothing is asked from the server until the time it named (else a growing backoff) is over.</summary>
+    void KeepQuiet(double? retryAfter)
+    {
+        double now = Now;
+        if (now >= _quietUntil)
+        {
+            // Requests refused together count once.
+            if (_refusals == 0) _refusedAt = now;
+            _refusals++;
+        }
+        double wait = Math.Min(retryAfter ?? 0, LongestRetryAfter);
+        _quietUntil = Math.Max(_quietUntil, now + (wait > 0 ? wait : Backoff(_refusals).TotalSeconds));
     }
 
     static TimeSpan Backoff(int failures) => TimeSpan.FromSeconds(Math.Min(30, 0.5 * Math.Pow(2, Math.Max(0, failures - 1))));
@@ -617,6 +730,7 @@ public sealed partial class SegmentedDownload
         w.Ftp?.Dispose();
         ReleaseGateSlot(w);
         _workers.Remove(w);
+        if (_scout == w) _scout = null;
         if (_workers.Count == 0 && !_finished && !_segments.All(s => s.IsDone))
         {
             // Always keep at least one connection going.
@@ -630,6 +744,7 @@ public sealed partial class SegmentedDownload
     void EvaluateLevel()
     {
         if (!Settings.Adaptive || !_rangeMode || Throttled) return;
+        if (_refusals > 0) { _ramp.Limited(); return; }   // waiting for the server
         if (_ramp.Evaluate(Now, ReceivedBytes, _workers.TrueForAll(w => w.GotBytes)) is { } target) SetLevel(target);
     }
 

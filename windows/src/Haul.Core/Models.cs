@@ -15,6 +15,8 @@ public sealed record RemoteInfo
     public string? LastModified { get; init; }
     public required string SuggestedFilename { get; init; }
     public string? MimeType { get; init; }
+    /// <summary>Set when the server answered only under this user agent, not the one that came with the link: use it for the download too.</summary>
+    public string? UserAgent { get; init; }
 
     /// <summary>A validator safe to send in If-Range (weak ETags are not allowed there).</summary>
     internal string? IfRangeValidator => StrongETag ?? LastModified;

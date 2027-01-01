@@ -40,6 +40,8 @@
     <None Include="..\..\..\BrowserExtension\**\*" LinkBase="BrowserExtension"
           Exclude="..\..\..\BrowserExtension\tools\**;..\..\..\BrowserExtension\dist\**;..\..\..\BrowserExtension\node_modules\**;..\..\..\BrowserExtension\**\*.md"
           CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" ExcludeFromSingleFile="true" />
+    <!-- Haul's addition to yt-dlp (faster YouTube lookups); Tools.YtdlpPlugin finds it next to the program. -->
+    <None Include="..\..\..\YtDlpPlugin\**\*.py" LinkBase="YtDlpPlugin" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" ExcludeFromSingleFile="true" />
     <ProjectReference Include="..\Haul.Core\Haul.Core.csproj" />
   </ItemGroup>
 </Project>

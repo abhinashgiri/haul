@@ -396,7 +396,15 @@ public final class HTTPRangedReader: RangedReader, @unchecked Sendable {
         network.prepare(&request)
         do {
             // Streamed, so a server that ignores the range doesn't send us the whole file.
-            let (bytes, response) = try await session.bytes(for: request, delegate: NetworkAuthDelegate(network: network, link: self.url))
+            let delegate = NetworkAuthDelegate(network: network, link: self.url)
+            let (bytes, response): (URLSession.AsyncBytes, URLResponse)
+            do {
+                (bytes, response) = try await session.bytes(for: request, delegate: delegate)
+            } catch {
+                // Each read asks by itself, so a server that hangs up on browsers costs one extra request per read.
+                guard let again = NetworkConfig.underOwnName(request, after: error, headers: headers) else { throw error }
+                (bytes, response) = try await session.bytes(for: again, delegate: delegate)
+            }
             guard let http = response as? HTTPURLResponse else { throw HaulError.notHTTP }
             var data = Data()
             if http.statusCode == 206 {

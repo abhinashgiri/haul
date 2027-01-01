@@ -79,7 +79,7 @@ public final class SiteGrabber: @unchecked Sendable {
     private var pagesRead = 0, pagesWaiting = 0, filesFound = 0, blocked = 0
 
     /// User-Agent sent when the options give none (robots.txt groups for "Haul" apply).
-    public static let defaultUserAgent = "Haul"
+    public static let defaultUserAgent = NetworkConfig.defaultUserAgent
 
     /// Throws `GrabberError.notWebStartPage` unless the start page is http(s). `fetcher`: default URLSession.
     public init(options: GrabberOptions, fetcher: PageFetcher? = nil) throws {

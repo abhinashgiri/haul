@@ -12,6 +12,8 @@ private final class Sim {
     var levels: [Int] = []
     let speed: (Int) -> Double            // bytes/s for this many flowing connections
     let firstByteDelay: Double
+    var refuses: (Double, Int) -> Bool = { _, _ in false }   // (time, connections open already): refused with 429/503
+    var refusals: [Double] = []
     var stalled: (Double) -> Bool = { _ in false }   // no data at all during these times (a busy machine)
 
     init(firstByteDelay: Double = 0, speed: @escaping (Int) -> Double) {
@@ -38,6 +40,12 @@ private final class Sim {
         while started.count > target { started.removeLast() }
         ramp.levelSet(now: time, level: target)
         levels.append(target)
+        // The newest connections are the refused ones; the engine closes them one by one.
+        while started.count > 1, started.last == time, refuses(time, started.count - 1) {
+            ramp.serverPushedBack(now: time, workers: started.count)
+            refusals.append(time)
+            started.removeLast()
+        }
     }
 }
 
@@ -119,6 +127,61 @@ private let perConnection = 500_000.0
             #expect(ramp.evaluate(now: Double(i) * 0.25, received: bytes, allFlowing: true) == nil)
         }
         #expect(ramp.learned == 1)
+    }
+
+    @Test func aBadMomentDoesNotPinTheDownloadLow() {
+        // The server refuses everything new for the first 5 s. Without another try, it stayed at 1 for good.
+        let sim = Sim { Double($0) * perConnection }
+        sim.refuses = { time, _ in time < 5 }
+        sim.run(40)
+        #expect(sim.refusals.count == 1)
+        #expect(sim.ramp.learned == 8, "levels \(sim.levels)")
+        #expect(sim.levels.contains(8))
+    }
+
+    @Test func aRealLimitIsTriedTwiceMoreAndThenLeftAlone() {
+        let sim = Sim { Double($0) * perConnection }
+        sim.refuses = { _, open in open >= 4 }
+        sim.run(1200)
+        // 4 → 8: four refused; then two tries with a single connection, 10 and 20 s later.
+        #expect(sim.refusals.count == 6, "refused at \(sim.refusals)")
+        #expect(sim.refusals.last! < 60)
+        #expect(sim.ramp.maxLevel == 4)
+        #expect(sim.ramp.learned == 4)
+    }
+
+    @Test func refusalsThatComeBackDoNotGoOnForever() {
+        // One more is always taken, more than that never: each try works, the next step is refused.
+        let sim = Sim { Double($0) * perConnection }
+        sim.refuses = { [unowned sim] _, open in open >= 2 && !(sim.refusals.count > 0 && open == 2 && sim.started.count == 3) }
+        sim.run(1200)
+        #expect(sim.refusals.count <= 12, "refused at \(sim.refusals)")
+        #expect(sim.refusals.last! < 200)
+    }
+
+    @Test func aBadMomentFollowedByARealLimitSettlesAtTheLimit() {
+        let sim = Sim { Double($0) * perConnection }
+        sim.refuses = { time, open in time < 5 || open >= 6 }
+        sim.run(300)
+        #expect(sim.ramp.learned == 6, "levels \(sim.levels)")
+        // 1, then 8 → 6 (soon after a try that worked, so it counts as one), then one try.
+        #expect(sim.refusals.count == 4, "refused at \(sim.refusals)")
+    }
+
+    @Test func retryAfterLengthensTheHold() {
+        var ramp = ConnectionRamp(maxLevel: 8)
+        ramp.levelSet(now: 0, level: 2)
+        ramp.serverPushedBack(now: 0, workers: 2, retryAfter: 60)
+        var t = 0.25
+        while t < 60 {
+            #expect(ramp.evaluate(now: t, received: Int64(t * 1_000_000), allFlowing: true) == nil)
+            t += 0.25
+        }
+        while t < 62, ramp.maxLevel == 1 {
+            _ = ramp.evaluate(now: t, received: Int64(t * 1_000_000), allFlowing: true)
+            t += 0.25
+        }
+        #expect(ramp.maxLevel == 2)
     }
 
     @Test func serverPushBackLowersTheCeiling() {

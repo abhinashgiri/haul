@@ -24,7 +24,7 @@
 #endif
 
 #ifndef Version
-  #define Version "0.1.2"
+  #define Version "0.1.3"
 #endif
 #ifndef AppBuild
   #define AppBuild "..\stage"
@@ -326,6 +326,7 @@ begin
     RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Classes\haul');
     { Haul's working copies of its helpers are program files, not user data. }
     DelTreeRetry(ExpandConstant('{localappdata}\Haul\bin'));
+    DelTreeRetry(ExpandConstant('{localappdata}\Haul\player-cache'));
     if RemoveUserData then begin
       Log('Removing settings and download list in ' + ExpandConstant('{localappdata}\Haul'));
       DelTreeRetry(ExpandConstant('{localappdata}\Haul'));

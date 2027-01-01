@@ -135,7 +135,24 @@ public struct NetworkConfig: Codable, Sendable, Equatable {
         proxyHost.trimmingCharacters(in: .whitespaces).trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
     }
 
-    /// The user agent to send, or nil to keep the default.
+    /// What Haul calls itself when neither the request nor the settings say otherwise: "Haul/0.2.1". Not CFNetwork's own
+    /// ("Haul/1 CFNetwork/… Darwin/…"): some servers hang up on that one.
+    public static let defaultUserAgent = "Haul/" + version
+
+    /// The app's version, also for the command-line tool inside the app (`Contents/Helpers/haul`).
+    static let version: String = {
+        let key = "CFBundleShortVersionString"
+        if Bundle.main.bundleIdentifier?.hasPrefix("app.haul.") == true,
+           let own = Bundle.main.object(forInfoDictionaryKey: key) as? String { return own }
+        if let exe = Bundle.main.executableURL?.resolvingSymlinksInPath() {
+            let plist = exe.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Info.plist")
+            if let info = NSDictionary(contentsOf: plist), (info["CFBundleIdentifier"] as? String)?.hasPrefix("app.haul.") == true,
+               let app = info[key] as? String { return app }
+        }
+        return "dev"
+    }()
+
+    /// The user agent from the settings, or nil when there is none (then `defaultUserAgent` is sent).
     public var effectiveUserAgent: String? {
         let ua = userAgent.trimmingCharacters(in: .whitespaces)
         return ua.isEmpty || validateUserAgent() != nil ? nil : ua
@@ -210,10 +227,21 @@ public struct NetworkConfig: Codable, Sendable, Equatable {
         if let url = request.url, url.user != nil || url.password != nil {
             request.url = LinkCredentials.withoutUserInfo(url)
         }
-        if request.value(forHTTPHeaderField: "User-Agent") == nil, let ua = effectiveUserAgent {
-            request.setValue(ua, forHTTPHeaderField: "User-Agent")
+        if request.value(forHTTPHeaderField: "User-Agent") == nil {
+            request.setValue(effectiveUserAgent ?? Self.defaultUserAgent, forHTTPHeaderField: "User-Agent")
         }
         request.setValue(proxyAuthorization(for: request.url), forHTTPHeaderField: "Proxy-Authorization")
+    }
+
+    /// Some servers hang up on anything that calls itself a browser but answer download programs. The same request
+    /// under Haul's own name, when `error` is such a hang-up and the browser's user agent came with the link; else nil.
+    static func underOwnName(_ request: URLRequest, after error: Error, headers: [String: String]) -> URLRequest? {
+        guard (error as? URLError)?.code == .networkConnectionLost,
+              headers.keys.contains(where: { $0.caseInsensitiveCompare("User-Agent") == .orderedSame }),
+              request.value(forHTTPHeaderField: "User-Agent") != defaultUserAgent else { return nil }
+        var again = request
+        again.setValue(defaultUserAgent, forHTTPHeaderField: "User-Agent")
+        return again
     }
 
     /// The request a redirect leads to, with the proxy login only where it goes to the proxy.

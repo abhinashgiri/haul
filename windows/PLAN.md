@@ -163,6 +163,12 @@ Windows specifics:
   preinstalled on Windows 11); VLC plays everything.
 - Helpers are copied on first launch to `%LOCALAPPDATA%\Haul\bin` so yt-dlp can update itself daily (`-U`, stable).
 
+- **Player cache** (after 0.1.2): yt-dlp gets Haul's plugin `YtDlpPlugin` (next to Haul.exe, `--plugin-dirs`), which keeps
+  YouTube's prepared player script in `%LOCALAPPDATA%\Haul\player-cache`; lookups after the first skip that step. How it
+  works and its safety rules: AGENTS.md §6.1. CI runs its tests and measures the step with the bundled QuickJS.
+- **User agent** (after 0.1.2): `Haul/<version>`; a server that hangs up on the browser's name from a caught link is asked
+  once more under Haul's own (`Http.TryUnderOwnName`, `RemoteInfo.UserAgent`).
+
 **Bundled helpers (checked 2026-12-10; GitHub's sha256 for each file):**
 
 | Helper | Version | File | sha256 | Notes |

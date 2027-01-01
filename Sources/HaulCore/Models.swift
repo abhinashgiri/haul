@@ -12,6 +12,9 @@ public struct RemoteInfo: Codable, Sendable {
     public var lastModified: String?
     public var suggestedFilename: String
     public var mimeType: String?
+    /// Set when the server answered only under this user agent, not the one that came with the link: use it for the
+    /// download too.
+    public var userAgent: String?
 
     /// A validator safe to send in `If-Range` (weak ETags are not allowed there).
     var ifRangeValidator: String? {

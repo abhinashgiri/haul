@@ -283,7 +283,7 @@ public static class ZipPreview
 
         public override async Task<byte[]> ReadAsync(long offset, int count, CancellationToken ct)
         {
-            using var request = Http.Request(info.FinalUrl, Http.HeadersFor(url, info.FinalUrl, headers));
+            using var request = Http.Request(info.FinalUrl, Http.WithUserAgent(Http.HeadersFor(url, info.FinalUrl, headers), info.UserAgent));
             request.Headers.Range = new RangeHeaderValue(offset, offset + count - 1);
             if (info.IfRangeValidator is { } validator) request.Headers.TryAddWithoutValidation("If-Range", validator);
             using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);

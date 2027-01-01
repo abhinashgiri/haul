@@ -4,9 +4,9 @@ name: Windows
 
 on:
   push:
-    paths: ["windows/**", "Tests/rangeserver.py", "BrowserExtension/**", ".github/workflows/windows.yml"]
+    paths: ["windows/**", "Tests/rangeserver.py", "Tests/player_cache_test.py", "YtDlpPlugin/**", "BrowserExtension/**", ".github/workflows/windows.yml"]
   pull_request:
-    paths: ["windows/**", "Tests/rangeserver.py", "BrowserExtension/**", ".github/workflows/windows.yml"]
+    paths: ["windows/**", "Tests/rangeserver.py", "Tests/player_cache_test.py", "YtDlpPlugin/**", "BrowserExtension/**", ".github/workflows/windows.yml"]
   workflow_dispatch:
     inputs:
       youtube:
@@ -101,6 +101,26 @@ jobs:
           $ffmpeg = (Get-Command ffmpeg -ErrorAction SilentlyContinue).Source
           if ($ffmpeg -notlike "*\vendor\*") { throw "our ffmpeg is not the one the tests would use: $ffmpeg" }
           dotnet test tests/Haul.Core.Tests -c Release --logger "console;verbosity=normal"
+
+      - name: Haul's yt-dlp plugin (player cache), and the solver's speed with the bundled QuickJS
+        shell: pwsh
+        run: |
+          python -m pip install -q --target ../py yt-dlp==2026.12.12 yt-dlp-ejs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python ../Tests/player_cache_test.py ../py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python ../Tests/player_cache_speed.py ../py vendor/win-x64/qjs.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python ../Tests/player_cache_speed.py ../py vendor/win-x86/qjs.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # The bundled yt-dlp.exe finds the plugin, in a folder with spaces (no video is asked for).
+          New-Item -ItemType Directory "x/Haul app" | Out-Null; Copy-Item -Recurse ../YtDlpPlugin "x/Haul app/YtDlpPlugin"
+          foreach ($arch in "x64", "x86") {
+            $out = & "vendor/win-$arch/yt-dlp/yt-dlp.exe" --ignore-config -v --plugin-dirs "$PWD/x/Haul app/YtDlpPlugin" --simulate "https://127.0.0.1:1/" 2>&1 | Out-String
+            if ($out -notmatch "Haul app.YtDlpPlugin.haul") { $out; throw "yt-dlp.exe ($arch) did not load the plugin" }
+          }
+          if (Get-ChildItem -Recurse "x" -Filter __pycache__) { throw "yt-dlp.exe wrote into the plugin's folder" }
+          exit 0
 
       - name: Publish self-contained haul.exe (x64, ARM64, x86)
         shell: pwsh

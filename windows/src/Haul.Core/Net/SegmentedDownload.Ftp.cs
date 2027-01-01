@@ -75,7 +75,7 @@ public sealed partial class SegmentedDownload
                     if (_finished || w.Retired) return new(FetchResult.Stopped);
                     var segment = _segments[index];
                     segment.Received += count;
-                    if (count > 0) { w.Failures = 0; w.GotBytes = true; }
+                    if (count > 0) { w.Failures = 0; w.GotBytes = true; w.BytesSinceDrop += count; }
                     ApplySpeedLimit(count);
                     segmentDone = _rangeMode && segment.IsDone;
                     lastRange = segment.End >= fileEnd;

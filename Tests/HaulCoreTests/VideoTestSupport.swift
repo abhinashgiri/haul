@@ -6,7 +6,7 @@ import Network
 /// per connection. `answer` decides per request.
 final class TestServer: @unchecked Sendable {
     struct Request { var path: String; var query: String; var headers: [String: String] }
-    enum Answer { case file(Data), status(Int), redirect(String), partOf(Data, thenDrop: Int) }
+    enum Answer { case file(Data), status(Int), busy(Int, retryAfter: String?), redirect(String), partOf(Data, thenDrop: Int), hangUp }
 
     private let listener: NWListener
     private let queue = DispatchQueue(label: "test.server")
@@ -69,7 +69,10 @@ final class TestServer: @unchecked Sendable {
             c.receive(minimumIncompleteLength: 1, maximumLength: 1) { _, _, _, _ in c.cancel() }
         }
         switch answer(request) {
+        case .hangUp: c.cancel()
         case .status(let code): send("HTTP/1.1 \(code) X\r\nContent-Length: 0\r\n", Data())
+        case .busy(let code, let after):
+            send("HTTP/1.1 \(code) X\r\nContent-Length: 0\r\n" + (after.map { "Retry-After: \($0)\r\n" } ?? ""), Data())
         case .redirect(let to): send("HTTP/1.1 302 Found\r\nLocation: \(to)\r\nContent-Length: 0\r\n", Data())
         case .file(let data): sendFile(data, request, drop: nil, send)
         case .partOf(let data, let drop): sendFile(data, request, drop: drop, send)

@@ -69,12 +69,36 @@ public enum Tools {
         return url
     }
 
-    /// Options every yt-dlp run gets. YouTube needs a JavaScript engine: yt-dlp prefers Deno,
-    /// but Haul ships the much smaller QuickJS, used whenever Deno is not installed.
+    /// Haul's addition to yt-dlp (repo folder YtDlpPlugin), which remembers YouTube's prepared player script so that only
+    /// the first lookup after YouTube changes it is slow. HAUL_YTDLP_PLUGIN gives another folder (trying a build).
+    static var ytdlpPlugin: URL? {
+        var folders = bundledDirectories.map { $0.deletingLastPathComponent().appendingPathComponent("YtDlpPlugin", isDirectory: true) }
+        if let other = ProcessInfo.processInfo.environment["HAUL_YTDLP_PLUGIN"], !other.isEmpty {
+            folders = [URL(fileURLWithPath: other, isDirectory: true)]
+        }
+        return folders.first { FileManager.default.fileExists(atPath: $0.appendingPathComponent("haul").path) }
+    }
+
+    /// The prepared player scripts. Run as scripts, so only this user may read or write the folder (the plugin sees to it).
+    static var playerCache: URL { supportDirectory.appendingPathComponent("Player cache", isDirectory: true) }
+
+    /// Contents/Helpers/haul-js: macOS' JavaScript engine as a small program, for that plugin.
+    static var fastJavaScript: URL? {
+        guard let exe = Bundle.main.executableURL?.resolvingSymlinksInPath() else { return nil }
+        let folder = exe.deletingLastPathComponent()
+        return [folder, folder.deletingLastPathComponent().appendingPathComponent("Helpers")]
+            .map { $0.appendingPathComponent("haul-js") }.first(where: isProgram)
+    }
+
+    /// Options every yt-dlp run gets. YouTube needs a JavaScript engine: Haul ships QuickJS, which its plugin uses. Without
+    /// the plugin Deno goes first when it is installed (yt-dlp's own preference); with it Deno is only the reserve.
     public static var ytdlpBaseArguments: [String] {
         var args: [String] = []
-        if find("deno") == nil, let qjs = find("qjs") {
-            args += ["--no-js-runtimes", "--js-runtimes", "quickjs:\(qjs.path)"]
+        let hasDeno = find("deno") != nil
+        if let qjs = find("qjs") {
+            if !hasDeno { args += ["--no-js-runtimes"] }
+            if !hasDeno || ytdlpPlugin != nil { args += ["--js-runtimes", "quickjs:\(qjs.path)"] }
+            if let plugin = ytdlpPlugin { args += ["--plugin-dirs", plugin.path] }
         }
         if let ffmpeg = find("ffmpeg") { args += ["--ffmpeg-location", ffmpeg.deletingLastPathComponent().path] }
         return args
@@ -95,6 +119,8 @@ public enum Tools {
             dirs += ["/opt/homebrew/bin", "/usr/local/bin", env["PATH"] ?? "/usr/bin:/bin"]
         }
         env["PATH"] = dirs.joined(separator: ":")
+        env["HAUL_PLAYER_CACHE"] = playerCache.path
+        env["HAUL_JSC"] = fastJavaScript?.path
         return env
     }
 }

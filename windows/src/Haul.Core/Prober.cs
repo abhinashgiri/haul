@@ -5,6 +5,8 @@ namespace Haul.Core;
 
 public static partial class Prober
 {
+    const int MaxBusyRetries = 3;
+
     /// <summary>
     /// Asks the server for the first byte only, which tells us the size, whether ranges work, the
     /// validators (ETag / Last-Modified), the final URL after redirects and the file name.
@@ -24,19 +26,42 @@ public static partial class Prober
 
         var wait = timeout ?? TimeSpan.FromSeconds(30);
         using var client = Http.CreateClient(wait, credential, url);
-        using var request = Http.Request(url, headers ?? new Dictionary<string, string>());
-        request.Headers.Range = new RangeHeaderValue(0, 0);
-
-        using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        cts.CancelAfter(wait);
+        headers ??= new Dictionary<string, string>();
+        string? ownName = null;
         HttpResponseMessage response;
-        try
+        double waited = 0;
+        for (int tries = 0; ; tries++)
         {
-            response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cts.Token).ConfigureAwait(false);
+            try
+            {
+                response = await Ask(ownName is null ? headers : Http.WithUserAgent(headers, ownName)).ConfigureAwait(false);
+            }
+            catch (Exception e) when (!cancellationToken.IsCancellationRequested)
+            {
+                if (ownName is not null || !Http.TryUnderOwnName(e, headers)) throw Http.NetworkError(e);
+                ownName = Http.DefaultUserAgent;
+                tries--;   // not a refusal: asked again at once
+                continue;
+            }
+
+            // The server is busy or saw too many requests: wait as long as it says (else 1, 2, 4 s) and ask again, as
+            // long as all waiting together stays within the timeout. Someone may be looking at a dialog.
+            if ((int)response.StatusCode is not (429 or 503) || tries >= MaxBusyRetries) break;
+            double asked = Http.RetryAfterSeconds(response) ?? 0;
+            double pause = asked > 0 ? asked : Math.Pow(2, tries);
+            if (waited + pause > wait.TotalSeconds) break;
+            response.Dispose();
+            await Task.Delay(TimeSpan.FromSeconds(pause), cancellationToken).ConfigureAwait(false);
+            waited += pause;
         }
-        catch (Exception e) when (!cancellationToken.IsCancellationRequested)
+
+        async Task<HttpResponseMessage> Ask(IReadOnlyDictionary<string, string> with)
         {
-            throw Http.NetworkError(e);
+            using var request = Http.Request(url, with);
+            request.Headers.Range = new RangeHeaderValue(0, 0);
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            cts.CancelAfter(wait);
+            return await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cts.Token).ConfigureAwait(false);
         }
 
         using (response)
@@ -77,6 +102,7 @@ public static partial class Prober
                 LastModified = Header(response, "Last-Modified"),
                 SuggestedFilename = FileNames.Sanitize(name),
                 MimeType = response.Content.Headers.ContentType?.MediaType,
+                UserAgent = ownName,
             };
         }
     }

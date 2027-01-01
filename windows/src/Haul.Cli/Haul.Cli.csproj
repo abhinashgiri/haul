@@ -16,6 +16,8 @@
     <ApplicationManifest>app.manifest</ApplicationManifest>
   </PropertyGroup>
   <ItemGroup>
+    <!-- Haul's addition to yt-dlp (faster YouTube lookups); Tools.YtdlpPlugin finds it next to the program. -->
+    <None Include="..\..\..\YtDlpPlugin\**\*.py" LinkBase="YtDlpPlugin" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" ExcludeFromSingleFile="true" />
     <ProjectReference Include="..\Haul.Core\Haul.Core.csproj" />
   </ItemGroup>
 </Project>

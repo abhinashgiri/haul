@@ -16,6 +16,8 @@ public sealed class NetTestsRamp
         public readonly List<int> Levels = [];
         public required Func<int, double> Speed;       // bytes/s for this many flowing connections
         public double FirstByteDelay;
+        public Func<double, int, bool> Refuses = (_, _) => false; // (time, connections open already): refused with 429/503
+        public readonly List<double> Refusals = [];
         public Func<double, bool> Stalled = _ => false; // no data at all during these times (a busy machine)
 
         public void Run(double seconds, int start = 1, Func<bool>? until = null)
@@ -39,6 +41,13 @@ public sealed class NetTestsRamp
             while (Started.Count > target) Started.RemoveAt(Started.Count - 1);
             Ramp.LevelSet(Time, target);
             Levels.Add(target);
+            // The newest connections are the refused ones; the engine closes them one by one.
+            while (Started.Count > 1 && Started[^1] == Time && Refuses(Time, Started.Count - 1))
+            {
+                Ramp.ServerPushedBack(Time, Started.Count);
+                Refusals.Add(Time);
+                Started.RemoveAt(Started.Count - 1);
+            }
         }
     }
 
@@ -138,6 +147,61 @@ public sealed class NetTestsRamp
             Assert.Null(sim.Ramp.Evaluate(i * 0.25, sim.Bytes, allFlowing: true));
         }
         Assert.Equal(1, sim.Ramp.Learned);
+    }
+
+    [Fact]
+    public void ABadMomentDoesNotPinTheDownloadLow()
+    {
+        // The server refuses everything new for the first 5 s. Without another try, it stayed at 1 for good.
+        var sim = new Sim { Speed = n => n * PerConnection, Refuses = (time, _) => time < 5 };
+        sim.Run(40);
+        Assert.Single(sim.Refusals);
+        Assert.Equal(8, sim.Ramp.Learned);
+        Assert.Contains(8, sim.Levels);
+    }
+
+    [Fact]
+    public void ARealLimitIsTriedTwiceMoreAndThenLeftAlone()
+    {
+        var sim = new Sim { Speed = n => n * PerConnection, Refuses = (_, open) => open >= 4 };
+        sim.Run(1200);
+        // 4 → 8: four refused; then two tries with a single connection, 10 and 20 s later.
+        Assert.Equal(6, sim.Refusals.Count);
+        Assert.True(sim.Refusals[^1] < 60, $"refused at {string.Join(",", sim.Refusals)}");
+        Assert.Equal(4, sim.Ramp.MaxLevel);
+        Assert.Equal(4, sim.Ramp.Learned);
+    }
+
+    [Fact]
+    public void RefusalsThatComeBackDoNotGoOnForever()
+    {
+        // One more is always taken, more than that never: each try works, the next step is refused.
+        var sim = new Sim { Speed = n => n * PerConnection };
+        sim.Refuses = (_, open) => open >= 2 && !(sim.Refusals.Count > 0 && open == 2 && sim.Started.Count == 3);
+        sim.Run(1200);
+        Assert.InRange(sim.Refusals.Count, 1, 12);
+        Assert.True(sim.Refusals[^1] < 200, $"refused at {string.Join(",", sim.Refusals)}");
+    }
+
+    [Fact]
+    public void ABadMomentFollowedByARealLimitSettlesAtTheLimit()
+    {
+        var sim = new Sim { Speed = n => n * PerConnection, Refuses = (time, open) => time < 5 || open >= 6 };
+        sim.Run(300);
+        Assert.Equal(6, sim.Ramp.Learned);
+        Assert.Equal(4, sim.Refusals.Count);   // 1, then 8 → 6 (soon after a try that worked, so it counts as one), then one try
+    }
+
+    [Fact]
+    public void RetryAfterLengthensTheHold()
+    {
+        var ramp = new ConnectionRamp { MaxLevel = 8 };
+        ramp.LevelSet(0, 2);
+        ramp.ServerPushedBack(0, workers: 2, retryAfter: 60);
+        double t = 0.25;
+        for (; t < 60; t += 0.25) Assert.Null(ramp.Evaluate(t, (long)(t * 1_000_000), true));
+        for (; t < 62 && ramp.MaxLevel == 1; t += 0.25) ramp.Evaluate(t, (long)(t * 1_000_000), true);
+        Assert.Equal(2, ramp.MaxLevel);
     }
 
     [Fact]

@@ -8,7 +8,8 @@ namespace Haul.Core;
 /// <summary>HTTP plumbing shared by the prober and the engine.</summary>
 public static class Http
 {
-    internal const string DefaultUserAgent = "Haul/0.1.0";
+    /// <summary>What Haul calls itself when neither the request nor the settings say otherwise, e.g. "Haul/0.1.3".</summary>
+    internal static readonly string DefaultUserAgent = "Haul/" + (typeof(Http).Assembly.GetName().Version?.ToString(3) ?? "dev");
 
     /// <summary>
     /// Applies proxy and site-login settings to every connection opened from now on (HTTP, FTP and yt-dlp via
@@ -129,6 +130,32 @@ public static class Http
         return request;
     }
 
+    /// <summary>
+    /// Some servers hang up on anything that calls itself a browser but answer download programs. True when
+    /// <paramref name="error"/> is such a hang-up (before any answer) and the browser's user agent came with the link:
+    /// then ask once more as <see cref="DefaultUserAgent"/>.
+    /// </summary>
+    internal static bool TryUnderOwnName(Exception error, IReadOnlyDictionary<string, string>? headers)
+    {
+        if (headers is null || !headers.Any(h => h.Key.Equals("User-Agent", StringComparison.OrdinalIgnoreCase) && h.Value != DefaultUserAgent)) return false;
+        if (error is not HttpRequestException http || http.StatusCode is not null) return false;
+        if (http.HttpRequestError == HttpRequestError.ResponseEnded) return true;
+        if (http.HttpRequestError is not HttpRequestError.Unknown) return false; // no connection, DNS, TLS, proxy
+        for (Exception? e = http.InnerException; e is not null; e = e.InnerException)
+            if (e is System.Net.Sockets.SocketException { SocketErrorCode: System.Net.Sockets.SocketError.ConnectionReset or System.Net.Sockets.SocketError.ConnectionAborted }) return true;
+        return false;
+    }
+
+    /// <summary><paramref name="headers"/> with another user agent (null: unchanged).</summary>
+    internal static IReadOnlyDictionary<string, string> WithUserAgent(IReadOnlyDictionary<string, string> headers, string? userAgent)
+    {
+        if (userAgent is null) return headers;
+        var copy = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (key, value) in headers) copy[key] = value;
+        copy["User-Agent"] = userAgent;
+        return copy;
+    }
+
     /// <summary>Turns .NET's network exceptions into one plain message.</summary>
     internal static HaulException NetworkError(Exception error) => error switch
     {
@@ -156,6 +183,14 @@ public static class Http
         int dash = trimmed.IndexOf('-');
         if (space < 0 || dash <= space) return null;
         return long.TryParse(trimmed.AsSpan(space + 1, dash - space - 1), out long start) ? start : null;
+    }
+
+    /// <summary>The Retry-After header (seconds or a date) as seconds from now, null if missing or unreadable.</summary>
+    internal static double? RetryAfterSeconds(HttpResponseMessage response, DateTimeOffset? now = null)
+    {
+        var header = response.Headers.RetryAfter;
+        if (header?.Delta is { } delta) return Math.Max(0, delta.TotalSeconds);
+        return header?.Date is { } date ? Math.Max(0, (date - (now ?? DateTimeOffset.UtcNow)).TotalSeconds) : null;
     }
 
     internal static string? ContentRange(HttpResponseMessage response) =>

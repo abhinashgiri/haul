@@ -1,6 +1,8 @@
 import Foundation
 
 public enum Prober {
+    private static let maxBusyRetries = 3
+
     /// Asks the server for the first byte only, which tells us the size, whether ranges work,
     /// the validators (ETag / Last-Modified), the final URL after redirects and the file name.
     /// FTP links (ftp://) are probed with SIZE/MDTM/REST instead. `network` gives the proxy, site logins and
@@ -25,15 +27,37 @@ public enum Prober {
         request.setValue("bytes=0-0", forHTTPHeaderField: "Range")
         request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
 
-        let (bytes, response): (URLSession.AsyncBytes, URLResponse)
-        do {
-            (bytes, response) = try await session.bytes(for: request, delegate: NetworkAuthDelegate(network: network, link: url))
-        } catch {
-            throw HaulError.network(error.localizedDescription)
-        }
-        bytes.task.cancel()
+        let delegate = NetworkAuthDelegate(network: network, link: url)
+        var ownName: String?
+        var http: HTTPURLResponse
+        var tries = 0
+        var waited = 0.0
+        while true {
+            let (bytes, response): (URLSession.AsyncBytes, URLResponse)
+            do {
+                (bytes, response) = try await session.bytes(for: request, delegate: delegate)
+            } catch {
+                if ownName == nil, let again = NetworkConfig.underOwnName(request, after: error, headers: headers) {
+                    ownName = NetworkConfig.defaultUserAgent
+                    request = again
+                    continue
+                }
+                throw HaulError.network(error.localizedDescription)
+            }
+            bytes.task.cancel()
+            guard let answer = response as? HTTPURLResponse else { throw HaulError.notHTTP }
+            http = answer
 
-        guard let http = response as? HTTPURLResponse else { throw HaulError.notHTTP }
+            // The server is busy or saw too many requests: wait as long as it says (else 1, 2, 4 s) and ask again, as
+            // long as all waiting together stays within the timeout. Someone may be looking at a dialog.
+            guard http.statusCode == 429 || http.statusCode == 503, tries < maxBusyRetries else { break }
+            let asked = RetryAfter.seconds(http.value(forHTTPHeaderField: "Retry-After")) ?? 0
+            let wait = asked > 0 ? asked : pow(2, Double(tries))
+            guard waited + wait <= timeout else { break }
+            do { try await Task.sleep(nanoseconds: UInt64(wait * 1e9)) } catch { break }
+            tries += 1
+            waited += wait
+        }
         let header = { (name: String) in http.value(forHTTPHeaderField: name) }
 
         var size: Int64?
@@ -71,7 +95,8 @@ public enum Prober {
             etag: header("ETag"),
             lastModified: header("Last-Modified"),
             suggestedFilename: sanitizeFilename(name),
-            mimeType: http.mimeType
+            mimeType: http.mimeType,
+            userAgent: ownName
         )
     }
 
