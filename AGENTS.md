@@ -442,6 +442,7 @@ vendor/bin/qjs dist/Haul.app/Contents/Helpers/haul-js` (YouTube's current player
 | YouTube vs yt-dlp | 4K AV1: Haul 18 s vs yt-dlp 27.9 s; 1080p60: 9.4 s vs 9.1 s (yt-dlp -N 8) |
 | 0.2.0 → 0.2.1, in the built apps (2026-12-31, 3 videos) | link opened → qualities, median of 9: 11.2 → 5.8 s; first start (3 runs): 11.9 → 6.6 s; download started → first data (3 runs): 10.9 → 0.05 s; same quality lists |
 | Player cache + haul-js, in the built app (2027-01-01, same 3 videos, 0.2.1 without → with) | link opened → qualities: 5.9 s (7 runs) → 2.6 s (9 runs); first start 6.4 → 3.2 s (2 runs each); same quality lists |
+| Windows 0.1.3 on GitHub's x64 machine (run 53111854881) | preparing YouTube's player script: 11.7 s → 0.5 s once kept (32-bit 12.7 → 0.9 s). Test page, 0.1.1 → 0.1.3: qualities 2.3 → 1.3 s (cold 7.5 → 3.9 s), first data 2.3 → 0.05 s. Whole YouTube lookups on Windows: not measured (YouTube refuses GitHub's machines). The ARM click-through fails in every run since 0.1.2's (optional job): a `wsl.exe` window of the machine comes in front of Haul |
 | Extension | link download caught (byte-identical), video button, web pages refused by bridge |
 | Bridge security (curl) | Origin https://evil.example → 403; no Origin → 403; extension Origin → 200 |
 | Limits (after 0.1.0, local server 4 MB/s per conn) | `-l 1M` 20 MB: 1.00 MB/s, 3 s windows 0.87–1.12. `-l 10M` 100 MB: ramps to 3 conns, 9.6 MB/s. Unlimited 100 MB unchanged (adaptive 6 s, `--fixed` 3.3 s) |
