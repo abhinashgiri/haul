@@ -78,7 +78,9 @@ Open Haul, then **Haul › Settings…** (⌘,):
 
 ## 7. Updating and uninstalling
 
-- **To update:** download the new DMG, drag Haul to Applications again and choose **Replace**. Your downloads and
+- **New versions:** Haul looks once a week and tells you when one is out (from 0.2.2 on). To look yourself: **Haul ›
+  Check for Updates…**. Turn the weekly check off in Settings › General. Haul never installs anything by itself.
+- **To update:** download the new DMG, quit Haul, drag Haul to Applications again and choose **Replace**. Your downloads and
   settings are kept. Then restart the browser so the extension updates too.
 - **To uninstall:** quit Haul (Haul menu › Quit) and drag **Haul** from Applications to the Bin. Also remove the
   Haul extension from the browser's extensions page. Your downloaded files are not touched.

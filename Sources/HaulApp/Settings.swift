@@ -45,6 +45,11 @@ enum Prefs {
     static let linkLogins = "linkLogins"
     static let autoUpdateTools = "autoUpdateTools"
     static let notifyOnComplete = "notifyOnComplete"
+    /// New versions of Haul itself (HaulUpdates): weekly check on/off, last answer, version found, version skipped.
+    static let checkForUpdates = "checkForUpdates"
+    static let lastUpdateCheck = "lastUpdateCheck"
+    static let foundUpdate = "foundUpdate"
+    static let skippedUpdate = "skippedUpdate"
 
     static func registerDefaults() {
         let downloads = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0]
@@ -66,6 +71,7 @@ enum Prefs {
             scheduleTime: 2 * 3600,
             autoUpdateTools: true,
             notifyOnComplete: true,
+            checkForUpdates: true,
             fileExistsAction: "ask",
             showCompleteDialog: true,
             soundOnComplete: true,

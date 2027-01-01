@@ -110,6 +110,7 @@ struct MainWindow: View {
             }
         } detail: {
             VStack(spacing: 0) {
+                UpdateBanner()
                 if let link = store.clipboardSuggestion {
                     ClipboardBanner(url: link)
                 }

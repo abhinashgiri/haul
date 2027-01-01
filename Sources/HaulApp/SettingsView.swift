@@ -28,6 +28,7 @@ struct GeneralSettings: View {
     @AppStorage(Prefs.sortIntoFolders) private var sortIntoFolders = false
     @AppStorage(Prefs.watchClipboard) private var watchClipboard = true
     @AppStorage(Prefs.notifyOnComplete) private var notify = true
+    @AppStorage(Prefs.checkForUpdates) private var checkForUpdates = true
     @AppStorage(Prefs.fileExistsAction) private var fileExists = "ask"
     @AppStorage(Prefs.showCompleteDialog) private var completeDialog = true
     @AppStorage(Prefs.soundOnComplete) private var soundOnComplete = true
@@ -53,6 +54,13 @@ struct GeneralSettings: View {
             Picker("When a file already exists", selection: $fileExists) {
                 Text("Ask in the Add dialog (otherwise a new name)").tag("ask")
                 ForEach(FileExistsChoice.allCases) { Text($0.title).tag($0.rawValue) }
+            }
+
+            Section("Updates") {
+                Toggle("Tell me when a new version of Haul is out", isOn: $checkForUpdates)
+                CheckForUpdatesButton()
+                Text("Haul asks GitHub once a week and never installs anything by itself.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
 
             Section("After downloading") {

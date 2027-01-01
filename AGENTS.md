@@ -3,7 +3,7 @@
 Read this whole file before changing anything. It records what the project is, every decision the
 owner made and why, how the code works, how to build, test and release it, what went wrong before,
 and what is left to do. Last updated 2027-01-01 (Mac 0.2.1 and Windows 0.1.3: faster video lookups,
-player cache, own user agent, dropped connections and 429/503 handled). Released 2027-01-01: Mac 0.2.1 (`mac-v0.2.1`, Latest),
+player cache, own user agent, dropped connections and 429/503 handled). Released 2027-01-01: Mac 0.2.2 (`mac-v0.2.2`, Latest: 0.2.1 plus a check for new Haul versions),
 Windows 0.1.3 (`windows-v0.1.3`).
 
 ---
@@ -32,7 +32,7 @@ A **Windows version** is planned next (see §11).
 | Not the Mac App Store | Guideline 5.2.3 forbids downloading from YouTube etc. without permission; 2.5.2 forbids yt-dlp self-updating. An App Store "lite" (no video sites) was offered; not chosen. |
 | Browser extension install | **"Load unpacked" in Developer mode** with a read-me, accepted by the owner. No Chrome Web Store listing for now. Haul's setup window makes this as easy as possible (§6.4). |
 | Single self-contained package | Friends must not need Homebrew/Terminal. All helpers (yt-dlp, ffmpeg, ffprobe, QuickJS) are bundled inside the app, universal (Apple Silicon + Intel), macOS 13+. |
-| Repo | `github.com/abhinashgiri/haul`, **public** (made public 2026-12; Mac 0.2.1 and Windows 0.1.3 released). The DMG goes in **GitHub Releases**, not in git. |
+| Repo | `github.com/abhinashgiri/haul`, **public** (made public 2026-12; Mac 0.2.2 and Windows 0.1.3 released). The DMG goes in **GitHub Releases**, not in git. |
 | Name | "Haul" is a working name. Bundle id `app.haul.Haul`. |
 
 ## 3. Status (v0.1.0)
@@ -60,6 +60,7 @@ Sources/HaulCore/             Engine + media logic, no UI. Shared by CLI and app
   MediaLookup.swift           One yt-dlp lookup per video: remembered answers (memory only), shared lookups (§6.1).
   Tools.swift                 Finds/runs helpers (yt-dlp, ffmpeg, qjs, deno, the yt-dlp plugin); ChildProcess runner.
   YtDlp.swift                 Haul's unpacked yt-dlp copies: which one runs, leases (file locks), switching, clean-up (§6.2).
+  UpdateChecker.swift         Looks for a newer Haul for Mac on GitHub (tags mac-v… only; never installs).
   YtDlpUpdater.swift          Updates it from GitHub releases: checksum, safe unpacking, test start, switch.
   Format.swift                Bytes/speed/duration formatting, size parsing.
   NetworkConfig.swift         Proxy (system/none/manual HTTP or SOCKS5, bypass list), site logins, user agent;
@@ -97,6 +98,7 @@ Sources/HaulApp/              SwiftUI app.
   NetworkSettingsStore.swift, NetworkSettingsView.swift, SiteLoginsView.swift   Settings › Network.
   BrowserBridge.swift         Local HTTP server for the extension (see §6.3).
   ExtensionSetup.swift        Extension folder sync, browser detection, setup window, connection status.
+  HaulUpdates.swift           Weekly update check, banner, notification, Haul › Check for Updates….
   AppServices.swift           AppActions (browser/haul:// adds), ClipboardWatcher, ToolUpdater.
   Settings.swift, SettingsView.swift   Prefs keys/defaults and the Settings window
                               (General/Video/Browser/Network/Queues/Sync).
@@ -104,7 +106,7 @@ Sources/haul-js/              Mac only: macOS' JavaScript engine as a small prog
 YtDlpPlugin/                  Haul's yt-dlp plugin, in both apps: keeps YouTube's prepared player script (§6.1).
 BrowserExtension/             Manifest V3 extension (Chromium and Firefox, see §6.4). background.js, rules.js, catch.js,
                               content.js/css, popup; tools/package.mjs (Chromium zip + Firefox .xpi), FIREFOX.md.
-Resources/Info.plist          Bundle id app.haul.Haul, version 0.2.1, min macOS 13, URL scheme haul://.
+Resources/Info.plist          Bundle id app.haul.Haul, version 0.2.2, min macOS 13, URL scheme haul://.
 Resources/Read Me First.txt   End-user install guide, copied into the DMG.
 Resources/Licenses.txt        Third-party notice (template: build-app.sh fills in versions from vendor/licenses).
 Resources/Credits.html        Acknowledgements shown in Haul › About Haul.
@@ -283,7 +285,8 @@ How it beats single-connection downloaders, and matches aria2/IDM:
   antivirusEnabled false, antivirusProgram "", antivirusArguments "[File]", quotaEnabled false, quotaMB 500,
   quotaMinutes 60, syncEnabled true, syncIntervalMinutes 1440, syncKeepBackup false, network (JSON NetworkConfig,
   no passwords), linkLogins (JSON array), autoUpdateTools true, notifyOnComplete true. Also: extensionSetupShown,
-  extensionLastSeen, hostConnections, toolsLastUpdateCheck.
+  extensionLastSeen, hostConnections, toolsLastUpdateCheck, checkForUpdates true, lastUpdateCheck, foundUpdate (JSON
+  HaulUpdate), skippedUpdate (version).
 - The CLI lives at `Contents/Helpers/haul`, NOT `Contents/MacOS/haul`: the file system is case-insensitive and
   it would overwrite the `Haul` app binary.
 
@@ -456,7 +459,7 @@ Tasks/Downloads menus; batch download of 12 links; site grabber found 15 files o
 Settings › Network and Queues; Add dialog with queue, keep up to date and ZIP preview — all worked. The queue editor
 (Downloads › New Queue…) was checked on screen on 2026-12-31: scrolls, Cancel/Save stay in view, schedule saved.
 
-**Unit tests**: `Tests/HaulCoreTests` (Swift Testing, 181 tests in 25 suites: video lookups and yt-dlp updates with fake
+**Unit tests**: `Tests/HaulCoreTests` (Swift Testing, 187 tests in 26 suites: video lookups and yt-dlp updates with fake
 programs and a local server, ConnectionRamp, queues/slots, scheduler,
 when done, retry, sync, network/proxy, link logins, FTP, batch, link lists, link detection, HTML links, grabber +
 projects, ZIP preview). On a Mac with
@@ -504,11 +507,15 @@ and confused the ramp's measurements).
   takes tags `v1.2.3` as its own, so while a Mac release `v…` is Latest it offers Windows users the Mac's version. Fixed
   after 0.1.2: only `windows-v…` counts, from the whole list. Installed copies stay that way, but they ignore tags starting
   `mac-v`: so Mac releases are tagged **`mac-v<version>`** since 0.2.1 (never `v…` again), and stay the Latest one (MAC-GUIDE links to it).
-  Haul for Mac has no check for new Haul versions (only for yt-dlp); if one is added, it must look at Mac tags only.
+  Haul for Mac checks for new versions itself since 0.2.2 (`UpdateChecker`, `HaulUpdates`): only finished releases tagged
+  exactly `mac-v1.2.3` count, so a wrongly tagged release is never offered. 0.2.1 and older have no check. It only opens the
+  release page, as unsigned apps can't safely replace themselves (Sparkle after signing, §11).
 - The Settings/Add pickers can't be operated by background computer-use tools (menus); it needs full-screen control.
 
 ## 11. What's next (prioritized)
-0. **Next**: friend testing of Mac 0.2.1 and Windows 0.1.3 (real YouTube on Windows, Intel Macs), and Firefox add-on signing (item 5).
+0. **Next**: friend testing of Mac 0.2.2 and Windows 0.1.3 (real YouTube on Windows, Intel Macs), and Firefox add-on signing (item 5).
+   Before the next Windows version: `DroppedTransfersDoNotLowerTheConnectionCount` failed once on Windows on ARM (run
+   53121568569: file right, 2 connections instead of 4 or more; passed in two other runs of the same engine). Haul or timing?
 1. **Real-world checks**: run the DMG on an Intel Mac and on macOS 13/14/15; test Gatekeeper "Open Anyway" flow
    from a downloaded DMG on a clean Mac.
 2. **Windows version** (owner asked for it after the Mac app). Recommended plan:

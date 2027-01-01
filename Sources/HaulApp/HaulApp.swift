@@ -29,6 +29,9 @@ struct HaulApp: App {
                 }
                 .keyboardShortcut("v", modifiers: [.command, .shift])
             }
+            CommandGroup(after: .appInfo) {
+                CheckForUpdatesButton()
+            }
             CommandGroup(after: .appSettings) {
                 ExtensionSetupButton()
             }
@@ -195,6 +198,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             QueueScheduler.shared.start()
             SyncChecker.shared.start()
             GrabberService.shared.start()
+            HaulUpdates.shared.start()
         }
         Task.detached(priority: .utility) { await ToolUpdater.launch() }
         if Bundle.main.bundleIdentifier != nil {
@@ -225,10 +229,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         Thread.sleep(forTimeInterval: 0.3)
     }
 
-    // Clicking the "Download copied link?" notification opens the add dialog.
+    // Clicking the "Download copied link?" notification opens the add dialog; the one about a new Haul its page.
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
                                 withCompletionHandler completionHandler: @escaping () -> Void) {
-        if let link = response.notification.request.content.userInfo["url"] as? String {
+        if response.notification.request.identifier == HaulUpdates.notificationID {
+            Task { @MainActor in HaulUpdates.shared.openPage() }
+        } else if let link = response.notification.request.content.userInfo["url"] as? String {
             Task { @MainActor in
                 DownloadStore.shared.pendingAdd = PendingAdd(url: link)
                 DownloadStore.shared.clipboardSuggestion = nil
