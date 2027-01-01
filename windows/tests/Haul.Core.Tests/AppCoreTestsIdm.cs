@@ -329,41 +329,77 @@ public class AppCoreTestsIdm
         }
     }
 
+    static string Release(string tag, string more = "") =>
+        $$"""{ "tag_name": "{{tag}}", "html_url": "https://github.com/abhinashgiri/haul/releases/tag/{{tag}}", "name": "Haul {{tag}}", "draft": false, "prerelease": false{{more}} }""";
+
+    static async Task<UpdateInfo?> Check(string current, params string[] releases) =>
+        await new UpdateChecker(new FakeGitHub(HttpStatusCode.OK, $"[{string.Join(",", releases)}]")).CheckAsync(current);
+
     [Fact]
     public async Task FindsANewerRelease()
     {
-        var gh = new FakeGitHub(HttpStatusCode.OK, """{ "tag_name": "windows-v0.3.1", "html_url": "https://github.com/abhinashgiri/haul/releases/tag/windows-v0.3.1", "name": "Haul 0.3.1", "draft": false, "prerelease": false }""");
+        var gh = new FakeGitHub(HttpStatusCode.OK, $"[{Release("windows-v0.3.1")}]");
         var update = await new UpdateChecker(gh).CheckAsync("0.2.0");
         Assert.Equal(new Version(0, 3, 1), update!.Version);
         Assert.Equal("https://github.com/abhinashgiri/haul/releases/tag/windows-v0.3.1", update.PageUrl);
-        Assert.Equal(UpdateChecker.LatestRelease, gh.Request!.RequestUri);
+        Assert.Equal(UpdateChecker.Releases, gh.Request!.RequestUri);
         Assert.Equal("Haul", gh.Request.Headers.UserAgent.ToString());
         Assert.Null(gh.Request.Headers.Authorization);
 
-        Assert.Null(await new UpdateChecker(gh).CheckAsync("0.3.1"));   // current
-        Assert.Null(await new UpdateChecker(gh).CheckAsync("0.4.0+abc"));   // newer than the release
+        Assert.Null(await Check("0.3.1", Release("windows-v0.3.1")));       // current
+        Assert.Null(await Check("0.4.0+abc", Release("windows-v0.3.1")));   // newer than the release
+        Assert.Null(await Check("0.1.0"));                                  // no releases
+        foreach (var odd in new[] { "not json", "{}", "null", "[null, 1, \"x\", [], {}]", """[{ "tag_name": 5 }]""", Release("windows-v9.0.0") })
+            Assert.Null(await new UpdateChecker(new FakeGitHub(HttpStatusCode.OK, odd)).CheckAsync("0.1.0"));
         Assert.Null(await new UpdateChecker(new FakeGitHub(HttpStatusCode.NotFound, """{"message":"Not Found"}""")).CheckAsync("0.1.0"));
-        Assert.Null(await new UpdateChecker(new FakeGitHub(HttpStatusCode.OK, "not json")).CheckAsync("0.1.0"));
-        Assert.Null(await new UpdateChecker(new FakeGitHub(HttpStatusCode.OK, """{ "tag_name": "v9.0.0", "prerelease": true }""")).CheckAsync("0.1.0"));
-        // A page link elsewhere is never offered.
-        var odd = await new UpdateChecker(new FakeGitHub(HttpStatusCode.OK, """{ "tag_name": "v1.0", "html_url": "https://evil.test/x" }""")).CheckAsync("0.1.0");
-        Assert.Equal("https://github.com/abhinashgiri/haul/releases", odd!.PageUrl);
-        foreach (var bad in new[] { "https://github.com/someone/else/releases/tag/v1.0", "https://github.com.evil.test/abhinashgiri/haul/releases/x",
+    }
+
+    [Fact]
+    public async Task OnlyLooksAtWindowsReleases()
+    {
+        // GitHub's list on 2026-12-31: Haul for Mac 0.2.0 was "Latest" and offered to Windows users.
+        string[] real = [Release("windows-v0.1.2"), Release("v0.2.0"), Release("v0.1.1"), Release("windows-v0.1.1"), Release("windows-v0.1.0"), Release("v0.1.0")];
+        Assert.Null(await Check("0.1.2", real));
+        var update = await Check("0.1.1", real);
+        Assert.Equal("windows-v0.1.2", update!.Tag);
+        Assert.Equal("https://github.com/abhinashgiri/haul/releases/tag/windows-v0.1.2", update.PageUrl);
+        // Whatever Mac releases come next, under either name.
+        Assert.Null(await Check("0.1.2", [Release("v9.0.0"), Release("mac-v9.0.0"), .. real]));
+        Assert.Null(await Check("0.1.2", Release("v0.2.0")));
+    }
+
+    [Fact]
+    public async Task TakesTheHighestFinishedVersion()
+    {
+        // Not the first in the list, and by number, not by text.
+        Assert.Equal("windows-v0.10.0", (await Check("0.1.2", Release("windows-v0.9.1"), Release("windows-v0.10.0"), Release("windows-v0.2.0")))!.Tag);
+        // Drafts and pre-releases don't count; the finished one behind them does.
+        Assert.Equal("windows-v0.2.0", (await Check("0.1.2",
+            """{ "tag_name": "windows-v0.5.0", "draft": true }""", """{ "tag_name": "windows-v0.4.0", "prerelease": true }""",
+            Release("windows-v0.3.0-beta"), Release("windows-v0.2.0")))!.Tag);
+    }
+
+    [Fact]
+    public async Task OnlyOpensHaulsOwnReleasePages()
+    {
+        foreach (var bad in new[] { "https://evil.test/x", "https://github.com/someone/else/releases/tag/v1.0", "https://github.com.evil.test/abhinashgiri/haul/releases/x",
                                     "http://github.com/abhinashgiri/haul/releases/tag/v1", "https://x@github.com/abhinashgiri/haul/releases/tag/v1",
                                     "https://github.com:8443/abhinashgiri/haul/releases/tag/v1", "https://github.com/abhinashgiri/haul/issues/1" })
         {
             Assert.False(UpdateChecker.IsReleasePage(bad), bad);
-            var r = await new UpdateChecker(new FakeGitHub(HttpStatusCode.OK, $$"""{ "tag_name": "v1.0", "html_url": "{{bad}}" }""")).CheckAsync("0.1.0");
-            Assert.Equal(UpdateChecker.ReleasesPage, r!.PageUrl);
+            Assert.Equal(UpdateChecker.ReleasesPage, (await Check("0.1.0", $$"""{ "tag_name": "windows-v1.0", "html_url": "{{bad}}" }"""))!.PageUrl);
         }
+        Assert.Equal("https://github.com/abhinashgiri/haul/releases", UpdateChecker.ReleasesPage);
         Assert.True(UpdateChecker.IsReleasePage("https://github.com/abhinashgiri/haul/releases/tag/windows-v0.3.1"));
     }
 
     [Theory]
     [InlineData("windows-v1.2.3", "1.2.3")]
-    [InlineData("v2.0", "2.0.0")]
-    [InlineData("1.4.2", "1.4.2")]
-    [InlineData("v1.2.3-beta", null)]
+    [InlineData("Windows-V2.0", "2.0.0")]
+    [InlineData("windows-v1.2.3-beta", null)]
+    [InlineData("v2.0.0", null)]        // Haul for Mac
+    [InlineData("1.4.2", null)]
+    [InlineData("windows-1.4.2", null)]
     [InlineData("mac-v1.0", null)]
     [InlineData("latest", null)]
     public void ParsesReleaseTags(string tag, string? expected) =>

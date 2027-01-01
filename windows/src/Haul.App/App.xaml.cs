@@ -255,7 +255,7 @@ public partial class App : Application
     }
 
     /// <summary>
-    /// Asks GitHub for the latest release. Automatic checks run weekly and only speak up when there is something new;
+    /// Asks GitHub for the newest Haul for Windows. Automatic checks run weekly and only speak up when there is something new;
     /// "Check now" (<paramref name="manual"/>) always answers. Returns the newer release, if any.
     /// </summary>
     public async Task<UpdateInfo?> CheckForUpdatesAsync(bool manual)

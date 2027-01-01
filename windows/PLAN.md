@@ -95,7 +95,7 @@ branding). "Mac" = already in Haul 0.1.0 for Mac; "M#" = Windows milestone that 
 | "Download complete" box: Open with…, drag the file out (also from list rows) | — | M7 ✓ |
 | Categories by site; recent folders; last folder per category | — | M7 ✓ (sites checked before file types; 10 recent folders in the Add dialog) |
 | Show/hide list columns (right-click a column header) | — | M7 ✓ saved |
-| Check for a new Haul | — | M7 ✓ weekly + "Check now" (GitHub releases, `windows-v*`/`v*`; never installs) |
+| Check for a new Haul | — | M7 ✓ weekly + "Check now" (GitHub releases, only `windows-v*`: `v*` is the Mac; never installs) |
 | Scheduled site-grabber projects | — | M7 ✓ (Tasks › Grabber projects; checked once a minute) |
 | ZIP contents preview before downloading | — | M7 ✓ "Preview contents…" in the Add dialog and the list context menu for .zip links (files, sizes, dates, folders, password-protected marker) |
 | "Download all links" from the browser page | — | M7 ✓ pick list (each link gets only its own site's cookies) |

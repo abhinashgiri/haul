@@ -8,13 +8,16 @@ namespace Haul.Core.App;
 public sealed record UpdateInfo(Version Version, string Tag, string PageUrl, string? Name);
 
 /// <summary>
-/// Looks for a newer Haul (never downloads or installs anything): GitHub's latest release of
-/// <see cref="Repository"/>; tags "windows-v1.2.3" or "v1.2.3". No releases, no network or an odd answer → null.
+/// Looks for a newer Haul for Windows (never downloads or installs anything) in the releases of <see cref="Repository"/>.
+/// Haul for Mac is released there too, with tags "v1.2.3" and its own version numbers, so only "windows-v1.2.3" counts,
+/// and GitHub's single "latest" release (which may be a Mac one) is never asked for: until 0.1.2 Haul did, and offered
+/// the Mac's 0.2.0. No releases, no network or an odd answer → null.
 /// </summary>
 public sealed class UpdateChecker(HttpMessageHandler? handler = null)
 {
     public const string Repository = "abhinashgiri/haul";
-    public static readonly Uri LatestRelease = new($"https://api.github.com/repos/{Repository}/releases/latest");
+    /// <summary>The newest 100 releases, both platforms.</summary>
+    public static readonly Uri Releases = new($"https://api.github.com/repos/{Repository}/releases?per_page=100");
     /// <summary>How often the automatic check runs.</summary>
     public static readonly TimeSpan Interval = TimeSpan.FromDays(7);
 
@@ -26,7 +29,7 @@ public sealed class UpdateChecker(HttpMessageHandler? handler = null)
         {
             using var client = handler is null ? new HttpClient() : new HttpClient(handler, disposeHandler: false);
             client.Timeout = TimeSpan.FromSeconds(20);
-            using var request = new HttpRequestMessage(HttpMethod.Get, LatestRelease);
+            using var request = new HttpRequestMessage(HttpMethod.Get, Releases);
             request.Headers.UserAgent.ParseAdd("Haul");
             request.Headers.Accept.ParseAdd("application/vnd.github+json");
             using var response = await client.SendAsync(request, cancellationToken).ConfigureAwait(false);
@@ -34,20 +37,25 @@ public sealed class UpdateChecker(HttpMessageHandler? handler = null)
             await using var body = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
             using var doc = await JsonDocument.ParseAsync(body, cancellationToken: cancellationToken).ConfigureAwait(false);
             var root = doc.RootElement;
-            if (root.ValueKind != JsonValueKind.Object) return null;
-            if (root.TryGetProperty("draft", out var draft) && draft.ValueKind == JsonValueKind.True) return null;
-            if (root.TryGetProperty("prerelease", out var pre) && pre.ValueKind == JsonValueKind.True) return null;
-            string? tag = root.TryGetProperty("tag_name", out var t) && t.ValueKind == JsonValueKind.String ? t.GetString() : null;
-            if (tag is null || ParseTag(tag) is not { } latest || latest <= current) return null;
-            string page = root.TryGetProperty("html_url", out var h) && h.ValueKind == JsonValueKind.String && h.GetString() is { } url
-                && IsReleasePage(url) ? url : ReleasesPage;
-            string? name = root.TryGetProperty("name", out var n) && n.ValueKind == JsonValueKind.String ? n.GetString() : null;
-            return new UpdateInfo(latest, tag, page, name);
+            if (root.ValueKind != JsonValueKind.Array) return null;
+            // The highest version, not the first: an older version may get a later fix.
+            return root.EnumerateArray().Select(Read).Where(u => u is not null && u.Version > current).MaxBy(u => u!.Version);
         }
         catch (Exception e) when (e is HttpRequestException or TaskCanceledException or JsonException or IOException or InvalidOperationException)
         {
             return null;
         }
+    }
+
+    /// <summary>A finished release of Haul for Windows, or null for anything else.</summary>
+    static UpdateInfo? Read(JsonElement release)
+    {
+        if (release.ValueKind != JsonValueKind.Object) return null;
+        string? Text(string key) => release.TryGetProperty(key, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+        bool Is(string key) => release.TryGetProperty(key, out var v) && v.ValueKind == JsonValueKind.True;
+        if (Is("draft") || Is("prerelease")) return null;
+        if (Text("tag_name") is not { } tag || ParseTag(tag) is not { } version) return null;
+        return new UpdateInfo(version, tag, Text("html_url") is { } url && IsReleasePage(url) ? url : ReleasesPage, Text("name"));
     }
 
     /// <summary>Haul's releases on GitHub (shown when the answer's own link isn't one of Haul's release pages).</summary>
@@ -64,12 +72,13 @@ public sealed class UpdateChecker(HttpMessageHandler? handler = null)
     /// <summary>Whether the weekly check is due.</summary>
     public static bool IsDue(DateTimeOffset? lastCheck, DateTimeOffset now) => lastCheck is not { } last || now - last >= Interval || last > now;
 
-    /// <summary>"windows-v1.2.3", "v1.2", "1.2.3" → the version; "mac-v1.0", "v1.2.3-beta" (a pre-release) or junk → null.</summary>
+    /// <summary>"windows-v1.2.3" → the version; "v1.2.3" and "mac-v1.2.3" (Haul for Mac), "windows-v1.2.3-beta" (a pre-release) or junk → null.</summary>
     public static Version? ParseTag(string tag)
     {
         tag = tag.Trim();
-        if (tag.StartsWith("windows-", StringComparison.OrdinalIgnoreCase)) tag = tag[8..];
-        if (tag.StartsWith('v') || tag.StartsWith('V')) tag = tag[1..];
+        const string prefix = "windows-v";
+        if (!tag.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) return null;
+        tag = tag[prefix.Length..];
         if (tag.Contains('-') || tag.Contains('+')) return null;
         return ParseVersion(tag);
     }

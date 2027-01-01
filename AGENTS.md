@@ -403,6 +403,7 @@ Test video: Big Buck Bunny 60fps 4K (`aqz-KE-bpKQ`, public, Blender Foundation).
 | Adaptive: server punishing >1 conn / rejecting >4 | 15.0 s (best 13 s) / 8.0 s (best 6.5 s); normal server pays ~3–4 s ramp on first visit |
 | YouTube with bundled helpers only | lookup ~10 s; 720p60 16 s; 1080p60 19 s (h264 1920×1080 60fps + aac); 4K60 32 s (av1 3840×2160 + aac); MP3 15 s |
 | YouTube vs yt-dlp | 4K AV1: Haul 18 s vs yt-dlp 27.9 s; 1080p60: 9.4 s vs 9.1 s (yt-dlp -N 8) |
+| 0.2.0 → 0.2.1, in the built apps (2026-12-31, 3 videos) | link opened → qualities, median of 9: 11.2 → 5.8 s; first start (3 runs): 11.9 → 6.6 s; download started → first data (3 runs): 10.9 → 0.05 s; same quality lists |
 | Extension | link download caught (byte-identical), video button, web pages refused by bridge |
 | Bridge security (curl) | Origin https://evil.example → 403; no Origin → 403; extension Origin → 200 |
 | Limits (after 0.1.0, local server 4 MB/s per conn) | `-l 1M` 20 MB: 1.00 MB/s, 3 s windows 0.87–1.12. `-l 10M` 100 MB: ramps to 3 conns, 9.6 MB/s. Unlimited 100 MB unchanged (adaptive 6 s, `--fixed` 3.3 s) |
@@ -413,7 +414,7 @@ Test video: Big Buck Bunny 60fps 4K (`aqz-KE-bpKQ`, public, Blender Foundation).
 **Mac parity UI smoke test (2026-12-16, test copy of the app):** old downloads list loads; queues sidebar,
 Tasks/Downloads menus; batch download of 12 links; site grabber found 15 files on a local site with robots.txt;
 Settings › Network and Queues; Add dialog with queue, keep up to date and ZIP preview — all worked. The queue editor
-resize fix was not seen on screen (unverified).
+(Downloads › New Queue…) was checked on screen on 2026-12-31: scrolls, Cancel/Save stay in view, schedule saved.
 
 **Unit tests**: `Tests/HaulCoreTests` (Swift Testing, 166 tests in 22 suites: video lookups and yt-dlp updates with fake
 programs and a local server, ConnectionRamp, queues/slots, scheduler,
@@ -454,6 +455,11 @@ and confused the ramp's measurements).
   prefs go through cfprefsd by bundle id and landed in the owner's real ones.
 - Prefs written from outside (`defaults write`) are read by new downloads but don't trigger live changes
   (`UserDefaults.didChangeNotification` is in-process only); the Settings window does.
+- **Two platforms, one release list.** GitHub has a single "Latest" for the repo. Haul for Windows up to 0.1.2 reads it and
+  takes tags `v1.2.3` as its own, so while a Mac release `v…` is Latest it offers Windows users the Mac's version. Fixed
+  after 0.1.2: only `windows-v…` counts, from the whole list. Installed copies stay that way, but they ignore tags starting
+  `mac-v`: tagging Mac releases **`mac-v<version>`** would stop the wrong offer (suggested to the owner, not decided).
+  Haul for Mac has no check for new Haul versions (only for yt-dlp); if one is added, it must look at Mac tags only.
 - The Settings/Add pickers can't be operated by background computer-use tools (menus); it needs full-screen control.
 
 ## 11. What's next (prioritized)
